@@ -6,9 +6,7 @@ import io
 import json
 import os
 import tempfile
-import threading
 import unittest
-from http.server import HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -16,7 +14,7 @@ from unittest import mock
 from quettabench.engines import launcher
 from quettabench.engines.base import LaunchSpec
 from quettabench.modes.serve import first_start_stagger_s
-from tests.contracts.helpers import Keyed
+from tests.contracts import helpers
 from tests.contracts.test_workloads import write_fixtures
 from tools.confirm import confirm
 
@@ -187,10 +185,7 @@ class ServerPreflight(unittest.TestCase):
         # A server started with --api-key answers /health to anyone and /v1/models only with the key; the preflight
         # must accept the same keyed server qbench can benchmark.
         port = confirm.free_port()
-        server = HTTPServer(("127.0.0.1", port), Keyed)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        helpers.stub_server(self, port, key="k", **helpers.FOREIGN)
         spec = LaunchSpec(adapter="vllm", env={"VLLM_API_KEY": "k"}, api_key_env="VLLM_API_KEY")
         keyed = confirm.phase_server(port, "other", launcher.discovery_headers(spec))
         self.assertTrue(keyed["passed"], keyed)

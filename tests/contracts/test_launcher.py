@@ -7,10 +7,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -21,7 +19,6 @@ from quettabench.engines import drivers, launcher, observe, vllm
 from quettabench.engines.base import LaunchSpec
 from quettabench.profiling import engine_side
 from tests.contracts import helpers
-from tests.contracts.helpers import Foreign, Keyed
 
 FAKE = Path(__file__).with_name("fake_server.py")
 
@@ -110,10 +107,7 @@ class LocalLauncher(unittest.TestCase):
             launcher.start(LaunchSpec(adapter="quettaserve"), self.dir)
 
     def foreign_server(self):
-        server = HTTPServer(("127.0.0.1", self.port), Foreign)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        helpers.stub_server(self, self.port, **helpers.FOREIGN)
 
     def test_a_server_already_on_the_port_is_refused_before_launch(self):
         self.foreign_server()
@@ -203,11 +197,7 @@ class Attach(unittest.TestCase):
         )
 
     def serve(self):
-        server = HTTPServer(("127.0.0.1", self.port), Foreign)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return server
+        helpers.stub_server(self, self.port, **helpers.FOREIGN)
 
     def test_attach_measures_the_running_server_and_leaves_it_running(self):
         self.serve()
@@ -233,10 +223,7 @@ class Attach(unittest.TestCase):
     def test_attach_sends_the_servers_key_on_discovery(self):
         # A server started with --api-key answers /health to anyone and /v1/models only with the key: discovery
         # must carry the key the yaml configured, or a healthy keyed server reads as serving nothing.
-        server = HTTPServer(("127.0.0.1", self.port), Keyed)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        helpers.stub_server(self, self.port, key="k", **helpers.FOREIGN)
         keyed = LaunchSpec(
             adapter="fake", port=self.port, served_name="other", env={"VLLM_API_KEY": "k"}, api_key_env="VLLM_API_KEY"
         )
@@ -683,20 +670,6 @@ SGLANG_LOG = (
 )
 
 
-class Observed(BaseHTTPRequestHandler):
-    """A server that answers /version as vLLM does, /server_info as SGLang does, and /v1/models."""
-
-    def do_GET(self):
-        versions = {"/version": {"version": "0.31.0"}, "/server_info": {"version": "0.5.22", "tp_size": 1}}
-        body = versions.get(self.path) or {"data": [{"id": "m"}]}
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(json.dumps(body).encode())
-
-    def log_message(self, *args):
-        pass
-
-
 class ServerObserved(unittest.TestCase):
     def test_the_startup_log_gives_the_settings_the_server_runs_with(self):
         with tempfile.TemporaryDirectory() as td:
@@ -766,17 +739,15 @@ class ServerObserved(unittest.TestCase):
         self.assertEqual((got["env"]["QB_TEST_TOKEN"], got["env"]["QB_PLAIN"]), ("REDACTED", "x"))
 
     def test_an_attached_server_records_what_it_answers_and_its_listening_process(self):
-        port = free_port()
-        server = HTTPServer(("127.0.0.1", port), Observed)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        got = observe.observe_server(f"http://127.0.0.1:{port}", "vllm")
+        endpoint = helpers.stub_server(
+            self, version="0.31.0", models=["m"], server_info={"version": "0.5.22", "tp_size": 1}
+        )
+        got = observe.observe_server(endpoint, "vllm")
         self.assertEqual((got["version"], got["models"]), ("0.31.0", ["m"]))
-        self.assertEqual(observe.observe_server(f"http://127.0.0.1:{port}", "sglang")["version"], "0.5.22")
+        self.assertEqual(observe.observe_server(endpoint, "sglang")["version"], "0.5.22")
         self.assertEqual(got["process"]["pid"], os.getpid())  # the stub listens in this test process
         self.assertIn("qbench did not start the server", got["log"]["why"])
-        boxed = observe.observe_server(f"http://127.0.0.1:{port}", "vllm", container="qbench-x")
+        boxed = observe.observe_server(endpoint, "vllm", container="qbench-x")
         self.assertIn("container qbench-x", boxed["process"]["why"])
 
 

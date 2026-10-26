@@ -15,30 +15,6 @@ from quettabench.metrics.results import RunWriter
 from quettabench.metrics.step_fit import fit_run
 from tests.golden._harness import grid_argv, run_grid_cli
 
-
-class Foreign(http.server.BaseHTTPRequestHandler):
-    """A server some other run started: healthy, with a version, and its models are not ours."""
-
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b'{"version": "0.0-test"}' if self.path == "/version" else b'{"data": [{"id": "other"}]}')
-
-    def log_message(self, *args):
-        pass
-
-
-class Keyed(Foreign):
-    """A server started with --api-key: /health is public, /v1/models and /version want the bearer key."""
-
-    def do_GET(self):
-        if self.path != "/health" and self.headers.get("Authorization") != "Bearer k":
-            self.send_response(401)
-            self.end_headers()
-            return
-        super().do_GET()
-
-
 METRICS = """\
 # HELP vllm:gpu_prefix_cache_queries_total GPU prefix cache queries, in terms of number of queried tokens.
 # TYPE vllm:gpu_prefix_cache_queries_total counter
@@ -56,19 +32,30 @@ vllm:label_escape{path="a\\"b"} 1.0 1712345678000
 """
 
 
-@contextmanager
-def serve(metrics=METRICS):
-    posts = []
+def stub_handler(version=None, models=None, key=None, metrics=METRICS, posts=None, server_info=None):
+    """One OpenAI-shaped stub for every test server: /health, /version, /v1/models, /metrics and SGLang's
+    /server_info, each 404 when its answer is None; key guards all but /health as vLLM's --api-key does; with posts
+    it records and answers POSTs."""
 
-    class Handler(http.server.BaseHTTPRequestHandler):
+    class Stub(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path != "/metrics":
-                self.send_response(404)
-                self.end_headers()
-                return
-            self._reply((metrics() if callable(metrics) else metrics).encode(), "text/plain")
+            if key is not None and self.path != "/health" and self.headers.get("Authorization") != f"Bearer {key}":
+                return self._status(401)
+            if self.path == "/health":
+                return self._reply(b"", "text/plain")
+            if self.path == "/version" and version is not None:
+                return self._reply(json.dumps({"version": version}).encode(), "application/json")
+            if self.path == "/server_info" and server_info is not None:
+                return self._reply(json.dumps(server_info).encode(), "application/json")
+            if self.path == "/v1/models" and models is not None:
+                return self._reply(json.dumps({"data": [{"id": m} for m in models]}).encode(), "application/json")
+            if self.path == "/metrics" and metrics is not None:
+                return self._reply((metrics() if callable(metrics) else metrics).encode(), "text/plain")
+            self._status(404)
 
         def do_POST(self):
+            if posts is None:
+                return self._status(404)
             size = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(size)) if size else None
             posts.append((self.path, body))
@@ -97,11 +84,39 @@ def serve(metrics=METRICS):
             self.end_headers()
             self.wfile.write(data)
 
+        def _status(self, code):
+            self.send_response(code)
+            self.end_headers()
+
         def log_message(self, *args):
             pass
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    return Stub
+
+
+def _start(port, handler):
+    server = http.server.HTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def stub_server(case, port=0, **answers):
+    """A stub on port for one test, stopped when the test ends; answers go to stub_handler."""
+    server = _start(port, stub_handler(**answers))
+    case.addCleanup(server.server_close)
+    case.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+# A server some other run started: healthy, with a version, and its models are not ours.
+FOREIGN = {"version": "0.0-test", "models": ["other"], "metrics": None}
+
+
+@contextmanager
+def serve(metrics=METRICS):
+    """A completions stub that records every POST, for the tests that read what was sent."""
+    posts: list = []
+    server = _start(0, stub_handler(metrics=metrics, posts=posts))
     try:
         yield f"http://127.0.0.1:{server.server_port}", posts
     finally:
