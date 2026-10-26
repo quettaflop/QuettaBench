@@ -16,5 +16,6 @@ Env reaches the config only through `config/env_map.py`, the only reader of `os.
 A `--set` naming a matrix axis replaces its choices, so `--set 'mode.concurrency+engine.extra.vllm.max_num_seqs=[[32, 256]]'` runs that point alone.
 `engine.extra.<engine>.<flag>` sets one flag in that engine's extra block and keeps the rest.
 A whole `engine.extra.<engine>` from a higher layer replaces the block.
+`engine.extra.vllm` and `engine.extra.sglang` scalars become server flags (`chunked_prefill_size: 4096` is `--chunked-prefill-size 4096`, `true` a bare switch, `false` nothing); a key the adapter's table already sets is refused.
 Unknown keys are refused.
 `just dry-run` prints every value with its origin.

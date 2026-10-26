@@ -124,7 +124,7 @@ class WorkloadCfg:
     # stratum's share), so the sessions open at any moment mix like the whole sample.
     stratified: bool = False
     # How a recycled play misses earlier plays' cache: text puts a tag before the first user message;
-    # cache_salt sends vLLM's cache_salt field and leaves the prompt as recorded.
+    # cache_salt sends the cache_salt field (vLLM, SGLang) and leaves the prompt as recorded.
     salt: str = "text"
 
 
@@ -147,7 +147,7 @@ class ModeCfg:
     min_success_rate: float = 0.75
     reset_prefix_cache: bool = False  # POST the engine's prefix-cache reset after warmup
     allow_missing_usage: bool = False
-    # Ask vLLM for cumulative usage on every chunk (continuous_usage_stats), so window tokens use the server's
+    # Ask vLLM or SGLang for cumulative usage on every chunk (continuous_usage_stats), so window tokens use the server's
     # per-chunk counts; off, request bodies match vllm bench serve's and AIPerf's.
     chunk_usage: bool = False
     trace_request_ids: bool = False  # stable request ids for engine tracing

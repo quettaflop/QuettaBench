@@ -29,6 +29,8 @@ Precedence, highest first: `--set` > env > run yaml > model yaml > hardware yaml
 
 A grid run (`mode.grid` set) times decode ms per step per (ctx, bs) cell: vLLM over HTTP against a launched server (bs concurrent completions per batch, prefix cache reset per cell), QuettaServe through its cargo bench (`--set engine.name=quettaserve`). A vLLM grid run with `mode.return_outputs` text or logits builds vLLM in-process instead, the only path that returns token ids, text or logits; only such a run takes `prompt_mode=corpus`, which a timing grid refuses. `engine.pp` and `engine.cudagraph=false` reach the server as `--pipeline-parallel-size` and `--enforce-eager`. `tests/parity/slope_gate.json` holds the HTTP-vs-in-process gate both paths passed (8x H200, vLLM 0.30.1: 15 cells, worst |delta| 0.228 ms). A serve run (`mode.grid` unset) launches the server and replays the workload against it. `mode: probe` runs a kernel probe (`mode.probe`, `mode.probe_args`) with `--out results/<run>/`. It refuses the torchrun probes (`collective`, `reparallel`, `vllm_allreduce`) and the probes that name output files (`serving_decode_grid`, `serving_stage_split`); run those with `just probe`.
 
+SGLang (`--set engine.name=sglang`, flags as of 0.5.22) runs as `python -m sglang.launch_server` under `hardware.provision.py`; provision does not install it, so point `provision.py` at a venv that has it. Every SGLang run, a grid included, goes over HTTP, and its prefix cache reset is `/flush_cache`. The adapter adds `--enable-metrics` and `--enable-cache-report` (the per-request cached tokens in usage), maps `engine.cudagraph=false` to `--cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled` and `engine.ep` to `--ep-size` equal to tp, and refuses `engine.extra.sglang.api_key` because SGLang takes its key only on argv. SGLang counts no accepted or draft tokens over a run, so a run with speculative decoding withholds the spec section; the prefix cache hit rate comes from its cumulative cached and prompt token counters, not its windowed `sglang:cache_hit_rate`. It runs on cuda and rocm.
+
 ## Session replay
 
 Agent workloads (`mode: multi-turn` in `configs/workloads.yaml`) replay recorded agent sessions turn by turn, `mode.concurrency` agents at a time.
@@ -174,7 +176,7 @@ quettabench/runner.py     run: load, build the Trace, translate, launch, drive, 
 quettabench/provision.py  box setup, --dry-run plan, MISSING: and stop
 quettabench/config/       schema (with topology rules), loader (yaml + --set + env), env_map
 quettabench/workloads/    traces: live (with the profiles registry), sessions, grid; arrival schedules
-quettabench/engines/      adapters (vllm, quettaserve), drivers (with the reference adapter), launcher
+quettabench/engines/      adapters (vllm, sglang, quettaserve), drivers (with the reference adapter), launcher
 quettabench/compare.py   pairs two runs' cells; withhold rules; agreement rows
 quettabench/modes/serve.py  the one measurement procedure: replay, sessions, grid cells
 quettabench/metrics/      percentiles, step fit, the results writer

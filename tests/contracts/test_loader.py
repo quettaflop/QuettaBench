@@ -143,6 +143,8 @@ class LoaderRules(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "engine.name=quettaserve does not take it"):
             self.load(overrides=["workload.salt=cache_salt", "engine.name=quettaserve"])
         self.assertEqual(self.one(overrides=["workload.salt=cache_salt"]).workload.salt, "cache_salt")
+        sglang = self.one(overrides=["workload.salt=cache_salt", "engine.name=sglang"])
+        self.assertEqual((sglang.engine.name, sglang.workload.salt), ("sglang", "cache_salt"))
         with self.assertRaisesRegex(ConfigError, "unknown salt 'prefix'; use"):
             self.load(overrides=["workload.salt=prefix"])
 
@@ -167,6 +169,7 @@ class LoaderRules(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "engine.name=quettaserve does not take it"):
             self.load(overrides=["mode.chunk_usage=true", "engine.name=quettaserve"])
         self.assertTrue(self.one(overrides=["mode.chunk_usage=true"]).mode.chunk_usage)
+        self.assertTrue(self.one(overrides=["mode.chunk_usage=true", "engine.name=sglang"]).mode.chunk_usage)
 
     def test_unknown_set_key(self):
         with self.assertRaisesRegex(ConfigError, r"--set: unknown key 'engine.tensor_parallel'"):
@@ -330,6 +333,18 @@ class LoaderRules(unittest.TestCase):
                 self.assertRaisesRegex(ConfigError, f"quettaserve runs on CUDA only.*{backend}"),
             ):
                 self.load(overrides=["engine.name=quettaserve", f"hardware.backend={backend}", "engine.dtype=bfloat16"])
+
+    def test_sglang_runs_on_cuda_and_rocm_only(self):
+        for backend in ("tpu", "neuron"):
+            with (
+                self.subTest(backend),
+                self.assertRaisesRegex(ConfigError, f"sglang runs on CUDA and ROCm only.*{backend}"),
+            ):
+                self.load(overrides=["engine.name=sglang", f"hardware.backend={backend}", "engine.dtype=bfloat16"])
+        for backend in ("cuda", "rocm"):
+            self.assertEqual(
+                self.one(overrides=["engine.name=sglang", f"hardware.backend={backend}"]).engine.name, "sglang"
+            )
 
     def test_empty_step_points_are_refused(self):
         self.write("grids.yaml", {**GRIDS, "step_points": []})

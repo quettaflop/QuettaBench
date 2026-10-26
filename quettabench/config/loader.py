@@ -47,6 +47,9 @@ RUN_KEYS = ("model", "engine", "workload", "mode", "hardware", "matrix")
 HARDWARE_FILE_KEYS = ("world", "timing_steps", "max_seq_headroom", "collective", "provision")
 GRIDS_KEYS = ("grids", "step_points")
 RATE_ARRIVALS = ("poisson", "ramp", "burst")
+# Engines whose OpenAI server takes stream_options.continuous_usage_stats and cache_salt; SGLang 0.5.22 has both
+# (protocol.py StreamOptions and CompletionRequest/ChatCompletionRequest), its salt keyed into the radix tree.
+REQUEST_FIELD_ENGINES = ("vllm", "sglang")
 # A session timeout must cover the profile's longest turn at this pace, the floor; a server decoding slower than
 # 5 tokens/s needs mode.timeout raised above it.
 SLOWEST_TOKEN_S = 0.2
@@ -270,6 +273,8 @@ def _validate(values, origins, allow_unverified, where):
         raise ConfigError(f"{where}: nsys traces CUDA; hardware.backend={backend} has none")
     if values["engine.name"] == "quettaserve" and backend in OTHER_ACCELERATORS:
         raise ConfigError(f"{where}: engine.name=quettaserve runs on CUDA only; hardware.backend={backend}")
+    if values["engine.name"] == "sglang" and backend in ("tpu", "neuron"):
+        raise ConfigError(f"{where}: engine.name=sglang runs on CUDA and ROCm only; hardware.backend={backend}")
     if values["mode.mode"] == "probe" and not values["mode.probe"]:
         raise ConfigError(f"{where}: mode=probe needs mode.probe, a quettabench.probes module")
     if values["engine.attention"] in ("mla", "hybrid") and values["engine.kv_bytes_per_token"] is None:
@@ -346,14 +351,14 @@ def _validate(values, origins, allow_unverified, where):
                 f"{where}: mode.timeout={values['mode.timeout']} s cannot cover {source}'s {osl}-token turns at "
                 f"{SLOWEST_TOKEN_S * 1000:g} ms a token ({osl * SLOWEST_TOKEN_S:.0f} s); a cut turn ends its session"
             )
-    if values["mode.chunk_usage"] and values["engine.name"] != "vllm":
+    if values["mode.chunk_usage"] and values["engine.name"] not in REQUEST_FIELD_ENGINES:
         raise ConfigError(
-            f"{where}: mode.chunk_usage asks vLLM for continuous_usage_stats; "
+            f"{where}: mode.chunk_usage asks the server for continuous_usage_stats; "
             f"engine.name={values['engine.name']} does not take it"
         )
-    if values["workload.salt"] == "cache_salt" and values["engine.name"] != "vllm":
+    if values["workload.salt"] == "cache_salt" and values["engine.name"] not in REQUEST_FIELD_ENGINES:
         raise ConfigError(
-            f"{where}: workload.salt=cache_salt sends vLLM's cache_salt request field; "
+            f"{where}: workload.salt=cache_salt sends the cache_salt request field; "
             f"engine.name={values['engine.name']} does not take it, so use workload.salt=text"
         )
     if values["mode.grid"] and values["workload.prompt_mode"] == "corpus" and values["mode.return_outputs"] == "none":
