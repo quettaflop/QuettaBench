@@ -27,6 +27,7 @@ from quettabench.engines import launcher
 from quettabench.engines.base import EngineAdapter, LaunchSpec, register
 from quettabench.metrics.summary import NO_COUNT, RequestResult, spec_decode_counts
 from quettabench.profiling import engine_side
+from quettabench.workloads.agentx import BlockBodies
 from quettabench.workloads.base import Request
 from quettabench.workloads.grid import distinct_ids
 
@@ -331,12 +332,14 @@ async def _stream_completions(
     tools: list | None = None,
     cache_salt: str | None = None,
     chunk_usage: bool = False,
+    prompt_bytes: bytes | None = None,
 ) -> RequestResult:
+    """prompt_bytes is the prompt as its JSON array, spliced into the body as it is."""
     if tools:
         return RequestResult(
             success=False, e2el=0.0, error="completions backend cannot send a tool schema", error_kind="client_error"
         )
-    prompt = resolve_prompt(prompt_token_ids, messages)
+    prompt = prompt_bytes or resolve_prompt(prompt_token_ids, messages)
     if prompt is None:
         return RequestResult(
             success=False,
@@ -348,7 +351,7 @@ async def _stream_completions(
     headers = _headers(api_key, extra_headers, request_id)
     payload = _payload(
         model,
-        {"prompt": prompt},
+        {} if prompt_bytes else {"prompt": prompt},
         max_tokens,
         temperature,
         ignore_eos,
@@ -359,6 +362,11 @@ async def _stream_completions(
         cache_salt,
         chunk_usage,
     )
+    if prompt_bytes:
+        # json.dumps of a 100K-token id list takes 10 ms of a client loop that may stall 5 ms at most.
+        body = {"data": b'{"prompt":' + prompt_bytes + b"," + json.dumps(payload).encode()[1:]}
+    else:
+        body = {"json": payload}
 
     start_time = time.perf_counter()
     ttft = None
@@ -375,14 +383,14 @@ async def _stream_completions(
     chunk_tokens = array("q")
 
     try:
-        async with session.post(url, headers=headers, json=payload) as resp:
+        async with session.post(url, headers=headers, **body) as resp:
             if resp.status != 200:
-                body = await resp.text()
+                reply = await resp.text()
                 return RequestResult(
                     sent_perf_s=start_time,
                     success=False,
                     e2el=time.perf_counter() - start_time,
-                    error=f"HTTP {resp.status}: {body[:200]}",
+                    error=f"HTTP {resp.status}: {reply[:200]}",
                     error_kind="http_error",
                 )
 
@@ -587,12 +595,20 @@ class HttpDriver(Driver):
         request_id=None,
         capture_text=False,
         chunk_usage=False,
+        prompt_bytes=None,
     ) -> RequestResult:
-        extra = {}
+        """prompt_bytes is a hash-block request's prompt as the session dispatcher's BlockBodies built it; without
+        it the request's blocks are formatted here, every one of them."""
+        extra: dict = {}
         if chunk_usage:
             extra["chunk_usage"] = True
         if request.prompt_token_ids:
             extra["prompt_token_ids"] = request.prompt_token_ids
+        elif request.block_ids is not None:
+            if self.endpoint != "completions":
+                error = "a hash-block prompt is token ids, which only /v1/completions takes"
+                return RequestResult(success=False, e2el=0.0, error=error, error_kind="client_error")
+            extra["prompt_bytes"] = prompt_bytes or BlockBodies().prompt_bytes(request)
         if capture_text:
             extra["capture_text"] = True
         if request.tools:

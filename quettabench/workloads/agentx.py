@@ -49,6 +49,39 @@ def block_tokens(scope: str, ids_bytes: bytes, prompt_len: int) -> np.ndarray:
     return tokens
 
 
+TOKEN_WIDTH = len(str(TOKEN_ID_HIGH - 1))
+# Each token id as JSON text, right-aligned to one width with a comma after it, so formatting a block is one lookup;
+# the leading spaces are JSON whitespace and parse away.
+TOKEN_TEXT = np.frombuffer(b"".join(f"{v:>{TOKEN_WIDTH}},".encode() for v in range(TOKEN_ID_HIGH)), np.uint8).reshape(
+    TOKEN_ID_HIGH, TOKEN_WIDTH + 1
+)
+
+
+class BlockBodies:
+    """One play's prompts as JSON arrays, block by block: a block is formatted the first time a turn of the play
+    sends it, and a turn joins its blocks, so each turn costs a join and only its new blocks. The session dispatcher
+    holds one per open play and drops it when the play ends."""
+
+    def __init__(self):
+        self.scope: str | None = None
+        self.blocks: dict[int, bytes] = {}
+
+    def prompt_bytes(self, request) -> bytes:
+        if request.block_scope != self.scope:
+            self.scope, self.blocks = request.block_scope, {}
+        ids = np.frombuffer(request.block_ids, np.int32)
+        if request.prompt_len != len(ids) * BLOCK_TOKENS:
+            text = TOKEN_TEXT[block_tokens(request.block_scope, request.block_ids, request.prompt_len)]
+            return b"[" + text.tobytes()[:-1] + b"]"
+        keys = ids.tolist()
+        cold = list(dict.fromkeys(k for k in keys if k not in self.blocks))
+        if cold:
+            tokens = block_tokens(request.block_scope, np.asarray(cold, np.int32).tobytes(), len(cold) * BLOCK_TOKENS)
+            for key, row in zip(cold, TOKEN_TEXT[tokens].reshape(len(cold), -1)):
+                self.blocks[key] = row.tobytes()[:-1]
+        return b"[" + b",".join([self.blocks[k] for k in keys]) + b"]"
+
+
 # AIPerf joins a subagent to a root turn starting this close after its end (_JOIN_EPSILON_SECONDS).
 JOIN_EPSILON_S = 1e-6
 

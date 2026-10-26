@@ -45,6 +45,7 @@ from ..metrics.summary import (
     usage_gate,
     withhold_latency,
 )
+from ..workloads.agentx import BlockBodies
 from ..workloads.arrival import offered_rate, parse_arrival, rebase_arrivals
 from ..workloads.base import Request
 from ..workloads.plan import freeze, sent_digest, spliced_at
@@ -1318,7 +1319,7 @@ class SessionDispatcher:
                 flat.append(r)
         return flat, self.by_turn, self.served, self.start
 
-    async def _dispatch(self, request, index, scheduled_at_s=None):
+    async def _dispatch(self, request, index, scheduled_at_s=None, bodies=None):
         sid, turn = request.session_id, request.turn
 
         def elapsed():
@@ -1330,9 +1331,10 @@ class SessionDispatcher:
         async with self.slots if gated else no_limit():
             granted = elapsed()
             self.executed[sid, turn] = sent_digest(request, spliced_at(request, self.trace.replies))
+            prompt = {"prompt_bytes": bodies.prompt_bytes(request)} if bodies is not None else {}
             # The reply text is read only to splice it into a later prompt, so only live replies ask for it.
             result = await self.send(
-                request, capture_text=self.trace.live_replies, request_id=self.request_id(sid, turn, index)
+                request, capture_text=self.trace.live_replies, request_id=self.request_id(sid, turn, index), **prompt
             )
         result.sent_digest = self.executed[sid, turn]
         annotate_request_observability(
@@ -1408,22 +1410,26 @@ class SessionDispatcher:
                 f"recorded={'on' if p.use_recorded_waits else 'off'}"
             )
 
-    async def _turns(self, turns, index_of, arrive_at_s=None, subagents=()):
+    async def _turns(self, turns, index_of, arrive_at_s=None, subagents=(), bodies=None):
         """One agent playing a session: its turns in order, each after the recorded wait; a failed turn ends the play.
         A subagent starts once its spawning turn completes (with the turn's send under spawn_on_send) and runs beside
         the root; the turn it joins goes out as soon as it is done, with no wait, as AgentX sends a join turn. The
-        play ends when every chain it started has, and finishes at the last of their completions."""
+        play ends when every chain it started has, and finishes at the last of their completions. A hash-block play
+        formats its prompts through one BlockBodies, which its subagents share."""
         last = len(turns) - 1
         result = None
         started: dict = {}
+        if bodies is None and turns[0].block_ids is not None:
+            bodies = BlockBodies()
         try:
             for request in turns:
-                self._start_subagents(subagents, started, request.turn, True, index_of)
-                result = await self._dispatch(request, index_of(request), arrive_at_s if request.turn == 0 else None)
+                self._start_subagents(subagents, started, request.turn, True, index_of, bodies)
+                arrive = arrive_at_s if request.turn == 0 else None
+                result = await self._dispatch(request, index_of(request), arrive, bodies)
                 self._record(request, result)
                 if not result.success:
                     break
-                self._start_subagents(subagents, started, request.turn, False, index_of)
+                self._start_subagents(subagents, started, request.turn, False, index_of, bodies)
                 joining = [
                     task
                     for k, task in started.items()
@@ -1444,14 +1450,14 @@ class SessionDispatcher:
         self.last_done[turns[0].session_id] = max(self.last_done[c] for c in chains if c in self.last_done)
         return result
 
-    def _start_subagents(self, subagents, started, turn, on_send, index_of):
+    def _start_subagents(self, subagents, started, turn, on_send, index_of, bodies):
         for k, sub in enumerate(subagents):
             if sub.spawn_after_turn == turn and sub.spawn_on_send == on_send:
-                started[k] = asyncio.create_task(self._subagent(sub, index_of))
+                started[k] = asyncio.create_task(self._subagent(sub, index_of, bodies))
 
-    async def _subagent(self, sub, index_of):
+    async def _subagent(self, sub, index_of, bodies):
         await asyncio.sleep(sub.start_delay_ms / 1000)
-        await self._turns(list(sub.turns), index_of)
+        await self._turns(list(sub.turns), index_of, bodies=bodies)
 
     async def _open(self):
         n = len(self.sessions)

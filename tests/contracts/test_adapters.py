@@ -18,6 +18,7 @@ from quettabench.engines.drivers import HttpDriver, InProcessDriver
 from quettabench.profiling import engine_side
 from quettabench.workloads.base import Request
 from quettabench.workloads.grid import GridTrace
+from quettabench.workloads.sessions import SessionTrace
 from tests.golden._harness import ENV_OVERRIDE, FIXTURES, REPO
 
 
@@ -305,6 +306,17 @@ class GridDriver(unittest.TestCase):
                 "none": "http://127.0.0.1:8000/v1/completions",
             },
         )
+
+    def test_a_session_trace_of_hash_blocks_goes_to_completions_and_one_of_messages_to_chat(self):
+        spec = vllm_adapter.ADAPTER.translate(self.cfg())
+        handle = launcher.NoServer(Path("r"), endpoint="http://127.0.0.1:8000")
+        blocks = Request([], 64, session_id=0, turn=0, block_ids=bytes(4), block_scope="row")
+        messages = Request([], 0, session_id=0, turn=0, messages=[{"role": "user", "content": "hi"}])
+        urls = [
+            vllm_adapter.ADAPTER.driver(spec, handle, SessionTrace([r], "s.jsonl", "jsonl")).url
+            for r in (blocks, messages)
+        ]
+        self.assertEqual(urls, ["http://127.0.0.1:8000/v1/completions", "http://127.0.0.1:8000/v1/chat/completions"])
 
 
 def sglang_cfg(*sets):

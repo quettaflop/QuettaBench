@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 import aiohttp
+import numpy as np
 
 from quettabench import cli, compare
 from quettabench.config import loader
@@ -34,6 +35,7 @@ from quettabench.metrics.results import RunWriter, jsonl_row
 from quettabench.metrics.step_fit import fit_run
 from quettabench.metrics.summary import RequestResult, annotate_request_observability
 from quettabench.modes import serve
+from quettabench.workloads.agentx import BlockBodies, block_tokens
 from quettabench.workloads.base import Request
 from tests.contracts import helpers
 from tests.golden._harness import FIXTURES, REPO, compare_path, fresh_import, grid_argv, run_grid_cli
@@ -276,6 +278,38 @@ class BoundDriver(unittest.TestCase):
                 return await drv.reset()
 
         self.assertEqual(asyncio.run(go()), "prefix cache reset via http://h:8000/reset_prefix_cache")
+
+
+class HashBlockBodies(unittest.TestCase):
+    def send(self, endpoint, request, **kw):
+        with helpers.serve() as (url, posts):
+            path = "/v1/completions" if endpoint == "completions" else "/v1/chat/completions"
+            driver = HttpDriver(endpoint, url=url + path, model="m")
+
+            async def go():
+                async with driver.session(1):
+                    return await driver.send(request, **kw)
+
+            return asyncio.run(go()), posts
+
+    def test_the_posted_prompt_is_the_blocks_tokens_and_the_rest_of_the_body_as_ever(self):
+        ids = np.asarray([3, 9, 4], np.int32).tobytes()
+        request = Request([], 192, output_length=2, block_ids=ids, block_scope="row:abc")
+        bodies = BlockBodies()
+        for kw in ({}, {"prompt_bytes": bodies.prompt_bytes(request)}):
+            with self.subTest(prompt_bytes="prompt_bytes" in kw):
+                result, posts = self.send("completions", request, ignore_eos=True, min_tokens=2, **kw)
+                (_, body) = posts[0]
+                self.assertEqual(body["prompt"], block_tokens("row:abc", ids, 192).tolist())
+                self.assertEqual((body["model"], body["max_tokens"], body["min_tokens"]), ("m", 2, 2))
+                self.assertTrue(body["ignore_eos"] and body["stream"])
+                self.assertTrue(result.success)
+                self.assertEqual(result.input_tokens, 192)
+
+    def test_a_hash_block_prompt_is_refused_by_chat(self):
+        request = Request([], 64, output_length=2, block_ids=bytes(4), block_scope="row")
+        result, posts = self.send("chat", request)
+        self.assertEqual((result.success, result.error_kind, posts), (False, "client_error", []))
 
 
 class GridOverHttp(unittest.TestCase):
