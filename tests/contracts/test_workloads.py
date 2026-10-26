@@ -1552,7 +1552,7 @@ class HashBlockPrompts(unittest.TestCase):
             json.loads(asyncio.run(bodies.prompt_bytes(odd))), block_tokens("row", odd.block_ids, 100).tolist()
         )
 
-    def test_a_cold_turn_gives_the_loop_back_between_slices_and_a_warm_one_never(self):
+    def test_a_cold_turn_gives_the_loop_back_after_each_slice_and_a_warm_one_never(self):
         def drive(coroutine):
             yields = 0
             while True:
@@ -1565,7 +1565,7 @@ class HashBlockPrompts(unittest.TestCase):
         bodies = BlockBodies()
         request = block_request(np.arange(2 * COLD_BLOCKS_PER_SLICE + 1, dtype=np.int32).tobytes())
         cold, yields = drive(bodies.prompt_bytes(request))
-        self.assertEqual(yields, 2)
+        self.assertEqual(yields, 3)
         self.assertEqual(json.loads(cold), block_tokens("row", request.block_ids, request.prompt_len).tolist())
         self.assertEqual(drive(bodies.prompt_bytes(request)), (cold, 0))
 

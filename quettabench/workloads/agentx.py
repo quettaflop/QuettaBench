@@ -65,11 +65,12 @@ COLD_BLOCKS_PER_SLICE = 256
 class BlockBodies:
     """One play's prompts as JSON arrays, block by block: a block is formatted the first time a turn of the play
     sends it, and a turn joins its blocks, so each turn costs a join and only its new blocks. New blocks are
-    formatted COLD_BLOCKS_PER_SLICE at a time with the event loop given back between slices. The session dispatcher
-    holds one per open play and drops it when the play ends."""
+    formatted COLD_BLOCKS_PER_SLICE at a time with the event loop given back after each slice; the join is one copy.
+    The session dispatcher holds one per open play and drops it when the play ends."""
 
     def __init__(self):
         self.scope: str | None = None
+        # Hash id -> the block's text with its trailing comma, so a prompt is one join with the last comma cut.
         self.blocks: dict[int, bytes] = {}
 
     async def prompt_bytes(self, request) -> bytes:
@@ -83,13 +84,16 @@ class BlockBodies:
         keys = ids.tolist()
         cold = list(dict.fromkeys(k for k in keys if k not in blocks))
         for start in range(0, len(cold), COLD_BLOCKS_PER_SLICE):
-            if start:
-                await asyncio.sleep(0)
             piece = cold[start : start + COLD_BLOCKS_PER_SLICE]
             tokens = block_tokens(request.block_scope, np.asarray(piece, np.int32).tobytes(), len(piece) * BLOCK_TOKENS)
             for key, row in zip(piece, TOKEN_TEXT[tokens].reshape(len(piece), -1)):
-                blocks[key] = row.tobytes()[:-1]
-        return b"[" + b",".join([blocks[k] for k in keys]) + b"]"
+                blocks[key] = row.tobytes()
+            await asyncio.sleep(0)
+        if not keys:
+            return b"[]"
+        parts = [b"[", *(blocks[k] for k in keys), b"]"]
+        parts[-2] = parts[-2][:-1]
+        return b"".join(parts)
 
 
 # AIPerf joins a subagent to a root turn starting this close after its end (_JOIN_EPSILON_SECONDS).
