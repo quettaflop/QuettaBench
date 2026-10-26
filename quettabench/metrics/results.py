@@ -283,8 +283,9 @@ def jsonl_row(r, **extra):
 
 
 # A row's long series (a reply's per-chunk timings and characters) are converted and encoded this many entries at a
-# time: 2,048 take about 0.4 ms, where a 60K-token reply's whole row took 25 ms of the event loop.
-ROW_SLICE = 2048
+# time: 512 take about 0.1 ms, where a 60K-token reply's whole row takes 40 ms of the event loop. Each step shares a
+# loop turn with every other ready task (1M-token prompts measured 1 to 5 ms a step), so it is kept small.
+ROW_SLICE = 512
 
 
 def row_steps(result, extra):
