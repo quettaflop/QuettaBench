@@ -52,10 +52,6 @@ run cfg *args:
 dry-run cfg *args:
     {{python_bin}} -m quettabench.cli run {{cfg}} --dry-run {{args}}
 
-# Same as run; the matrix: block in the run yaml makes one results/<run>/ per point
-sweep cfg *args:
-    {{python_bin}} -m quettabench.cli run {{cfg}} {{args}}
-
 # Before a run on a new box: the yaml, the trace file, the client at --agents on a fake server, then --server PORT
 confirm cfg *args:
     {{python_bin}} -m tools.confirm {{cfg}} {{args}}

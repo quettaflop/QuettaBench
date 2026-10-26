@@ -4,7 +4,7 @@ How a run yaml's `matrix:` expands into runs, and how `--set` and the other laye
 
 ## Matrix
 
-A `matrix:` makes one run per point of its axes' product; `just sweep` is `just run`.
+A `matrix:` makes one run per point of its axes' product, all from one `just run`.
 An axis is a dotted path with a list of choices, as in `mode.concurrency: [8, 32]`.
 Paths joined by `+` are one axis that moves together: each choice lists one value per path, as in `mode.concurrency+engine.extra.vllm.max_num_seqs: [[8, 64], [32, 256]]`.
 Each point gets its own `results/<run>/`, named by the run name and the point's values.
