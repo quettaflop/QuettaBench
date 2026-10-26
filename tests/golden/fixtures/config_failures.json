@@ -1,6 +1,6 @@
 {
  "engine_unknown": {
-  "message": "unknown engine 'tgi'; known: quettaserve, vllm",
+  "message": "unknown engine 'tgi'; known: quettaserve, sglang, vllm",
   "type": "ValueError"
  },
  "ep_degree": {

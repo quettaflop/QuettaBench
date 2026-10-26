@@ -4,6 +4,8 @@ Run `python3 -m pytest tests/golden -q`. `QBENCH_GOLDEN_REGEN=1` rewrites the fi
 
 ## Fixture changes
 
+2026-10-26: `config_failures.json` `engine_unknown` lists `quettaserve, sglang, vllm` as the known engines, because the SGLang adapter registers. The engine is refused as before; only the list in the message changed.
+
 2026-10-18: no fixture changed; the session digests in `tests/contracts/test_workloads.py` moved because `source_meta()` carries `strata` (the stratum counts of a stratified sample, null otherwise). Workload hashes did not move.
 
 2026-10-18: no fixture changed; the trajectory and chat session digests in `tests/contracts/test_workloads.py` moved because `source_meta()` now carries `file_sha256`, the replayed file's digest, and `run.json` gains `summary.trace` (the source metadata with the sample's session ids in order). `workload_hash` now hashes recorded assistant content; a trace whose replies are live (ShareGPT placeholders) leaves it out as before. The fixture trajectories have no assistant turns, so their workload hashes did not move.

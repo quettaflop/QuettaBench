@@ -154,6 +154,14 @@ class LocalLauncher(unittest.TestCase):
             ("vllm", "serve", "--served-model-name", "llama", "tok", "--port", "1"),
         )
 
+    def test_a_server_with_one_served_name_answers_to_the_token_alone(self):
+        spec = LaunchSpec(adapter="sglang", served_name="llama", single_served_name=True, server_argv=("python3",))
+        self.assertEqual(launcher.tagged(spec, "tok").server_argv, ("python3", "--served-model-name", "tok"))
+        named = dataclasses.replace(spec, server_argv=("python3", "--served-model-name", "llama", "--port", "1"))
+        self.assertEqual(
+            launcher.tagged(named, "tok").server_argv, ("python3", "--served-model-name", "tok", "--port", "1")
+        )
+
 
 DOCKER_YAML = launcher.REPO / "configs" / "runs" / "llama-tp1-docker.yaml"
 

@@ -473,7 +473,7 @@ class LoaderRules(unittest.TestCase):
         self.assertEqual([c.run_name for c in configs], ["r-model_w_llama", "r-model.._x"])
 
     def test_an_engine_without_an_adapter_is_refused_at_load(self):
-        for name in ("sglang", "trtllm"):
+        for name in ("trtllm", "lmdeploy"):
             with (
                 self.subTest(name),
                 self.assertRaisesRegex(ConfigError, rf"unknown name '{name}'; .*vllm.*quettaserve"),

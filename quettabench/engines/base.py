@@ -36,6 +36,8 @@ class LaunchSpec:
     cwd: str | None = None
     health_path: str = "/health"
     served_name: str = ""  # the model name requests send; set when the server can also answer to a launch token
+    # True: the server takes one served name, so the launch token replaces it; it does not check a request's model.
+    single_served_name: bool = False
     api_key_env: str = ""  # the env entry holding the server's bearer key, sent on discovery when attaching
     port: int = 8000
     instrumentation: str = "none"
@@ -90,7 +92,8 @@ SCALARS = (str, int, float, bool)
 
 
 def extra_fragments(engine, extra, taken):
-    """api_key is left to the env (API_KEY_ENV)."""
+    """Extra scalars as flags after the table's; api_key never goes on argv, the adapter puts it in the env or refuses
+    it. A key the table already sets is refused."""
     if not isinstance(extra, dict):
         raise UnsupportedField(engine, f"extra.{engine}", "expected a mapping of flag: value")
     argv, kwargs = [], {}

@@ -1,4 +1,4 @@
-"""Engine adapters: LaunchSpec data and the vllm and quettaserve translations."""
+"""Engine adapters: LaunchSpec data and the vllm, sglang and quettaserve translations."""
 
 import contextlib
 import dataclasses
@@ -13,7 +13,7 @@ from unittest import mock
 from quettabench import cli
 from quettabench.config import loader
 from quettabench.config.schema import ConfigError
-from quettabench.engines import base, launcher, quettaserve, vllm as vllm_adapter
+from quettabench.engines import base, launcher, quettaserve, sglang, vllm as vllm_adapter
 from quettabench.engines.drivers import HttpDriver, InProcessDriver
 from quettabench.profiling import engine_side
 from quettabench.workloads.base import Request
@@ -305,6 +305,131 @@ class GridDriver(unittest.TestCase):
                 "none": "http://127.0.0.1:8000/v1/completions",
             },
         )
+
+
+def sglang_cfg(*sets):
+    (cfg,) = loader.load(RUNS / "llama.yaml", [*PINNED, "engine.name=sglang", *sets], env={})
+    return cfg
+
+
+def sglang_spec(*sets):
+    return sglang.ADAPTER.translate(sglang_cfg(*sets))
+
+
+def flag_value(argv, name):
+    return argv[argv.index(name) + 1]
+
+
+class SglangArgv(unittest.TestCase):
+    def test_llama_is_the_sglang_launch_server_argv(self):
+        spec = sglang_spec()
+        self.assertEqual(
+            list(spec.server_argv),
+            [
+                "python3",
+                "-m",
+                "sglang.launch_server",
+                "--model-path",
+                "<MODEL>",
+                "--port",
+                "8000",
+                "--tp-size",
+                "1",
+                "--dtype",
+                "float16",
+                "--context-length",
+                "9216",
+                "--mem-fraction-static",
+                "0.9",
+                "--disable-radix-cache",
+                "--trust-remote-code",
+                "--enable-metrics",
+                "--enable-cache-report",
+            ],
+        )
+        self.assertEqual((spec.env, spec.health_path, spec.port, spec.api_key_env), ({}, "/health", 8000, ""))
+
+    def test_the_switches_map_to_sglang_flags(self):
+        argv = list(
+            sglang_spec(
+                "engine.tp=4",
+                "engine.pp=2",
+                "engine.ep=true",
+                "engine.prefix_caching=true",
+                "engine.cudagraph=false",
+                "engine.kv_cache_dtype=fp8_e4m3",
+                "engine.max_model_len=null",
+            ).server_argv
+        )
+        self.assertEqual((flag_value(argv, "--pp-size"), flag_value(argv, "--ep-size")), ("2", "4"))
+        self.assertEqual(flag_value(argv, "--kv-cache-dtype"), "fp8_e4m3")
+        self.assertEqual(flag_value(argv, "--cuda-graph-backend-decode"), "disabled")
+        self.assertEqual(flag_value(argv, "--cuda-graph-backend-prefill"), "disabled")
+        for absent in ("--disable-radix-cache", "--context-length", "--disable-cuda-graph"):
+            self.assertNotIn(absent, argv)
+        plain = sglang_spec().server_argv
+        for absent in ("--pp-size", "--ep-size", "--kv-cache-dtype", "--cuda-graph-backend-decode"):
+            self.assertNotIn(absent, plain)
+
+    def test_a_dtype_sglang_does_not_take_is_refused_before_launch(self):
+        for setting in ("engine.kv_cache_dtype=fp8", "engine.kv_cache_dtype=fp8_ds_mla", "engine.dtype=fp8"):
+            with self.subTest(setting), self.assertRaisesRegex(base.UnsupportedField, "SGLang takes one of"):
+                sglang_spec(setting)
+
+    def test_extra_scalars_are_flags_after_the_table_and_may_not_restate_it(self):
+        spec = sglang_spec(
+            "engine.extra.sglang={chunked_prefill_size: 4096, enable_hierarchical_cache: true, x: false}"
+        )
+        self.assertEqual(list(spec.server_argv[-3:]), ["--chunked-prefill-size", "4096", "--enable-hierarchical-cache"])
+        self.assertNotIn("--x", spec.server_argv)
+        for value in ("{tp_size: 2}", "{mem_fraction_static: 0.5}", "{enable_metrics: true}", "{bs: [1, 2]}"):
+            with self.subTest(value=value), self.assertRaises(base.UnsupportedField):
+                sglang_spec(f"engine.extra.sglang={value}")
+
+    def test_fields_sglang_cannot_carry_are_refused(self):
+        for setting, field in (
+            ("engine.instrumentation=torch", "instrumentation=torch"),
+            ("engine.layers=2", "layers=2"),
+            ("engine.serving_style=disagg:1p1d", "serving_style=disagg:1p1d"),
+            ("mode.return_outputs=text", "return_outputs=text"),
+            ("engine.extra.sglang={api_key: sk-1}", "extra.sglang.api_key"),
+        ):
+            with self.subTest(setting), self.assertRaisesRegex(base.UnsupportedField, field):
+                sglang_spec(setting)
+
+    def test_the_launch_token_replaces_the_one_served_name_and_requests_keep_the_model(self):
+        spec = sglang_spec()
+        tagged = launcher.tagged(spec, "tok")
+        self.assertEqual(tagged.server_argv[-2:], ("--served-model-name", "tok"))
+        named = sglang_spec("engine.extra.sglang={served_model_name: llama}")
+        self.assertEqual(named.served_name, "llama")
+        self.assertEqual(launcher.tagged(named, "tok").server_argv[-2:], ("--served-model-name", "tok"))
+        handle = launcher.NoServer(Path("r"), endpoint="http://127.0.0.1:8000")
+        drivers = [sglang.ADAPTER.driver(launcher.tagged(s, "tok"), handle) for s in (spec, named)]
+        self.assertEqual([d.model for d in drivers], ["<MODEL>", "llama"])
+
+    def test_every_run_reaches_sglang_over_http(self):
+        cfg = sglang_cfg()
+        self.assertTrue(sglang.ADAPTER.needs_server(cfg))
+        handle = launcher.NoServer(Path("r"), endpoint="http://127.0.0.1:8000")
+        chat = mock.Mock(**{"requests.return_value": [Request([], 3, messages=[{"role": "user"}])]})
+        drivers = {
+            name: sglang.ADAPTER.driver(sglang_spec(), handle, trace)
+            for name, trace in (("chat", chat), ("none", None))
+        }
+        self.assertEqual(drivers["chat"].url, "http://127.0.0.1:8000/v1/chat/completions")
+        self.assertEqual(drivers["none"].url, "http://127.0.0.1:8000/v1/completions")
+        self.assertEqual({d.backend_name for d in drivers.values()}, {"sglang"})
+
+    def test_a_container_binds_every_interface_and_a_local_server_only_loopback(self):
+        self.assertNotIn("--host", sglang_spec().server_argv)
+        argv = list(sglang_spec("hardware.launcher=docker", "engine.image=lmsysorg/sglang:v0.5.22").server_argv)
+        self.assertEqual(flag_value(argv, "--host"), "0.0.0.0")
+
+    def test_the_provisioned_python_runs_sglang_and_nsys_prefixes_it(self):
+        spec = sglang_spec("hardware.provision.py=/venv/bin/python3", "engine.instrumentation=nsys", "run_name=r1")
+        self.assertEqual(list(spec.server_argv[:3]), ["nsys", "profile", "-t"])
+        self.assertEqual(list(spec.server_argv[7:10]), ["/venv/bin/python3", "-m", "sglang.launch_server"])
 
 
 def quettaserve_spec(name, cell, link="nvlink", sets=()):

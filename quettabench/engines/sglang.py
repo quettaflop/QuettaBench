@@ -1,0 +1,137 @@
+"""SGLang adapter: one field table gives the `python -m sglang.launch_server` argv (flags as of SGLang 0.5.22)."""
+
+from quettabench.config.schema import ConfigError
+from quettabench.engines.base import (
+    EngineAdapter,
+    LaunchSpec,
+    UnsupportedField,
+    extra_fragments,
+    flag,
+    nsys_argv,
+    register,
+    switch_off,
+    unless,
+)
+from quettabench.engines.drivers import HttpDriver
+from quettabench.engines.vllm import chat_requests
+
+SERVER_MODULE = "sglang.launch_server"
+# Metrics mounts /metrics; cache report puts usage.prompt_tokens_details.cached_tokens in every reply.
+SERVER_FLAGS = ("--trust-remote-code", "--enable-metrics", "--enable-cache-report")
+# The choices server_args.py 0.5.22 accepts; anything else stops the server at argument parsing.
+DTYPES = ("auto", "half", "float16", "bfloat16", "float", "float32")
+KV_CACHE_DTYPES = ("auto", "fp8_e5m2", "fp8_e4m3", "mxfp8", "bf16", "bfloat16", "nvfp4", "fp4_mx_block16")
+
+
+def one_of(choices, field_name, name, default=None):
+    """The flag when the value is one SGLang accepts, nothing at default; anything else is refused before launch."""
+
+    def to_argv(v):
+        if v == default:
+            return []
+        if v not in choices:
+            raise UnsupportedField("sglang", f"{field_name}={v}", f"SGLang takes one of {', '.join(choices)}")
+        return [name, str(v)]
+
+    return to_argv
+
+
+def cuda_graphs(v):
+    """The per-phase backends replace the deprecated --disable-cuda-graph; both phases off is what it did."""
+    return [] if v else ["--cuda-graph-backend-decode", "disabled", "--cuda-graph-backend-prefill", "disabled"]
+
+
+def aggregated_only(v):
+    if v != "aggregated":
+        raise UnsupportedField("sglang", f"serving_style={v}", "no launch splits the GPUs into pools")
+    return []
+
+
+# EngineCfg field -> argv fragment. ep is a switch here and a size in SGLang, so translate adds it with tp.
+FIELDS = {
+    "model": flag("--model-path"),
+    "port": flag("--port"),
+    "tp": flag("--tp-size"),
+    "pp": unless(1, "--pp-size"),
+    "ep": lambda v: [],
+    "dtype": one_of(DTYPES, "dtype", "--dtype"),
+    "kv_cache_dtype": one_of(KV_CACHE_DTYPES, "kv_cache_dtype", "--kv-cache-dtype", default="auto"),
+    "quant": lambda v: [],  # server reads it from the checkpoint
+    "max_model_len": unless(None, "--context-length"),
+    "gpu_util": flag("--mem-fraction-static"),
+    "prefix_caching": switch_off("--disable-radix-cache"),
+    "cudagraph": cuda_graphs,
+    "serving_style": aggregated_only,
+}
+
+
+class SglangAdapter(EngineAdapter):
+    name = "sglang"
+    supports = frozenset(FIELDS) | {"extra", "instrumentation", "image", "env"}
+
+    def translate(self, cfg, run_dir=None):
+        self.refuse_unsupported(cfg)
+        engine = cfg.engine
+        if engine.model is None:
+            raise ConfigError("sglang: engine.model is required to launch")
+        if engine.instrumentation == "torch":
+            raise UnsupportedField("sglang", "instrumentation=torch", "no profiler env var in the repo")
+        if engine.layers is not None:
+            raise UnsupportedField(
+                "sglang",
+                f"layers={engine.layers}",
+                "layer-truncated runs load a truncated checkpoint dir as engine.model",
+            )
+        if cfg.mode.return_outputs != "none":
+            raise UnsupportedField(
+                "sglang", f"return_outputs={cfg.mode.return_outputs}", "qbench builds no SGLang engine in-process"
+            )
+        extra = engine.extra.get("sglang", {})
+        if isinstance(extra, dict) and extra.get("api_key") is not None:
+            raise UnsupportedField(
+                "sglang", "extra.sglang.api_key", "SGLang reads its key from --api-key only, and argv is not secret"
+            )
+        argv = [a for name, to_argv in FIELDS.items() for a in to_argv(getattr(engine, name))]
+        if engine.ep:
+            argv += ["--ep-size", str(engine.tp)]
+        if cfg.hardware.launcher == "docker":
+            # SGLang binds 127.0.0.1 by default, which a container's published port does not reach.
+            argv += ["--host", "0.0.0.0"]
+        argv += SERVER_FLAGS
+        taken = {a[2:].replace("-", "_") for a in argv if a.startswith("--")}
+        extra_argv, _ = extra_fragments("sglang", extra, taken)
+        py = cfg.hardware.provision.get("py") or "python3"
+        server = [py, "-m", SERVER_MODULE, *argv, *extra_argv]
+        if engine.instrumentation == "nsys":
+            server = nsys_argv(cfg, run_dir) + server
+        return LaunchSpec(
+            adapter=self.name,
+            server_argv=tuple(server),
+            env={str(k): str(v) for k, v in engine.env.items()},
+            health_path="/health",
+            served_name=str(extra.get("served_model_name") or engine.model),
+            single_served_name=True,
+            port=engine.port,
+            image=engine.image,
+            instrumentation=engine.instrumentation,
+            timeout_s=cfg.mode.timeout,
+        )
+
+    def needs_server(self, cfg):
+        """Every run, a grid included: SGLang is only reached over HTTP."""
+        return True
+
+    def driver(self, spec, handle, trace=None):
+        endpoint = "chat" if chat_requests(trace) else "completions"
+        path = "/v1/chat/completions" if endpoint == "chat" else "/v1/completions"
+        return HttpDriver(
+            endpoint,
+            "sglang",
+            url=handle.endpoint + path,
+            model=spec.served_name,
+            timeout=spec.timeout_s,
+            accelerator=getattr(handle, "backend", "cuda"),
+        )
+
+
+ADAPTER = register(SglangAdapter())

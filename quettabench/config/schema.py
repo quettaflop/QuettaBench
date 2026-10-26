@@ -18,7 +18,7 @@ PROMPT_MODES = ("distinct", "clone", "corpus", "trace")
 # Allowed values per enumerated field, checked at load.
 CHOICES = {
     # One per registered adapter (engines/): an engine without one is refused at load.
-    "engine.name": ("vllm", "quettaserve", "reference"),
+    "engine.name": ("vllm", "sglang", "quettaserve", "reference"),
     "engine.attention": ("dense", "mla", "hybrid"),
     "engine.instrumentation": ("none", "nsys", "torch"),
     "workload.kind": ("live", "grid", "sessions"),

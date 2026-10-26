@@ -266,12 +266,15 @@ def port_taken(port):
 
 
 def tagged(spec, token):
-    """The spec whose server also answers to token as a model name; vLLM keeps the first name for requests."""
+    """The spec whose server also answers to token as a model name; vLLM keeps the first name for requests. A server
+    with one served name answers to the token alone, and requests still send spec.served_name."""
     argv = list(spec.server_argv)
-    if SERVED_NAME_FLAG in argv:
+    if SERVED_NAME_FLAG in argv and spec.single_served_name:
+        argv[argv.index(SERVED_NAME_FLAG) + 1] = token
+    elif SERVED_NAME_FLAG in argv:
         argv.insert(argv.index(SERVED_NAME_FLAG) + 2, token)
     else:
-        argv += [SERVED_NAME_FLAG, spec.served_name, token]
+        argv += [SERVED_NAME_FLAG, *([] if spec.single_served_name else [spec.served_name]), token]
     return replace(spec, server_argv=tuple(argv))
 
 
