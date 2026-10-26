@@ -337,6 +337,7 @@ TRAJECTORY_DATASETS = (
     "swebench-multi-turn",
     "terminalbench-multi-turn",
     "deepresearch-multi-turn",
+    "agentx",
 )
 
 
@@ -356,6 +357,8 @@ class WorkloadProfile:
     active: bool = True  # False: runnable but hidden from default listings
     # Why the profile cannot run, until its file carries what is missing; empty when it can.
     refused: str = ""
+    # AgentX only: a gap between request starts in a session longer than this is cut to it; None keeps them all.
+    idle_gap_cap_s: float | None = None
 
     @property
     def recorded_lengths(self) -> bool:

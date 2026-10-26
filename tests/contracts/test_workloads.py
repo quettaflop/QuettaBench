@@ -24,7 +24,7 @@ import numpy as np
 from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.modes.serve import make_trace_request_id
-from quettabench.workloads.agentx import BLOCK_TOKENS, block_tokens
+from quettabench.workloads.agentx import BLOCK_TOKENS, AgentxSessionTrace, IdleGapWarp, block_tokens
 from quettabench.workloads.arrival import (
     parse_arrival,
     poisson_arrivals,
@@ -645,6 +645,8 @@ class ProfileRegistryTests(unittest.TestCase):
         self.assertEqual(
             sorted(PROFILES),
             [
+                "agentx-1m",
+                "agentx-256k",
                 "chat-multiturn-short",
                 "chat-singleturn",
                 "coding-singleturn",
@@ -693,7 +695,7 @@ class ProfileRegistryTests(unittest.TestCase):
         self.assertIn("pip install -e .", proc.stderr)
 
     def test_listings_hide_inactive_profiles(self):
-        self.assertEqual(active_profiles(), ["mooncake-trace"])
+        self.assertEqual(active_profiles(), ["agentx-1m", "agentx-256k", "mooncake-trace"])
         with self.assertRaises(ValueError) as e:
             get_profile("nope")
         self.assertIn(str(active_profiles()), str(e.exception))
@@ -755,6 +757,8 @@ WARMUP = 3
 
 # Pins (workload hash, trace digest); the trace digest may move without the requests sent changing.
 PINS = {
+    "agentx-1m": ("d979f64247b70f17", "c4b8b37eddde7f92"),
+    "agentx-256k": ("46786c8ac66826bb", "a97e31d0bb3237a9"),
     "chat-multiturn-short": ("c51f134d3946f53d", "40b315fc6465cb47"),
     "deepresearch-multiturn": ("3f95464ab226ff8f", "b42b5f4449e073e1"),
     "mooncake-trace": ("a03be7b0ed268d81", "1b333bc510a3d736"),
@@ -835,6 +839,8 @@ def write_fixtures(root):
         "data/terminalbench_qwen_trajectories.jsonl": trajectory_rows("tb"),
         "data/deepresearch_trajectories.jsonl": trajectory_rows("dr"),
         "data/deepsearch_trajectories.jsonl": trajectory_rows("ds"),
+        "data/agentx_062126.jsonl": agentx_rows(),
+        "data/agentx_062126_256k.jsonl": agentx_rows()[1:],
     }
     for rel, rows in files.items():
         path = Path(root) / rel
@@ -1599,6 +1605,109 @@ class SubagentTrees(unittest.TestCase):
             trace = tree_trace()
         digests = freeze(trace).digests
         self.assertEqual(set(digests), {(r.session_id, r.turn) for r in trace.requests()})
+
+
+def agentx_request(t, n_blocks, out=5, api=1.0, first_id=0, model="claude-opus-4-8"):
+    ids = list(range(first_id, first_id + n_blocks))
+    return {"t": t, "model": model, "in": 64 * n_blocks, "out": out, "hash_ids": ids, "api_time": api, "type": "s"}
+
+
+def agentx_subagent(agent_id, t, duration_ms, requests):
+    entry = {"type": "subagent", "t": t, "agent_id": agent_id, "subagent_type": "Explore", "duration_ms": duration_ms}
+    return {**entry, "status": "completed", "requests": requests}
+
+
+def agentx_rows():
+    """Row a: a subagent listed before any root turn, a root turn with out 0, a subagent the third root turn joins,
+    a 37 s gap between request starts, and a background subagent started with its turn's send. Row b fits but for a
+    subagent request over 1000 tokens of prompt and output. Row c is two plain turns."""
+    joined = agentx_subagent("join", 1.5, 2000, [agentx_request(1.5, 1, api=0.5, first_id=50), agentx_request(2.5, 2)])
+    background = agentx_subagent("bg", 40.5, 100_000, [agentx_request(41.0, 1, first_id=70, model="claude-haiku-4-5")])
+    early = agentx_subagent("early", 0.0, 10, [agentx_request(0.0, 1, first_id=90)])
+    a = [
+        early,
+        agentx_request(0.0, 2, out=0),
+        joined,
+        agentx_request(3.0, 3),
+        agentx_request(40.0, 4),
+        background,
+        agentx_request(45.0, 5),
+    ]
+    big = agentx_subagent("big", 0.5, 10, [agentx_request(0.5, 15, out=100)])
+    b = [agentx_request(0.0, 1), big, agentx_request(5.0, 2)]
+    c = [agentx_request(0.0, 1), agentx_request(2.0, 2)]
+    return [
+        {"id": row_id, "models": ["claude-opus-4-8"], "block_size": 64, "hash_id_scope": "local", "requests": reqs}
+        for row_id, reqs in (("a", a), ("b", b), ("c", c))
+    ]
+
+
+def agentx_trace(**kw):
+    with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+        return AgentxSessionTrace(write_rows(Path(td) / "agentx.jsonl", agentx_rows()), 1000, 10.0, **kw)
+
+
+class AgentxLoader(unittest.TestCase):
+    def setUp(self):
+        self.trace = agentx_trace()
+        by_row = {s[0].metadata["source_session_id"]: s for s in self.trace.sessions()}
+        self.root = by_row["a"]
+        self.subagents = self.trace.subagents_of(self.root[0].session_id)
+
+    def test_a_row_over_the_context_limit_anywhere_in_its_tree_is_dropped_before_sampling(self):
+        meta = self.trace.source_meta()
+        self.assertEqual(len(self.trace.sessions()), 2)
+        self.assertEqual((meta["sessions_dropped_context"], meta["subagents_dropped"], meta["subagents"]), (1, 1, 2))
+
+    def test_turns_send_the_recorded_blocks_and_output_with_a_zero_sent_as_one(self):
+        first = self.root[0]
+        self.assertEqual(np.frombuffer(first.block_ids, np.int32).tolist(), [0, 1])
+        self.assertEqual((first.prompt_len, first.block_scope, first.max_tokens), (128, "a", 1))
+        self.assertEqual(first.metadata["planned_output_tokens"], 0)
+        self.assertEqual(first.metadata["source_model"], "claude-opus-4-8")
+        self.assertEqual(self.subagents[1].turns[0].metadata["source_model"], "claude-haiku-4-5")
+
+    def test_a_gap_over_the_cap_is_cut_and_each_wait_is_the_idle_time_from_one_end_to_the_next_start(self):
+        # Starts 0, 3, 40 and 45 s, each request 1 s long; 3 s to 40 s is cut to 10 s, so 40 s becomes 13 s.
+        self.assertEqual([r.metadata["tool_wait_after_ms"] for r in self.root], [2000.0, 9000.0, 4000.0, 0.0])
+        # The joined subagent's first request ends at 2 s and its second starts at 2.5 s.
+        self.assertEqual([r.metadata["tool_wait_after_ms"] for r in self.subagents[0].turns], [500.0, 0.0])
+        warp = IdleGapWarp([0.0, 30.0, 35.0], 10.0)
+        self.assertEqual([warp(t) for t in (5.0, 15.0, 30.0, 35.0)], [5.0, 10.0, 10.0, 15.0])
+
+    def test_a_subagent_spawns_off_the_turn_before_it_and_joins_the_first_turn_starting_after_its_end(self):
+        joined, background = self.subagents
+        self.assertEqual(
+            (joined.source_agent_id, joined.spawn_after_turn, joined.join_before_turn, joined.spawn_on_send),
+            ("join", 0, 2, False),
+        )
+        self.assertEqual(joined.start_delay_ms, 0.0)
+        # Spawned at 13.5 s on the warped clock, before turn 2 (13 s to 14 s) ends: it starts with that turn's send,
+        # and its first request, at 14 s, goes out 1 s after it.
+        self.assertEqual(
+            (background.source_agent_id, background.spawn_after_turn, background.join_before_turn), ("bg", 2, None)
+        )
+        self.assertTrue(background.spawn_on_send)
+        self.assertEqual(background.start_delay_ms, 1000.0)
+
+    def test_the_profiles_replay_recorded_lengths_with_idle_gaps_cut_at_ten_seconds(self):
+        for name, context in (("agentx-1m", 1048576), ("agentx-256k", 262144)):
+            profile = get_profile(name)
+            self.assertEqual((profile.dataset, profile.isl_tokens, profile.idle_gap_cap_s), ("agentx", context, 10.0))
+            self.assertTrue(profile.recorded_lengths)
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            path = write_rows(Path(td) / "agentx.jsonl", agentx_rows())
+            profile = dataclasses.replace(get_profile("agentx-256k"), file_path=path, isl_tokens=1000)
+            trace = runner.session_trace(profile, None, 42)
+        self.assertIsInstance(trace, AgentxSessionTrace)
+        self.assertEqual(trace.source_meta()["sessions_dropped_context"], 1)
+
+    def test_a_cut_session_keeps_the_subagents_of_its_kept_turns(self):
+        trace = agentx_trace(max_turns=2)
+        root = next(s for s in trace.sessions() if s[0].metadata["source_session_id"] == "a")
+        self.assertEqual(len(root), 2)
+        kept = trace.subagents_of(root[0].session_id)
+        self.assertEqual([(s.source_agent_id, s.join_before_turn) for s in kept], [("join", None)])
 
 
 if __name__ == "__main__":

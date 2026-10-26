@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Pull the gitignored trajectory datasets from R2 into data/ (`just fetch`).
-A file whose sha256 differs from data/MANIFEST.json fails the fetch."""
+"""Pull the gitignored trajectory datasets into data/ (`just fetch`): the AgentX corpus from Hugging Face, the rest
+from R2. A file whose sha256 differs from data/MANIFEST.json fails the fetch."""
 
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 PROFILE = os.environ.get("AWS_PROFILE", "r2")
@@ -19,6 +21,13 @@ MANIFEST = DEST / "MANIFEST.json"
 # Used as fetched; RUNS are raw runs that build_trajectories.py turns into replay files.
 DATASETS = ["coding_agent_prompts.jsonl"]
 TRACES = ["dr9k-v4flash.jsonl", "dsqa-v4flash.jsonl"]
+# Public files, downloaded as published with no credentials: name in data/ -> URL.
+HF_FILES = {
+    "agentx_062126.jsonl": "https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126/resolve/main/traces.jsonl",
+    "agentx_062126_256k.jsonl": (
+        "https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126-256k/resolve/main/traces.jsonl"
+    ),
+}
 # Directory under the workloads prefix -> directory in data/raw/.
 RUNS = {
     "sources/swebench-verified_qwen38-flash-next_native_2026-09-10/qwen_native_c8": "swebench_native_c8",
@@ -53,6 +62,16 @@ def aws_s3(*args: str) -> None:
     )
 
 
+def hf_download(name: str, expected: str) -> None:
+    """Download one public file unless data/ already holds it with the manifest's sha256."""
+    path = DEST / name
+    if path.exists() and sha256_of(path) == expected:
+        return
+    with urllib.request.urlopen(HF_FILES[name]) as resp, path.open("wb") as f:
+        shutil.copyfileobj(resp, f, 1 << 20)
+    verify(path, expected)
+
+
 def check() -> None:
     for name, entry in manifest().items():
         if not (DEST / name).exists():
@@ -65,9 +84,11 @@ def main() -> None:
     if sys.argv[1:] == ["--check"]:
         check()
         return
+    files = manifest()
+    for name in HF_FILES:
+        hf_download(name, files[name]["sha256"])
     if not ENDPOINT:
         sys.exit("R2_ENDPOINT is unset; run this as just fetch")
-    files = manifest()
     for name in DATASETS + TRACES:
         aws_s3("cp", f"s3://{BUCKET}/{PREFIX}/{name}", str(DEST / name))
         verify(DEST / name, files[name]["sha256"])

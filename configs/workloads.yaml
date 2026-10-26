@@ -104,6 +104,26 @@ deepsearch-multiturn:
   min_turns: 1
   max_turns: 30
 
+agentx-1m:
+  # SemiAnalysis Claude Code sessions with their subagents (InferenceX AgentX, cc-traces-weka-062126), for 1M-context
+  # models; prompts expand from 64-token hash blocks, gaps between request starts are cut to 10 s as AgentX cuts them.
+  <<: &agentx {dataset: agentx, system_prompt: '', mode: multi-turn, prefix_caching_required: true, idle_gap_cap_s: 10.0}
+  isl_tokens: 1048576
+  osl_tokens: 59903
+  file_path: data/agentx_062126.jsonl
+  min_turns: 1
+  max_turns: 100000
+
+agentx-256k:
+  # The same sessions with every request over 256,000 prompt plus output tokens removed (cc-traces-weka-062126-256k),
+  # for 256K-context models.
+  <<: *agentx
+  isl_tokens: 262144
+  osl_tokens: 59903
+  file_path: data/agentx_062126_256k.jsonl
+  min_turns: 1
+  max_turns: 100000
+
 test:
   isl_tokens: 10
   osl_tokens: 20

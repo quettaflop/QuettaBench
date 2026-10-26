@@ -93,6 +93,42 @@
     "dsqa-v4flash.jsonl": {
       "sha256": "abfc960609c0c39da20e2df017524bf839e9d8ce76ee53a548f9a5cfa201d2f3",
       "source": "raw DeepSearchQA trace, DeepSeek-V4-Flash"
+    },
+    "agentx_062126.jsonl": {
+      "sha256": "29b6a19e751ff5230771519aab755f80a0f43a4ba9cf96b72d3a6a437ec99276",
+      "bytes": 1847151435,
+      "built_by": "downloaded as is",
+      "source": "https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126 (dataset card: built 2026-06-21 17:48:24 UTC)",
+      "benchmark": "InferenceX AgentX",
+      "agent": "Claude Code",
+      "token_counts": "in is the 64-token hash-block count times 64; out and api_time as the proxy recorded them; no text",
+      "sessions": 393,
+      "main_turns": 56798,
+      "subagents": 1697,
+      "subagent_requests": 42029,
+      "out_max": 59903,
+      "peak_prompt_plus_output_p50_max": [
+        226315,
+        996579
+      ]
+    },
+    "agentx_062126_256k.jsonl": {
+      "sha256": "e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef",
+      "bytes": 568864747,
+      "built_by": "downloaded as is",
+      "source": "https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126-256k (dataset card: built 2026-06-21 17:49:45 UTC)",
+      "benchmark": "InferenceX AgentX",
+      "agent": "Claude Code",
+      "token_counts": "in is the 64-token hash-block count times 64; out and api_time as the proxy recorded them; no text",
+      "sessions": 393,
+      "main_turns": 28444,
+      "subagents": 1697,
+      "subagent_requests": 39822,
+      "out_max": 59903,
+      "peak_prompt_plus_output_p50_max": [
+        222062,
+        255999
+      ]
     }
   }
 }
