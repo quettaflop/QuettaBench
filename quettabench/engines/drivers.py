@@ -547,7 +547,9 @@ class HttpDriver(Driver):
         if not self.url:
             return None
         try:
-            with launcher.urlopen(f"{server_base_url(self.url)}/version", timeout=10) as resp:
+            with launcher.urlopen(
+                launcher.version_url(server_base_url(self.url), self.backend_name), timeout=10
+            ) as resp:
                 return json.loads(resp.read())["version"]
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
             return None

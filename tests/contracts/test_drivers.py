@@ -175,6 +175,14 @@ class BoundDriver(unittest.TestCase):
             self.assertEqual((drv.version, drv.version), ("0.30.1", "0.30.1"))
         urlopen.assert_called_once_with("http://h:8000/version", timeout=10)
 
+    def test_sglang_reports_its_version_on_server_info(self):
+        drv = HttpDriver("completions", "sglang", url="http://h:30000/v1/completions", model="m")
+        reply = mock.MagicMock()
+        reply.__enter__.return_value = io.BytesIO(b'{"version": "0.5.22", "tp_size": 1}')
+        with mock.patch.object(drivers.launcher, "urlopen", return_value=reply) as urlopen:
+            self.assertEqual(drv.version, "0.5.22")
+        urlopen.assert_called_once_with("http://h:30000/server_info", timeout=10)
+
     def test_send_routes_token_ids_and_sampling(self):
         drv, session = self.driver()
 

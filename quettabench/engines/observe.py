@@ -8,14 +8,14 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-from quettabench.engines.launcher import served_models, server_version
+from quettabench.engines.launcher import served_models, server_version, version_url
 from quettabench.metrics.results import redact, redact_argv
 
 # The startup log's settings are in its first lines; a long run's log can run to gigabytes.
 LOG_HEAD_BYTES = 4 << 20
 
 # vLLM startup log lines (0.31): one value each, the first match.
-LOG_SETTINGS: dict[str, tuple[str, Callable]] = {
+VLLM_LOG_SETTINGS: dict[str, tuple[str, Callable]] = {
     "tensor_parallel_size": (r"tensor_parallel_size=(\d+)", int),
     "pipeline_parallel_size": (r"pipeline_parallel_size=(\d+)", int),
     "data_parallel_size": (r"data_parallel_size=(\d+)", int),
@@ -28,23 +28,46 @@ LOG_SETTINGS: dict[str, tuple[str, Callable]] = {
         lambda v: [int(x) for x in v.split(",") if x.strip()],
     ),
 }
-# Lines a server prints once per engine (per data-parallel rank): every match, in order.
-KV_TOKENS = re.compile(r"GPU KV cache size: ([\d,]+) tokens")
+# SGLang 0.5.22 logs its resolved ServerArgs as a dict (`server_args={'tp_size': 4, ...}`) and the target model's
+# decode graph sizes as `Capture target decode CUDA graph end. bs=[...]` (`target verify` under spec decoding).
+SGLANG_LOG_SETTINGS: dict[str, tuple[str, Callable]] = {
+    "tensor_parallel_size": (r"'tp_size': (\d+)", int),
+    "pipeline_parallel_size": (r"'pp_size': (\d+)", int),
+    "data_parallel_size": (r"'dp_size': (\d+)", int),
+    "expert_parallel": (r"'ep_size': (\d+)", lambda v: int(v) > 1),
+    # -1 turns chunked prefill off.
+    "chunked_prefill": (r"'chunked_prefill_size': (-?\d+)", lambda v: int(v) > 0),
+    "prefix_caching": (r"'disable_radix_cache': (True|False)", lambda v: v == "False"),
+    "speculative_config": (r"'speculative_algorithm': ([^,}]+)", lambda v: v.strip("'")),
+    "cudagraph_capture_sizes": (
+        r"Capture target (?:decode|verify) CUDA graph end\. bs=\[([\d, ]*)\]",
+        lambda v: [int(x) for x in v.split(",") if x.strip()],
+    ),
+}
+LOG_SETTINGS = {"vllm": VLLM_LOG_SETTINGS, "sglang": SGLANG_LOG_SETTINGS}
+# Lines a server prints once per engine (per data-parallel rank): every match, in order. SGLang prints no maximum
+# concurrency line.
+KV_TOKENS = {
+    "vllm": re.compile(r"GPU KV cache size: ([\d,]+) tokens"),
+    "sglang": re.compile(r"max_total_num_tokens=(\d+)"),
+}
 MAX_CONCURRENCY = re.compile(r"Maximum concurrency for ([\d,]+) tokens per request: ([\d.]+)x")
 
 
-def log_settings(path) -> dict:
-    """Read the parallel and cache settings from a vLLM startup log, for run.json."""
+def log_settings(path, adapter) -> dict:
+    """Read the parallel and cache settings from the server's startup log, for run.json."""
+    if adapter not in LOG_SETTINGS:
+        return {"why": f"qbench reads no startup log settings for {adapter}"}
     try:
         with open(path, "rb") as f:
             text = f.read(LOG_HEAD_BYTES).decode("utf-8", "replace")
     except OSError as e:
         return {"why": f"no server log: {e.strerror}"}
     out = {}
-    for name, (pattern, parse) in LOG_SETTINGS.items():
+    for name, (pattern, parse) in LOG_SETTINGS[adapter].items():
         m = re.search(pattern, text)
         out[name] = parse(m.group(1)) if m else None
-    out["kv_cache_tokens"] = [int(m.group(1).replace(",", "")) for m in KV_TOKENS.finditer(text)] or None
+    out["kv_cache_tokens"] = [int(m.group(1).replace(",", "")) for m in KV_TOKENS[adapter].finditer(text)] or None
     out["max_concurrency"] = [
         {"tokens_per_request": int(m.group(1).replace(",", "")), "x": float(m.group(2))}
         for m in MAX_CONCURRENCY.finditer(text)
@@ -85,10 +108,10 @@ def process_argv_and_env(pid) -> dict:
     return {"pid": pid, "argv": redact_argv(argv), "env": redact({k: v for k, _, v in pairs})}
 
 
-def observe_server(endpoint, pid=None, log=None, container="") -> dict:
+def observe_server(endpoint, adapter, pid=None, log=None, container="") -> dict:
     """Observe the running server for run.json; pass pid and log when qbench started it."""
     out: dict = {
-        "version": server_version(endpoint + "/version", 10),
+        "version": server_version(version_url(endpoint, adapter), 10),
         "models": served_models(endpoint + "/v1/models", 10),
     }
     if container:
@@ -98,5 +121,5 @@ def observe_server(endpoint, pid=None, log=None, container="") -> dict:
         out["process"] = (
             process_argv_and_env(pid) if pid else {"why": "no process of this user listens on the server's port"}
         )
-    out["log"] = log_settings(log) if log else {"why": "no server log: qbench did not start the server"}
+    out["log"] = log_settings(log, adapter) if log else {"why": "no server log: qbench did not start the server"}
     return out

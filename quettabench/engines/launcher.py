@@ -116,7 +116,7 @@ def attach(spec, results_dir, timeout_s=60, poll_s=1.0):
             raise RuntimeError(f"hardware.launcher=attach: nothing healthy on {endpoint} after {timeout_s}s")
         time.sleep(poll_s)
     served = served_models(endpoint + "/v1/models", poll_s, headers)
-    version = server_version(endpoint + "/version", poll_s, headers)
+    version = server_version(version_url(endpoint, spec.adapter), poll_s, headers)
     if spec.served_name and spec.served_name not in served:
         raise RuntimeError(f"hardware.launcher=attach: {endpoint} serves {served}, not {spec.served_name}")
     results_dir = Path(results_dir)
@@ -150,6 +150,14 @@ def served_models(models_url, timeout, headers=None):
             return [m.get("id") for m in json.load(resp).get("data", [])]
     except (urllib.error.URLError, ConnectionError, TimeoutError, ValueError, AttributeError):
         return []
+
+
+# SGLang 0.5.22 has no /version; its /server_info carries the same "version" key.
+VERSION_PATHS = {"sglang": "/server_info"}
+
+
+def version_url(endpoint, adapter):
+    return endpoint + VERSION_PATHS.get(adapter, "/version")
 
 
 def server_version(url, timeout, headers=None):

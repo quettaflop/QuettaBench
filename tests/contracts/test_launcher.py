@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from quettabench import provision, runner
+from quettabench import compare, provision, runner
 from quettabench.config import loader
 from quettabench.config.schema import ConfigError
 from quettabench.engines import drivers, launcher, observe, vllm
@@ -666,13 +666,29 @@ VLLM_LOG = (
     "INFO 10-19 02:05:00 [kv_cache_utils.py:1087] GPU KV cache size: 1,234,567 tokens\n"
     "INFO 10-19 02:05:00 [kv_cache_utils.py:1091] Maximum concurrency for 1,048,576 tokens per request: 1.18x\n"
 )
+# Built from the f-strings in SGLang 0.5.22: entrypoints/engine.py (server_args), managers/scheduler.py (the pool
+# line, once per data-parallel rank) and cuda_graph_setup.py (the capture line).
+SGLANG_LOG = (
+    "[2026-10-26 02:00:00] server_args={'model_path': 'm', 'tp_size': 4, 'pp_size': 1, 'dp_size': 2, "
+    "'ep_size': 4, 'chunked_prefill_size': 8192, 'disable_radix_cache': False, 'speculative_algorithm': 'EAGLE', "
+    "'cuda_graph_config': {'decode': {'backend': 'full', 'bs': [1, 2, 4, 8]}}}\n"
+    "[2026-10-26 02:03:00 DP0 TP0 EP0] Capture target verify CUDA graph begin. backend=full, num_tokens_per_req=4, "
+    "avail mem=20.00 GB\n"
+    "[2026-10-26 02:03:30 DP0 TP0 EP0] Capture target verify CUDA graph end. bs=[1, 2, 4, 8], elapsed=30.00 s, "
+    "mem usage=1.00 GB, avail mem=19.00 GB.\n"
+    "[2026-10-26 02:04:00 DP0 TP0 EP0] max_total_num_tokens=1234567, chunked_prefill_size=8192, "
+    "max_prefill_tokens=16384, max_running_requests=64, context_len=262144, available_gpu_mem=18.00 GB\n"
+    "[2026-10-26 02:04:00 DP1 TP0 EP0] max_total_num_tokens=1234560, chunked_prefill_size=8192, "
+    "max_prefill_tokens=16384, max_running_requests=64, context_len=262144, available_gpu_mem=18.00 GB\n"
+)
 
 
 class Observed(BaseHTTPRequestHandler):
-    """A server that answers /version and /v1/models."""
+    """A server that answers /version as vLLM does, /server_info as SGLang does, and /v1/models."""
 
     def do_GET(self):
-        body = {"version": "0.31.0"} if self.path == "/version" else {"data": [{"id": "m"}]}
+        versions = {"/version": {"version": "0.31.0"}, "/server_info": {"version": "0.5.22", "tp_size": 1}}
+        body = versions.get(self.path) or {"data": [{"id": "m"}]}
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
@@ -686,8 +702,8 @@ class ServerObserved(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "server.log"
             log.write_text(VLLM_LOG)
-            got = observe.log_settings(log)
-            missing = observe.log_settings(Path(td) / "gone.log")
+            got = observe.log_settings(log, "vllm")
+            missing = observe.log_settings(Path(td) / "gone.log", "vllm")
         self.assertEqual(
             got,
             {
@@ -704,6 +720,34 @@ class ServerObserved(unittest.TestCase):
             },
         )
         self.assertIn("no server log", missing["why"])
+
+    def test_the_sglang_startup_log_gives_the_same_settings_from_its_own_lines(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "server.log"
+            log.write_text(SGLANG_LOG)
+            got = observe.log_settings(log, "sglang")
+            as_vllm = observe.log_settings(log, "vllm")
+            log.write_text(SGLANG_LOG.replace("'chunked_prefill_size': 8192", "'chunked_prefill_size': -1"))
+            unchunked = observe.log_settings(log, "sglang")
+        self.assertEqual(
+            got,
+            {
+                "tensor_parallel_size": 4,
+                "pipeline_parallel_size": 1,
+                "data_parallel_size": 2,
+                "expert_parallel": True,
+                "chunked_prefill": True,
+                "prefix_caching": True,
+                "speculative_config": "EAGLE",
+                "cudagraph_capture_sizes": [1, 2, 4, 8],
+                "kv_cache_tokens": [1234567, 1234560],
+                "max_concurrency": None,  # SGLang prints no such line
+            },
+        )
+        self.assertFalse(unchunked["chunked_prefill"])
+        self.assertEqual(as_vllm["tensor_parallel_size"], None)
+        self.assertEqual(set(got), set(compare.SERVER_LOG_KEYS))
+        self.assertIn("no startup log settings for quettaserve", observe.log_settings(log, "quettaserve")["why"])
 
     def test_the_process_on_the_port_gives_its_argv_and_environment_with_secrets_redacted(self):
         port = free_port()
@@ -727,11 +771,12 @@ class ServerObserved(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        got = observe.observe_server(f"http://127.0.0.1:{port}")
+        got = observe.observe_server(f"http://127.0.0.1:{port}", "vllm")
         self.assertEqual((got["version"], got["models"]), ("0.31.0", ["m"]))
+        self.assertEqual(observe.observe_server(f"http://127.0.0.1:{port}", "sglang")["version"], "0.5.22")
         self.assertEqual(got["process"]["pid"], os.getpid())  # the stub listens in this test process
         self.assertIn("qbench did not start the server", got["log"]["why"])
-        boxed = observe.observe_server(f"http://127.0.0.1:{port}", container="qbench-x")
+        boxed = observe.observe_server(f"http://127.0.0.1:{port}", "vllm", container="qbench-x")
         self.assertIn("container qbench-x", boxed["process"]["why"])
 
 
