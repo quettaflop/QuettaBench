@@ -37,6 +37,8 @@ Agent workloads (`mode: multi-turn` in `configs/workloads.yaml`) replay recorded
 `hardware.launcher: attach` measures a server you started, so another harness can measure the same server.
 The contract (every field, every withhold rule, the timing definitions) is in [docs/session-replay.md](docs/session-replay.md).
 
+`workload.source: agentx` replays InferenceX AgentX's corpus, SemiAnalysis's Claude Code sessions with their subagents (`configs/runs/agentx.yaml`): `agentx-1m` when `engine.max_model_len` is 1,048,576 or more, else `agentx-256k` from 262,144. Prompts are token ids expanded from the corpus's 64-token hash blocks and sent to `/v1/completions`, so the served prompt is the recorded length exactly; gaps between request starts are cut to 10 s and each turn waits the idle time AgentX waits. `just fetch` downloads both files from Hugging Face. The three ways it differs from AgentX are in [docs/session-replay.md](docs/session-replay.md#agentx-traces).
+
 ## Provisioning
 
 `quettabench/provision.py <run.yaml>...` checks, and sets up when missing: cache dirs under `hardware.provision.cache_root`, a python with vLLM (`provision.py`, else pip install `provision.vllm_spec`), `provision.nccl_lib` (Blackwell needs NCCL >= 2.28), a QuettaServe checkout (`quettaserve_dir`, else cloned from `quettaserve_repo` at `quettaserve_commit`), and per run the bench binary (`bench_bin`, else built), the engine checkpoint (`quettaserve_checkpoint`), the moe config (`quettaserve_config`) and the vLLM weights (`weights`, else `hf_id` downloaded). Per-run values take a `<run>:` prefix: `--set qwen3:hardware.provision.weights=/w/qwen3`.
@@ -175,7 +177,7 @@ quettabench/cli.py        qbench: run | profile | compare | export
 quettabench/runner.py     run: load, build the Trace, translate, launch, drive, serve, write
 quettabench/provision.py  box setup, --dry-run plan, MISSING: and stop
 quettabench/config/       schema (with topology rules), loader (yaml + --set + env), env_map
-quettabench/workloads/    traces: live (with the profiles registry), sessions, grid; arrival schedules
+quettabench/workloads/    traces: live (with the profiles registry), sessions, agentx, grid; arrival schedules
 quettabench/engines/      adapters (vllm, sglang, quettaserve), drivers (with the reference adapter), launcher
 quettabench/compare.py   pairs two runs' cells; withhold rules; agreement rows
 quettabench/modes/serve.py  the one measurement procedure: replay, sessions, grid cells

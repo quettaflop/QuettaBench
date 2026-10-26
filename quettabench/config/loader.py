@@ -53,6 +53,8 @@ REQUEST_FIELD_ENGINES = ("vllm", "sglang")
 # A session timeout must cover the profile's longest turn at this pace, the floor; a server decoding slower than
 # 5 tokens/s needs mode.timeout raised above it.
 SLOWEST_TOKEN_S = 0.2
+# The AgentX corpora, largest context first: workload.source=agentx takes the first the served context holds.
+AGENTX_PROFILES = ("agentx-1m", "agentx-256k")
 # At most 200 chars (clear_run_dir's sibling name must fit in 255), no trailing '.'.
 RUN_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9_-])?")
 RESERVED_RUN_NAMES = ("probes", "compare", "baselines")
@@ -239,6 +241,28 @@ def _profile_exact_output_length(values, origins, where):
     origins["mode.exact_output_length"] = "profile"
 
 
+def _agentx_source(values, origins, where):
+    """workload.source=agentx names the AgentX corpus the served context holds: the full one from a 1M context, the
+    256K one from 256K. InferenceX picks it by model family (infx/bench/agentic/traces.py); the context is what
+    decides whether every request fits."""
+    if values["workload.source"] != "agentx":
+        return
+    max_len = values["engine.max_model_len"]
+    if max_len is None:
+        raise ConfigError(
+            f"{where}: workload.source=agentx picks agentx-1m or agentx-256k by engine.max_model_len, which is unset; "
+            "set it or name the profile"
+        )
+    for name in AGENTX_PROFILES:
+        if max_len >= live.get_profile(name).isl_tokens:
+            values["workload.source"], origins["workload.source"] = name, "derived"
+            return
+    raise ConfigError(
+        f"{where}: engine.max_model_len={max_len} holds neither {' nor '.join(AGENTX_PROFILES)}, which need "
+        f"{live.get_profile(AGENTX_PROFILES[-1]).isl_tokens} tokens at least"
+    )
+
+
 def _one_of(allowed):
     words = [str(a) for a in allowed]
     return ", ".join(words[:-1]) + " or " + words[-1]
@@ -282,6 +306,7 @@ def _validate(values, origins, allow_unverified, where):
             f"{where}: attention={values['engine.attention']} needs kv_bytes_per_token; "
             "the dense per-head formula overestimates its KV"
         )
+    _agentx_source(values, origins, where)
     profile = values["mode.serve_profile"]
     by = origins.get("mode.serve_profile", "default")
     if profile == "stress-test":
@@ -351,6 +376,15 @@ def _validate(values, origins, allow_unverified, where):
                 f"{where}: mode.timeout={values['mode.timeout']} s cannot cover {source}'s {osl}-token turns at "
                 f"{SLOWEST_TOKEN_S * 1000:g} ms a token ({osl * SLOWEST_TOKEN_S:.0f} s); a cut turn ends its session"
             )
+    if (
+        source in live.PROFILES
+        and live.get_profile(source).dataset == "agentx"
+        and values["workload.pacing"] != "per-session"
+    ):
+        raise ConfigError(
+            f"{where}: {source} plays subagents beside their root, which a barrier per turn index cannot place; "
+            "use workload.pacing=per-session"
+        )
     if values["mode.chunk_usage"] and values["engine.name"] not in REQUEST_FIELD_ENGINES:
         raise ConfigError(
             f"{where}: mode.chunk_usage asks the server for continuous_usage_stats; "

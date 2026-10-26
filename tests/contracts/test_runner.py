@@ -68,7 +68,8 @@ class DryRun(unittest.TestCase):
                     continue
                 self.assertIsNone(exit_msg)
                 lines = out.splitlines()
-                self.assertEqual(lines[0], f"== {path.stem}")
+                # A sweep's first point names itself after the yaml.
+                self.assertRegex(lines[0], rf"^== {path.stem}($|-)")
                 self.assertIn("engine.model = '/w'  (cli)", lines)
                 self.assertIn("spec.adapter = 'vllm'", lines)
 
