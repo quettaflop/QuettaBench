@@ -65,6 +65,7 @@ def header(**known):
         "comm_bound_bs",
         "not_comparable",
         "workload_mix",
+        "latency_rules",
     )
     unknown = set(known) - set(keys)
     if unknown:
@@ -369,6 +370,26 @@ def mix_diff(a, b) -> list[str]:
     return out
 
 
+def latency_rules(run) -> dict:
+    """How a serve run read its latencies, keyed by the run.json field that states it, for compare's rule gate:
+    each section's percentile_method, serve's tpot_rule and the schema version."""
+    summary = run.get("summary") or {}
+    rules = {"schema_version": run.get("schema_version"), "percentile_method": summary.get("percentile_method")}
+    for name, section in summary.items():
+        if isinstance(section, dict) and "percentile_method" in section:
+            rules[f"{name}.percentile_method"] = section["percentile_method"]
+    rules["serve.tpot_rule"] = (summary.get("serve") or {}).get("tpot_rule")
+    return rules
+
+
+def rule_diff(a, b) -> list[str]:
+    """Name each latency rule both serve runs state and state differently; a section one run lacks is not a rule
+    difference, and a run that is not a serve run has no rules."""
+    if a is None or b is None:
+        return []
+    return [f"{k}: {a[k]!r} vs {b[k]!r}" for k in sorted(set(a) & set(b)) if None not in (a[k], b[k]) and a[k] != b[k]]
+
+
 def read_run(results_dir):
     """Cells take group, kv and method from the BenchDriver rows."""
     d = Path(results_dir)
@@ -429,6 +450,7 @@ def read_run(results_dir):
             comm_bound_bs=(cfg.get("compare") or {}).get("comm_bound_bs"),
             not_comparable=not_comparable(run),
             workload_mix=(summary.get("steady") or {}).get("workload_mix"),
+            latency_rules=None if grid else latency_rules(run),
         ),
         notes,
     )
@@ -639,6 +661,8 @@ class Report:
     agreement: list = field(default_factory=list)
     # Non-empty withholds the ranking.
     server_diff: list = field(default_factory=list)
+    # How two serve runs read their latencies differently (rule_diff): every ratio is withheld unless forced.
+    rule_diff: list = field(default_factory=list)
 
     @property
     def comparable(self):
@@ -717,6 +741,8 @@ def pair(ours, theirs, allow_method_mismatch=False, now=0.0):
     a = {(r["ctx"], r["bs"], r["tp"]): r for r in ours.rows}
     b = {(r["ctx"], r["bs"], r["tp"]): r for r in theirs.rows}
     comm = t["comm_bound_bs"] if t["comm_bound_bs"] is not None else o["comm_bound_bs"]
+    rules = rule_diff(o.get("latency_rules"), t.get("latency_rules"))
+    marginal = o["method"] in MARGINAL and t["method"] in MARGINAL
     report = Report(
         ours=ours,
         theirs=theirs,
@@ -726,7 +752,7 @@ def pair(ours, theirs, allow_method_mismatch=False, now=0.0):
         quant=quant,
         serving_mismatch=not serving_style_compatible(serving[1], serving[0]),
         quant_mismatch=quant[0] != quant[1],
-        method_matched=(o["method"] in MARGINAL and t["method"] in MARGINAL) or bool(allow_method_mismatch),
+        method_matched=(marginal and not rules) or bool(allow_method_mismatch),
         workload_mismatch=all(hashes) and hashes[0] != hashes[1],
         comm_bound_bs=None if comm is None else int(comm),
         tps_without_theirs=sorted({k[2] for k in a} - {k[2] for k in b}),
@@ -737,6 +763,7 @@ def pair(ours, theirs, allow_method_mismatch=False, now=0.0):
         rows=[],
         ours_only=sorted(set(a) - set(b)),
         theirs_only=sorted(set(b) - set(a)),
+        rule_diff=rules,
     )
     report.rows = [pair_row(a[k], b[k], report) for k in sorted(set(a) & set(b))]
     return report
@@ -773,6 +800,8 @@ def render_preamble(report):
     for side, why in report.not_comparable:
         lines.append(f"NOT COMPARABLE {side}: {why}; ratios withheld")
     lines += [f"MIX DIFF {d}; ratios withheld" for d in report.mix_diff]
+    forced = "; forced by allow_method_mismatch" if report.method_matched else "; ratios withheld"
+    lines += [f"RULE DIFF {d}{forced}" for d in report.rule_diff]
     lines += [f"SERVER DIFF {d}" for d in report.server_diff]
     if not report.method_matched or report.serving_mismatch or report.quant_mismatch:
         lines.append(

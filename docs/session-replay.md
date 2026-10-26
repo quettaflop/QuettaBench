@@ -63,4 +63,5 @@ The README has the short version. This file is the reference: what each field me
 - The usage chunk, `[DONE]` and the close come after, in `stream_closed_s`.
 - `server_cache_hit_rate` is the engine's reported cached-token share (vLLM: `--enable-prompt-tokens-details`). The per-turn `cache_hit_rate` is the ceiling an ideal cache could reach, not a hit.
 - Percentiles are nearest-rank: the ceil(p/100 * n)-th value.
+- TPOT is (e2el - ttft) / (output tokens - 1), none under 2 tokens (vllm bench serve's rule); the serve section states it as `tpot_rule` beside its `percentile_method` (run.json schema 2).
 - Every row of `requests.jsonl` carries its raw events on the run clock (`sent_at_ms`, `ttft_ms`, `itl_ms`, `stream_closed_ms`, `completed_at_ms`), so any timeline can be rebuilt.

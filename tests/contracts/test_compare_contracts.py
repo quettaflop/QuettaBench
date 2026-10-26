@@ -23,8 +23,9 @@ from quettabench import compare
 from quettabench.config import loader
 from quettabench.config.schema import ConfigError, check_ep_legal
 from quettabench.engines.drivers import BenchDriver
-from quettabench.metrics.results import RunWriter
+from quettabench.metrics.results import RUN_SCHEMA_VERSION, RunWriter
 from quettabench.metrics.step_fit import fit_run
+from quettabench.metrics.summary import TPOT_RULE
 from quettabench.workloads.base import synth_ids
 from quettabench.workloads.live import RealTrace
 from tests.contracts.helpers import bench_config, bench_run_dir
@@ -1116,6 +1117,57 @@ class ServerParity(unittest.TestCase):
             self.assertEqual(
                 (differ.exception.code, out.getvalue()), (1, "SERVER DIFF weights_revision: 'dba1be0' vs 'x'\n")
             )
+
+
+def serve_run_dir(root, name, schema=RUN_SCHEMA_VERSION, method="nearest", tpot_rule=TPOT_RULE, steady=True):
+    summary = {
+        "percentile_method": "linear",
+        "serve": {"percentile_method": method, "tpot_rule": tpot_rule},
+        **({"steady": {"percentile_method": "nearest"}} if steady else {}),
+    }
+    doc = {**observed_run(), "schema_version": schema, "config": {"engine": {}}, "summary": summary}
+    doc["provenance"]["finished"] = "2026-09-21T14:13:20+00:00"
+    (Path(root) / name).mkdir()
+    (Path(root) / name / "run.json").write_text(json.dumps(doc))
+    return compare.read_run(Path(root) / name)
+
+
+class LatencyRuleGate(unittest.TestCase):
+    def test_serve_runs_with_one_rule_set_pair_and_a_missing_section_is_no_difference(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serve_run_dir(td, "a"), serve_run_dir(td, "b", steady=False)
+        self.assertEqual(a.header["latency_rules"]["serve.tpot_rule"], "(e2el - ttft) / (n - 1)")
+        self.assertEqual(compare.pair(a, b, now=NOW).rule_diff, [])
+
+    def test_a_percentile_method_difference_is_named_and_withholds_unless_forced(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serve_run_dir(td, "a"), serve_run_dir(td, "b", method="linear")
+        report = compare.pair(a, b, now=NOW)
+        self.assertFalse(report.comparable)
+        self.assertIn(
+            "RULE DIFF serve.percentile_method: 'nearest' vs 'linear'; ratios withheld", compare.render(report)
+        )
+        forced = compare.pair(a, b, allow_method_mismatch=True, now=NOW)
+        self.assertIn("RULE DIFF serve.percentile_method: 'nearest' vs 'linear'; forced by", compare.render(forced))
+
+    def test_a_tpot_rule_or_schema_difference_is_named_with_both_values(self):
+        with tempfile.TemporaryDirectory() as td:
+            a = serve_run_dir(td, "a")
+            other_rule = serve_run_dir(td, "b", tpot_rule="mean chunk gap")
+            older = serve_run_dir(td, "c", schema=1, tpot_rule=None)
+        self.assertEqual(
+            compare.pair(a, other_rule, now=NOW).rule_diff,
+            ["serve.tpot_rule: '(e2el - ttft) / (n - 1)' vs 'mean chunk gap'"],
+        )
+        report = compare.pair(a, older, now=NOW)
+        self.assertEqual(report.rule_diff, ["schema_version: 2 vs 1"])
+        self.assertFalse(report.comparable)
+
+    def test_grid_runs_and_baselines_carry_no_latency_rules(self):
+        ours = compare.read_bench_log(FIXTURES / "bench_loop.log")
+        theirs = compare.read_baseline(BASELINE)
+        self.assertIsNone(theirs.header["latency_rules"])
+        self.assertEqual(compare.pair(ours, theirs, now=NOW).rule_diff, [])
 
 
 BASELINE = FIXTURES / "baseline_llama.json"

@@ -65,7 +65,7 @@ class RoundTrip(unittest.TestCase):
             on_disk = json.loads((Path(td) / "run1" / "run.json").read_text())
             rows = [json.loads(line) for line in (Path(td) / "run1" / "requests.jsonl").read_text().splitlines()]
         self.assertEqual(on_disk, json.loads(json.dumps(run)))
-        self.assertEqual(on_disk["schema_version"], 1)
+        self.assertEqual(on_disk["schema_version"], 2)
         self.assertEqual(on_disk["run_status"], {"status": "partial", "reason": "1 of 3 failed"})
         self.assertEqual(on_disk["summary"], {"n": 3})
         self.assertIsNone(on_disk["steps"])

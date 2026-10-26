@@ -12,7 +12,8 @@ from pathlib import Path
 
 from quettabench.config import env_map
 
-RUN_SCHEMA_VERSION = 1
+# 2: serve states its tpot_rule, so compare can refuse two runs that read TPOT differently.
+RUN_SCHEMA_VERSION = 2
 RUN_STATUSES = ("ok", "partial", "aborted", "failed")
 RUN_MARKERS = ("run.json", "requests.jsonl", "engine.json")
 # Secret name, after splitting camelCase into words: one of these words anywhere ...

@@ -117,6 +117,10 @@ class RequestResult:
         return (self.e2el - self.ttft) / (self.output_tokens - 1)
 
 
+# Stated in run.json's serve section beside percentile_method; compare pairs only runs that state the same.
+TPOT_RULE = "(e2el - ttft) / (n - 1)"
+
+
 def tpot_ms(result) -> float | None:
     """The one TPOT every summary, bound and window reads, in ms; None under 2 output tokens. vllm bench serve's
     rule (serve.py:624-628 in v0.31.0): (latency - ttft) / (output tokens - 1)."""
@@ -758,6 +762,7 @@ def summarize_serve(records, wall_s: float, method: str, closed_concurrency: int
         "percentile_method": method,
         "ttft_ms": pcts(ttft, method),
         "tpot_ms": pcts(tpot, method) if tpot else None,
+        "tpot_rule": TPOT_RULE,
         "req_s": len(records) / wall_s if wall_s > 0 else 0.0,
         "tok_s": toks / wall_s if wall_s > 0 else 0.0,
     }

@@ -107,6 +107,7 @@ class ServeSummaryTest(unittest.TestCase):
         self.assertEqual(s["ttft_ms"], {"p50": 20.0, "p90": 30.0, "p95": 30.0, "p99": 30.0})
         # Two TPOTs: the nearest-rank median is the lower one.
         self.assertEqual(s["tpot_ms"], {"p50": 5.0, "p90": 7.0, "p95": 7.0, "p99": 7.0})
+        self.assertEqual(s["tpot_rule"], "(e2el - ttft) / (n - 1)")
         self.assertEqual(s["req_s"], 1.5)
         self.assertEqual(s["tok_s"], 3.5)
 
