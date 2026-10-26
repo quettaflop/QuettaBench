@@ -1533,23 +1533,24 @@ class HashBlockPrompts(unittest.TestCase):
         bodies = BlockBodies()
         first, second = block_request(block_ids(0, 1)), block_request(block_ids(0, 1, 2, 3))
         for request in (first, second):
-            body = asyncio.run(bodies.prompt_bytes(request))
+            body = b"".join(asyncio.run(bodies.prompt_parts(request)))
             expected = block_tokens("row", request.block_ids, request.prompt_len).tolist()
             self.assertEqual(json.loads(body), expected)
         self.assertEqual(sorted(bodies.blocks), [0, 1, 2, 3])
         expand = mock.Mock(wraps=block_tokens)
-        with mock.patch.dict(BlockBodies.prompt_bytes.__globals__, block_tokens=expand):
-            asyncio.run(bodies.prompt_bytes(block_request(block_ids(0, 1, 2, 3, 4))))
+        with mock.patch.dict(BlockBodies.prompt_parts.__globals__, block_tokens=expand):
+            asyncio.run(bodies.prompt_parts(block_request(block_ids(0, 1, 2, 3, 4))))
         self.assertEqual(np.frombuffer(expand.call_args.args[1], np.int32).tolist(), [4])
         # Another scope is another prompt; a length off the blocks is expanded whole.
         salted = block_request(block_ids(0, 1), scope="row:abc")
         self.assertEqual(
-            json.loads(asyncio.run(bodies.prompt_bytes(salted))),
+            json.loads(b"".join(asyncio.run(bodies.prompt_parts(salted)))),
             block_tokens("row:abc", salted.block_ids, 128).tolist(),
         )
         odd = block_request(block_ids(0, 1), prompt_len=100)
         self.assertEqual(
-            json.loads(asyncio.run(bodies.prompt_bytes(odd))), block_tokens("row", odd.block_ids, 100).tolist()
+            json.loads(b"".join(asyncio.run(bodies.prompt_parts(odd)))),
+            block_tokens("row", odd.block_ids, 100).tolist(),
         )
 
     def test_a_cold_turn_gives_the_loop_back_after_each_slice_and_a_warm_one_never(self):
@@ -1564,10 +1565,12 @@ class HashBlockPrompts(unittest.TestCase):
 
         bodies = BlockBodies()
         request = block_request(np.arange(2 * COLD_BLOCKS_PER_SLICE + 1, dtype=np.int32).tobytes())
-        cold, yields = drive(bodies.prompt_bytes(request))
+        cold, yields = drive(bodies.prompt_parts(request))
         self.assertEqual(yields, 3)
-        self.assertEqual(json.loads(cold), block_tokens("row", request.block_ids, request.prompt_len).tolist())
-        self.assertEqual(drive(bodies.prompt_bytes(request)), (cold, 0))
+        self.assertEqual(
+            json.loads(b"".join(cold)), block_tokens("row", request.block_ids, request.prompt_len).tolist()
+        )
+        self.assertEqual(drive(bodies.prompt_parts(request)), (cold, 0))
 
     def test_a_chains_prompt_that_extends_its_last_is_that_one_plus_the_new_blocks_and_any_other_is_whole(self):
         bodies = BlockBodies()
@@ -1579,7 +1582,7 @@ class HashBlockPrompts(unittest.TestCase):
             for chain, prompts in chains.items():
                 if turn < len(prompts):
                     request = block_request(prompts[turn], session_id=chain)
-                    body = asyncio.run(bodies.prompt_bytes(request))
+                    body = b"".join(asyncio.run(bodies.prompt_parts(request)))
                     expected = block_tokens("row", request.block_ids, request.prompt_len).tolist()
                     self.assertEqual(json.loads(body), expected, (chain, turn))
         self.assertEqual(sorted(bodies.last), ["child", "root"])

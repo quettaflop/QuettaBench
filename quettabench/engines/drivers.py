@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import functools
 import http.client
-import io
 import json
 import os
 import re
@@ -333,14 +332,14 @@ async def _stream_completions(
     tools: list | None = None,
     cache_salt: str | None = None,
     chunk_usage: bool = False,
-    prompt_bytes: bytes | None = None,
+    prompt_parts: list | None = None,
 ) -> RequestResult:
-    """prompt_bytes is the prompt as its JSON array, spliced into the body as it is."""
+    """prompt_parts is the prompt's JSON array in parts (BlockBodies.prompt_parts), sent as they are."""
     if tools:
         return RequestResult(
             success=False, e2el=0.0, error="completions backend cannot send a tool schema", error_kind="client_error"
         )
-    prompt = prompt_bytes or resolve_prompt(prompt_token_ids, messages)
+    prompt = prompt_parts or resolve_prompt(prompt_token_ids, messages)
     if prompt is None:
         return RequestResult(
             success=False,
@@ -352,7 +351,7 @@ async def _stream_completions(
     headers = _headers(api_key, extra_headers, request_id)
     payload = _payload(
         model,
-        {} if prompt_bytes else {"prompt": prompt},
+        {} if prompt_parts else {"prompt": prompt},
         max_tokens,
         temperature,
         ignore_eos,
@@ -363,12 +362,9 @@ async def _stream_completions(
         cache_salt,
         chunk_usage,
     )
-    if prompt_bytes:
-        # json.dumps of a 100K-token id list takes 10 ms of a client loop that may stall 5 ms at most. The body is
-        # one copy, and aiohttp writes a BytesIO in 256 KB reads with the loop given back between them, where a bytes
-        # body is joined to its headers and sent in one piece (6 MB at 1M tokens, measured holding the loop 2-6 ms).
-        await asyncio.sleep(0)
-        body = {"data": io.BytesIO(b"".join((b'{"prompt":', prompt_bytes, b",", json.dumps(payload).encode()[1:])))}
+    if prompt_parts:
+        # json.dumps of a 100K-token id list takes 10 ms of a client loop that may stall 5 ms at most.
+        body = {"data": JsonPartsPayload([b'{"prompt":', *prompt_parts, b",", json.dumps(payload).encode()[1:]])}
     else:
         body = {"json": payload}
 
@@ -503,6 +499,36 @@ async def _stream_completions(
         )
 
 
+# A parts body goes out in writes of about this many bytes, aiohttp's own read size for a file, with the event loop
+# given back between them.
+BODY_WRITE_BYTES = 2**18
+
+
+class JsonPartsPayload(aiohttp.payload.Payload):
+    """A JSON request body sent as its parts, never joined into one buffer: a 1M-token prompt is 6 MB, and copying
+    it whole into fresh pages, then again into aiohttp's header write, held the event loop 4 to 7 ms each time."""
+
+    def __init__(self, parts):
+        super().__init__(parts, content_type="application/json")
+        self._size = sum(len(part) for part in parts)
+
+    def decode(self, encoding="utf-8", errors="strict"):
+        return b"".join(self._value).decode(encoding, errors)
+
+    async def write(self, writer):
+        batch: list = []
+        size = 0
+        for part in self._value:
+            batch.append(part)
+            size += len(part)
+            if size >= BODY_WRITE_BYTES:
+                await writer.write(b"".join(batch))
+                await asyncio.sleep(0)
+                batch, size = [], 0
+        if batch:
+            await writer.write(b"".join(batch))
+
+
 # endpoint -> (stream body, first-token rule)
 ENDPOINTS: dict[str, tuple[Callable[..., Awaitable[RequestResult]], str]] = {
     "chat": (_stream_chat, "first_choices_chunk"),
@@ -599,9 +625,9 @@ class HttpDriver(Driver):
         request_id=None,
         capture_text=False,
         chunk_usage=False,
-        prompt_bytes=None,
+        prompt_parts=None,
     ) -> RequestResult:
-        """prompt_bytes is a hash-block request's prompt as the session dispatcher's BlockBodies built it; without
+        """prompt_parts is a hash-block request's prompt as the session dispatcher's BlockBodies built it; without
         it the request's blocks are formatted here, every one of them."""
         extra: dict = {}
         if chunk_usage:
@@ -612,7 +638,7 @@ class HttpDriver(Driver):
             if self.endpoint != "completions":
                 error = "a hash-block prompt is token ids, which only /v1/completions takes"
                 return RequestResult(success=False, e2el=0.0, error=error, error_kind="client_error")
-            extra["prompt_bytes"] = prompt_bytes or await BlockBodies().prompt_bytes(request)
+            extra["prompt_parts"] = prompt_parts or await BlockBodies().prompt_parts(request)
         if capture_text:
             extra["capture_text"] = True
         if request.tools:

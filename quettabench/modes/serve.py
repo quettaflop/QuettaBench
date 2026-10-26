@@ -1331,7 +1331,7 @@ class SessionDispatcher:
         async with self.slots if gated else no_limit():
             granted = elapsed()
             self.executed[sid, turn] = sent_digest(request, spliced_at(request, self.trace.replies))
-            prompt_body = {"prompt_bytes": await bodies.prompt_bytes(request)} if bodies is not None else {}
+            prompt_body = {"prompt_parts": await bodies.prompt_parts(request)} if bodies is not None else {}
             # The reply text is read only to splice it into a later prompt, so only live replies ask for it.
             result = await self.send(
                 request,
