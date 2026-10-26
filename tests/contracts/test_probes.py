@@ -673,6 +673,71 @@ def test_softmax_routing_row_without_vllm_records_why_it_was_skipped():
     assert list(row.value) == ["skipped"] and row.value["skipped"].startswith("ImportError")
 
 
+def fused_attention_csv():
+    """Two calls of a split-kv decode (two kernels each) after a torch setup kernel, as ncu --csv prints them."""
+    counts = {
+        "sm__inst_executed.sum": (1000, 200),
+        "sm__inst_executed_pipe_xu.sum": (100, 20),
+        "sm__inst_executed_pipe_fma.sum": (300, 50),
+        "sm__inst_executed_pipe_alu.sum": (200, 30),
+        "sm__inst_executed_pipe_tensor.sum": (50, 0),
+    }
+    rows = [(0, "void at::native::distribution_elementwise_kernel", "gpu__time_duration.sum", "nsecond", "900")]
+    for call, splitkv_ns in ((0, "10,000"), (1, "12,000")):
+        for kernel, duration_ns, occupancy, side in (
+            ("void flash::flash_fwd_splitkv_kernel", splitkv_ns, "40", 0),
+            ("void flash::flash_fwd_splitkv_combine_kernel", "2,000", "10", 1),
+        ):
+            launch = 1 + 2 * call + side
+            rows.append((launch, kernel, "gpu__time_duration.sum", "nsecond", duration_ns))
+            rows.append((launch, kernel, "sm__warps_active.avg.pct_of_peak_sustained_active", "%", occupancy))
+            rows += [(launch, kernel, metric, "inst", str(pair[side])) for metric, pair in counts.items()]
+    return ncu_csv(*rows)
+
+
+def test_softmax_pipe_mix_reads_shares_from_the_cheapest_call_of_a_captured_ncu_csv():
+    with softmax_without_gpu() as softmax:
+        with mock.patch.object(softmax._timing.subprocess, "run", return_value=mock.Mock(stdout=fused_attention_csv())):
+            launches = softmax._timing.ncu_kernel_metrics("pass", "ncu", tuple(softmax.MIX_METRICS))
+        value = softmax.pipe_mix(launches, reps=2)
+        assert softmax.pipe_mix(launches[:4], reps=2) is None
+    assert value == {
+        "kernels_per_call": 2,
+        "duration_us": 12.0,
+        "inst_executed": 1200.0,
+        "xu_inst": 120.0,
+        "fma_inst": 350.0,
+        "alu_inst": 230.0,
+        "tensor_inst": 50.0,
+        "achieved_occupancy_pct": 35.0,
+        "xu_inst_share_pct": 10.0,
+        "fma_inst_share_pct": 29.17,
+        "alu_inst_share_pct": 19.17,
+        "tensor_inst_share_pct": 4.17,
+    }
+
+
+def test_softmax_mix_keeps_the_metrics_this_ncu_lists_and_needs_the_duration():
+    with softmax_without_gpu() as softmax:
+        listed = {"gpu__time_duration", "sm__inst_executed", "sm__inst_executed_pipe_xu"}
+        with mock.patch.object(softmax._timing, "ncu_metric_names", return_value=listed):
+            kept, missing = softmax.mix_metrics("ncu")
+        with (
+            mock.patch.object(softmax._timing, "ncu_metric_names", return_value=set()),
+            pytest.raises(SystemExit, match="does not list gpu__time_duration.sum"),
+        ):
+            softmax.mix_metrics("ncu")
+        unverified = set(softmax.UNVERIFIED_METRICS)
+    assert kept == (
+        "gpu__time_duration.sum",
+        "sm__inst_executed.sum",
+        "sm__inst_executed_pipe_xu.sum",
+        "sm__inst_executed_pipe_xu.avg.pct_of_peak_sustained_active",
+    )
+    assert "sm__warps_active.avg.pct_of_peak_sustained_active" in missing and not set(kept) & set(missing)
+    assert "gpu__time_duration.sum" not in unverified and "sm__inst_executed_pipe_xu.sum" in unverified
+
+
 def test_topk_softmax_bytes_count_the_gating_read_and_three_routing_outputs():
     with softmax_without_gpu() as softmax:
         assert softmax.topk_softmax_bytes(4, 128, 8, "bfloat16") == 4 * 128 * 2 + 4 * 8 * 12
@@ -684,6 +749,7 @@ def test_topk_softmax_bytes_count_the_gating_read_and_three_routing_outputs():
     "flags,said",
     [
         (["--tables", "standalone,nope"], "unknown --tables"),
+        (["--tables", "attention_mix"], "needs --ncu"),
         (["--n-heads", "12", "--n-kv-heads", "8"], "not a multiple"),
     ],
 )

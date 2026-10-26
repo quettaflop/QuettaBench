@@ -89,6 +89,7 @@ ALLOWLIST = {
     "quettabench/probes/gdn.py",
     "quettabench/probes/gemm.py",
     "quettabench/probes/reparallel.py",
+    "quettabench/probes/softmax.py",
     "quettabench/probes/vllm_allreduce.py",
     "quettabench/profiling/kv_transfer.py",
 }

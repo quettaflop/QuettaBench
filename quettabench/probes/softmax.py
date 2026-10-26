@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Softmax timing: standalone softmax kernels, and attention with softmax as its own pass.
+"""Softmax timing: standalone softmax kernels, attention with softmax as its own pass, the fused kernel's pipe mix.
 
 Softmax inside a fused attention kernel has no kernel boundary, so nothing here gives it a time: the split table
-times an unfused stand-in beside the fused kernel.
+times an unfused stand-in beside the fused kernel, and the mix table reports instruction shares.
 """
 
 from __future__ import annotations
 
 import argparse
 import functools
+import os
 import statistics as st
 
 import torch
@@ -17,7 +18,7 @@ from quettabench.probes import _timing
 from quettabench.probes._timing import event_time_us, graph_median_us
 from quettabench.probes.base import Probe, ProbeRow, add_output_args, run_recorded
 
-TABLES = ("standalone", "attention_split")
+TABLES = ("standalone", "attention_split", "attention_mix")
 DTYPE_BYTES = {"bfloat16": 2, "float32": 4}
 # Llama-2, Llama-3, Qwen2/Qwen3 and Gemma-3 vocabularies.
 VOCABS = [32000, 128256, 151936, 262144]
@@ -27,6 +28,34 @@ ROUTERS = [(8, 2), (64, 8), (128, 8), (256, 8)]
 ROUTING_DECODE = [1, 8, 32, 128, 256]
 ROUTING_PREFILL = [1024, 4096, 8192, 16384]
 REPS, WARMUP = 30, 5
+# NCU replays every kernel once per metric pass, hence a curated prefill axis beside flash_attn's NCU decode axes.
+SEQ_NCU = [512, 2048, 8192]
+NCU_REPS = 5  # Calls per point; the cheapest is warm steady state.
+DURATION = "gpu__time_duration.sum"
+# ncu metric -> attention_mix column. exp runs as MUFU.EX2 on the XU pipe, which also runs conversions and rsqrt.
+MIX_METRICS = {
+    DURATION: "duration_us",
+    "sm__inst_executed.sum": "inst_executed",
+    "sm__inst_executed_pipe_xu.sum": "xu_inst",
+    "sm__inst_executed_pipe_fma.sum": "fma_inst",
+    "sm__inst_executed_pipe_alu.sum": "alu_inst",
+    "sm__inst_executed_pipe_tensor.sum": "tensor_inst",
+    "sm__inst_executed_pipe_xu.avg.pct_of_peak_sustained_active": "xu_pipe_inst_pct",
+    "sm__inst_executed_pipe_fma.avg.pct_of_peak_sustained_active": "fma_pipe_inst_pct",
+    "sm__inst_executed_pipe_alu.avg.pct_of_peak_sustained_active": "alu_pipe_inst_pct",
+    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active": "tensor_pipe_cycles_pct",
+    "sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active": "fma_pipe_cycles_pct",
+    "sm__pipe_alu_cycles_active.avg.pct_of_peak_sustained_active": "alu_pipe_cycles_pct",
+    "sm__pipe_xu_cycles_active.avg.pct_of_peak_sustained_active": "xu_pipe_cycles_pct",
+    "sm__warps_active.avg.pct_of_peak_sustained_active": "achieved_occupancy_pct",
+    "dram__throughput.avg.pct_of_peak_sustained_elapsed": "dram_throughput_pct",
+    "l1tex__data_pipe_lsu_wavefronts_mem_shared.sum.pct_of_peak_sustained_elapsed": "shared_throughput_pct",
+}
+# Named in the Nsight Compute docs or NVIDIA's training material; the rest follow the documented pipe names and
+# rollups but were not checked against an installed ncu. Each run keeps only those its ncu lists.
+VERIFIED_METRICS = (DURATION, "sm__inst_executed.sum", "sm__inst_executed_pipe_tensor.sum")
+UNVERIFIED_METRICS = tuple(m for m in MIX_METRICS if m not in VERIFIED_METRICS)
+PIPES = ("xu", "fma", "alu", "tensor")
 
 time_call = functools.partial(event_time_us, warmup=WARMUP, reps=REPS, reduce=st.median)
 
@@ -82,18 +111,18 @@ def unfused_gb(a, q_len, kv, batch):
     return (kv_bytes + score_bytes) / 1e9
 
 
-def attention_points(a, table):
-    """flash_attn's decode axes and prefill lengths; prefill is one sequence of each length."""
+def attention_points(a, table, ncu_axes=False):
+    """flash_attn's decode axes (its NCU axes for the mix table); prefill is one sequence of each length."""
     # Imported here: flash_attn imports vLLM's flash kernel, which only the attention tables need.
     from quettabench.probes import flash_attn
 
     kv_axis = [int(x) for x in a.kv_axis.split(",")] if a.kv_axis else None
     batch_axis = [int(x) for x in a.batch_axis.split(",")] if a.batch_axis else None
-    for kv in kv_axis or flash_attn.KV_AXIS:
-        for batch in batch_axis or flash_attn.BATCH_AXIS:
+    for kv in kv_axis or (flash_attn.KV_NCU if ncu_axes else flash_attn.KV_AXIS):
+        for batch in batch_axis or (flash_attn.BATCH_NCU if ncu_axes else flash_attn.BATCH_AXIS):
             if unfused_gb(a, 1, kv, batch) <= a.max_mem_gb:
                 yield table, "decode", kv, batch
-    for seq in flash_attn.SEQ_AXIS:
+    for seq in SEQ_NCU if ncu_axes else flash_attn.SEQ_AXIS:
         if unfused_gb(a, seq, seq, 1) <= a.max_mem_gb:
             yield table, "prefill", seq, 1
 
@@ -109,6 +138,60 @@ def split_value(qk_us, softmax_us, pv_us, fused_us):
         "fused_us": round(fused_us, 3),
         "fused_over_unfused": round(fused_us / unfused_us, 4),
     }
+
+
+def pipe_mix(launches, reps):
+    """The cheapest of reps fused-attention calls: counts summed over its kernels, rates weighted by duration.
+
+    None when the launches, torch's own dropped, do not split into reps equal calls.
+    """
+    launches = [metrics for name, metrics in launches if "at::" not in name]
+    if not launches or len(launches) % reps:
+        return None
+    per_call = len(launches) // reps
+    calls = [launches[i * per_call : (i + 1) * per_call] for i in range(reps)]
+    call = min(calls, key=lambda kernels: sum(m.get(DURATION, 0.0) for m in kernels))
+    duration_us = sum(m.get(DURATION, 0.0) for m in call)
+    value: dict = {"kernels_per_call": per_call}
+    for metric, column in MIX_METRICS.items():
+        kernels = [m for m in call if metric in m]
+        if not kernels:
+            continue
+        if "pct_of_peak" in metric:
+            weighted = sum(m[metric] * m.get(DURATION, 0.0) for m in kernels)
+            value[column] = round(weighted / duration_us, 2) if duration_us else None
+        else:
+            value[column] = round(sum(m[metric] for m in kernels), 3)
+    total = value.get("inst_executed")
+    for pipe in PIPES:
+        count = value.get(f"{pipe}_inst")
+        value[f"{pipe}_inst_share_pct"] = round(100.0 * count / total, 2) if total and count is not None else None
+    return value
+
+
+def fused_inner(a, phase, n, batch) -> str:
+    """The script ncu profiles: NCU_REPS calls of the split table's fused kernel at one shape."""
+    q_len = 1 if phase == "decode" else n
+    return (
+        "import torch;from quettabench.probes import _timing;"
+        "from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func;"
+        f"d=torch.device('{_timing.device()}');t=torch.bfloat16;"
+        f"q=torch.randn({batch * q_len},{a.n_heads},{a.head_dim},device=d,dtype=t);"
+        f"k=torch.randn({batch * n},{a.n_kv_heads},{a.head_dim},device=d,dtype=t);v=torch.randn_like(k);"
+        f"cq=torch.arange(0,{(batch + 1) * q_len},{q_len},dtype=torch.int32,device=d);"
+        f"ck=torch.arange(0,{(batch + 1) * n},{n},dtype=torch.int32,device=d);"
+        f"f=lambda:flash_attn_varlen_func(q,k,v,{q_len},cq,{n},cu_seqlens_k=ck,causal=False,fa_version={a.fa_version});"
+        f"[f() for _ in range({NCU_REPS})];_timing.sync()"
+    )
+
+
+def mix_metrics(ncu_bin):
+    """The MIX_METRICS this ncu lists, and those it does not; a run without the duration metric is refused."""
+    listed = _timing.ncu_metric_names(ncu_bin)
+    kept = tuple(m for m in MIX_METRICS if m.split(".")[0] in listed)
+    if DURATION not in kept:
+        raise SystemExit(f"{ncu_bin} --query-metrics does not list {DURATION}; is this ncu able to profile here?")
+    return kept, tuple(m for m in MIX_METRICS if m not in kept)
 
 
 def vllm_fa_version(requested):
@@ -139,10 +222,14 @@ class SoftmaxProbe(Probe):
             yield from standalone_points()
         if "attention_split" in a.tables:
             yield from attention_points(a, "attention_split")
+        if "attention_mix" in a.tables:
+            yield from attention_points(a, "attention_mix", ncu_axes=True)
 
     def run_point(self, point):
         table, *rest = point
-        return self.standalone(*rest) if table == "standalone" else self.attention_split(*rest)
+        if table == "standalone":
+            return self.standalone(*rest)
+        return self.attention_split(*rest) if table == "attention_split" else self.attention_mix(*rest)
 
     def standalone(self, op, impl, phase, rows, cols, top_k, in_dtype):
         a = self.a
@@ -231,6 +318,19 @@ class SoftmaxProbe(Probe):
             timing,
         )
 
+    def attention_mix(self, phase, n, batch):
+        """Instruction shares, not times: the XU share bounds the exp work inside the fused kernel."""
+        a = self.a
+        launches = _timing.ncu_kernel_metrics(fused_inner(a, phase, n, batch), a.ncu_bin, a.mix_metrics)
+        value = pipe_mix(launches, NCU_REPS)
+        if value is None:
+            print(f"  ncu MISS {phase} n={n} b={batch}: {len(launches)} launches", flush=True)
+            return None
+        value["metrics_missing"] = " ".join(a.mix_missing)
+        print(f"mix {phase} n={n} b={batch}: xu {value['xu_inst_share_pct']}% of instructions", flush=True)
+        key = self.attention_key(phase, n, batch)
+        return ProbeRow("softmax", f"softmax/{a.gpu_label}_attention_mix.csv", key, value, "ncu")
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
@@ -238,7 +338,7 @@ def main(argv=None):
     ap.add_argument(
         "--tables",
         default="standalone,attention_split",
-        help=f"comma-separated, of {', '.join(TABLES)}",
+        help=f"comma-separated, of {', '.join(TABLES)}; attention_mix needs --ncu",
     )
     ap.add_argument("--n-heads", type=int, default=32)
     ap.add_argument("--n-kv-heads", type=int, default=8)
@@ -250,15 +350,26 @@ def main(argv=None):
     ap.add_argument("--max-mem-gb", type=float, default=40.0)
     ap.add_argument("--kv-axis", default=None, help="comma-separated decode kv_len axis override")
     ap.add_argument("--batch-axis", default=None, help="comma-separated decode batch axis override")
+    ap.add_argument("--ncu", action="store_true", help="also the attention_mix table, read by ncu")
+    ap.add_argument("--ncu-bin", default=os.environ.get("NCU_BIN", "ncu"))
     a = ap.parse_args(argv)
     a.tables = [t.strip() for t in a.tables.split(",") if t.strip()]
+    if a.ncu and "attention_mix" not in a.tables:
+        a.tables.append("attention_mix")
     unknown = [t for t in a.tables if t not in TABLES]
     if unknown:
         ap.error(f"unknown --tables {unknown}; use {','.join(TABLES)}")
+    if "attention_mix" in a.tables and not a.ncu:
+        ap.error("--tables attention_mix needs --ncu: its pipe counts come from ncu")
     if a.n_heads % a.n_kv_heads:
         ap.error(f"--n-heads {a.n_heads} is not a multiple of --n-kv-heads {a.n_kv_heads}")
     _timing.require_backend("softmax", "cuda", "rocm")
-    if "attention_split" in a.tables:
+    if a.ncu:
+        _timing.require_ncu()
+        a.mix_metrics, a.mix_missing = mix_metrics(a.ncu_bin)
+        if a.mix_missing:
+            print(f"[softmax] this ncu does not list {', '.join(a.mix_missing)}; their columns stay empty", flush=True)
+    if "attention_split" in a.tables or "attention_mix" in a.tables:
         a.fa_version = vllm_fa_version(a.fa_version)
     print(f"[softmax] {_timing.device_name()} | tables={','.join(a.tables)} | fa_version={a.fa_version}", flush=True)
     n = SoftmaxProbe(a).run()
