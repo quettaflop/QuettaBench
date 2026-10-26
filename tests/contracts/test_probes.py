@@ -499,6 +499,68 @@ def test_ncu_without_counter_access_raises_its_error():
             timing.ncu_kernel_durations("pass", "ncu")
 
 
+NCU_HEADER = (
+    '"ID","Process ID","Process Name","Host Name","Kernel Name","Context","Stream","Block Size","Grid Size",'
+    '"Device","CC","Section Name","Metric Name","Metric Unit","Metric Value"'
+)
+
+
+def ncu_csv(*rows):
+    """ncu --csv output: a banner line, the header, then one row per (launch, metric)."""
+    body = [
+        f'"{launch}","1","python3","localhost","{kernel}","1","7","(128, 1, 1)","(4, 1, 1)","0","12.0",'
+        f'"Command line profiler metrics","{metric}","{unit}","{value}"'
+        for launch, kernel, metric, unit, value in rows
+    ]
+    return "\n".join(["==PROF== Disconnected from process 1", NCU_HEADER, *body]) + "\n"
+
+
+def test_ncu_metrics_group_by_launch_and_scale_every_time_unit_to_us():
+    timing = import_without_torch("_timing")
+    out = ncu_csv(
+        (0, "flash_fwd_kernel", "gpu__time_duration.sum", "nsecond", "4,256"),
+        (0, "flash_fwd_kernel", "sm__inst_executed_pipe_xu.sum", "inst", "1,024"),
+        (0, "flash_fwd_kernel", "sm__warps_active.avg.pct_of_peak_sustained_active", "%", "41.5"),
+        (1, "flash_fwd_combine", "gpu__time_duration.sum", "usecond", "2.5"),
+        (1, "flash_fwd_combine", "sm__inst_executed_pipe_xu.sum", "inst", "8"),
+        (2, "prefill_kernel", "gpu__time_duration.sum", "msecond", "1.25"),
+        (2, "prefill_kernel", "launch__grid_size", "", "4"),
+    )
+    metrics = (
+        "gpu__time_duration.sum",
+        "sm__inst_executed_pipe_xu.sum",
+        "sm__warps_active.avg.pct_of_peak_sustained_active",
+    )
+    with mock.patch.object(timing.subprocess, "run", return_value=mock.Mock(stdout=out)) as run:
+        launches = timing.ncu_kernel_metrics("pass", "ncu", metrics)
+        durations = timing.ncu_kernel_durations("pass", "ncu")
+    assert run.call_args_list[0].args[0][3] == ",".join(metrics)
+    assert launches == [
+        ("flash_fwd_kernel", {metrics[0]: 4.256, metrics[1]: 1024.0, metrics[2]: 41.5}),
+        ("flash_fwd_combine", {metrics[0]: 2.5, metrics[1]: 8.0}),
+        ("prefill_kernel", {metrics[0]: 1250.0}),
+    ]
+    assert durations == [("flash_fwd_kernel", 4.256), ("flash_fwd_combine", 2.5), ("prefill_kernel", 1250.0)]
+
+
+def test_ncu_metric_names_reads_the_base_names_query_metrics_lists():
+    timing = import_without_torch("_timing")
+    listing = "\n".join(
+        [
+            "Device NVIDIA RTX PRO 6000 Blackwell Server Edition (GB202)",
+            "------------------------------------- -------------------------------------",
+            "Metric Name                           Metric Description",
+            "------------------------------------- -------------------------------------",
+            "dram__throughput                      DRAM throughput",
+            "sm__inst_executed_pipe_xu             # of warp instructions executed by xu pipe",
+            "sm__warps_active                      cumulative # of warps in flight",
+        ]
+    )
+    with mock.patch.object(timing.subprocess, "run", return_value=mock.Mock(stdout=listing)):
+        names = timing.ncu_metric_names("ncu")
+    assert names == {"dram__throughput", "sm__inst_executed_pipe_xu", "sm__warps_active"}
+
+
 def test_elementwise_floor_survives_a_cache_knee():
     """residual_add measured on an RTX PRO 6000: flat while L2 holds the data, then memory bound."""
     mb = [1.6, 3.1, 6.3, 12.6, 25.2, 50.3, 100.7, 201.3, 402.7, 805.3, 1610.6, 3221.2]

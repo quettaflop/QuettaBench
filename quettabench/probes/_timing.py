@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import importlib.util
 import io
+import re
 import statistics as st
 import subprocess
 import sys
@@ -156,12 +157,17 @@ def graph_median_us(fn, **kw) -> float:
     return graph_time_us(fn, reduce=st.median, **kw)
 
 
-def ncu_kernel_durations(inner: str, ncu_bin: str) -> list[tuple[str, float]]:
+# --csv implies --print-units base (ns for a time); any other prefix is scaled to us all the same.
+TIME_UNITS_TO_US = {"ns": 1e-3, "nsecond": 1e-3, "us": 1.0, "usecond": 1.0, "ms": 1e3, "msecond": 1e3}
+
+
+def ncu_kernel_metrics(inner: str, ncu_bin: str, metrics: tuple[str, ...]) -> list[tuple[str, dict[str, float]]]:
+    """One (kernel name, {metric: value}) per profiled launch, in launch order; a time metric is in us."""
     cmd = [
         ncu_bin,
         "--csv",
         "--metrics",
-        "gpu__time_duration.sum",
+        ",".join(metrics),
         "--target-processes",
         "all",
         sys.executable,
@@ -177,14 +183,32 @@ def ncu_kernel_durations(inner: str, ncu_bin: str) -> list[tuple[str, float]]:
     hdr = next((i for i, line in enumerate(lines) if line.startswith('"ID"')), None)
     if hdr is None:
         return []
-    res: list[tuple[str, float]] = []
+    launches: dict[str, tuple[str, dict[str, float]]] = {}
     for r in csv.DictReader(io.StringIO("\n".join(lines[hdr:]))):
-        if r.get("Metric Name") != "gpu__time_duration.sum":
+        if r.get("Metric Name") not in metrics:
             continue
-        v = float(r["Metric Value"].replace(",", ""))
-        us = v / 1000.0 if r.get("Metric Unit") == "ns" else v
-        res.append((r.get("Kernel Name", ""), us))
-    return res
+        value = float(r["Metric Value"].replace(",", ""))
+        value *= TIME_UNITS_TO_US.get(r.get("Metric Unit") or "", 1.0)
+        launches.setdefault(r["ID"], (r.get("Kernel Name", ""), {}))[1][r["Metric Name"]] = value
+    return list(launches.values())
+
+
+def ncu_kernel_durations(inner: str, ncu_bin: str) -> list[tuple[str, float]]:
+    return [
+        (name, values["gpu__time_duration.sum"])
+        for name, values in ncu_kernel_metrics(inner, ncu_bin, ("gpu__time_duration.sum",))
+        if "gpu__time_duration.sum" in values
+    ]
+
+
+# A metric base name is <unit>__<counter>, e.g. sm__inst_executed_pipe_xu.
+METRIC_BASE = re.compile(r"[a-z][a-z0-9]*__[a-z0-9_]+")
+
+
+def ncu_metric_names(ncu_bin: str) -> set[str]:
+    """Base metric names the installed ncu lists for this GPU; a full name is available when its base is."""
+    out = subprocess.run([ncu_bin, "--query-metrics"], capture_output=True, text=True).stdout
+    return {m.group(0) for line in out.splitlines() if (m := METRIC_BASE.match(line.strip()))}
 
 
 def ncu_min_op_us(inner: str, ncu_bin: str, reps: int, exclude: tuple[str, ...] = ("at::",)) -> float | None:
