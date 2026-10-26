@@ -37,13 +37,17 @@ class Request:
     metadata: dict | None = None
     # vLLM's cache_salt field, set on a recycled play under workload.salt=cache_salt; not in the replay schema.
     cache_salt: str | None = None
+    # A prompt built from hash blocks (workloads/agentx.py block_tokens): the ids as little-endian int32 bytes, shared
+    # by every copy of the request, and the scope that seeds them; prompt_token_ids stays empty.
+    block_ids: bytes | None = None
+    block_scope: str | None = None
 
     @property
     def max_tokens(self):
         return self.output_length
 
     def to_dict(self):
-        plain = replace(self, messages=None, tools=None, metadata=None, cache_salt=None)
+        plain = replace(self, messages=None, tools=None, metadata=None, cache_salt=None, block_ids=None)
         return {k: v for k, v in asdict(plain).items() if v is not None}
 
 
@@ -69,6 +73,7 @@ def request_digest(r, live_replies=False):
     """Never generated tokens or timings."""
     messages = r.messages if isinstance(r, Request) else r.get("messages")
     tools = r.tools if isinstance(r, Request) else r.get("tools")
+    block_ids = r.block_ids if isinstance(r, Request) else r.get("block_ids")
     if isinstance(r, Request):
         r = r.to_dict()
     ids = r.get("prompt_token_ids") or []
@@ -86,6 +91,8 @@ def request_digest(r, live_replies=False):
         parts.append(messages_digest(messages, live_replies))
     if not ids and tools:
         parts.append(hashlib.sha256(json.dumps(tools, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+    if not ids and block_ids is not None:
+        parts += [hashlib.sha256(block_ids).hexdigest(), str(r.get("block_scope", ""))]
     return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 

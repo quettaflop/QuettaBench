@@ -16,8 +16,8 @@ def spliced_at(request, replies) -> frozenset:
 
 
 def sent_digest(request, spliced=frozenset()) -> str:
-    """What the server receives: the prompt token ids or messages, the tools, max_tokens and cache_salt. The content
-    of a spliced placeholder is left out, because the run writes the engine's reply there."""
+    """What the server receives: the prompt token ids, hash blocks or messages, the tools, max_tokens and cache_salt.
+    The content of a spliced placeholder is left out, because the run writes the engine's reply there."""
     messages = [
         {k: v for k, v in m.items() if not (i in spliced and k == "content")}
         for i, m in enumerate(request.messages or ())
@@ -29,6 +29,11 @@ def sent_digest(request, spliced=frozenset()) -> str:
         "max_tokens": request.max_tokens,
         "cache_salt": request.cache_salt,
     }
+    if not request.prompt_token_ids and request.block_ids is not None:
+        # The ids, the scope that seeds them and the length are the whole prompt (block_tokens).
+        body["block_ids"] = hashlib.sha256(request.block_ids).hexdigest()
+        body["block_scope"] = request.block_scope
+        body["prompt_len"] = request.prompt_len
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
 

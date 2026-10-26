@@ -19,9 +19,12 @@ from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
 
+import numpy as np
+
 from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.modes.serve import make_trace_request_id
+from quettabench.workloads.agentx import BLOCK_TOKENS, block_tokens
 from quettabench.workloads.arrival import (
     parse_arrival,
     poisson_arrivals,
@@ -32,12 +35,15 @@ from quettabench.workloads.base import Request, request_digest, workload_hash
 from quettabench.workloads.grid import GridTrace, clone_ids
 from quettabench.workloads.live import (
     PROFILES,
+    TOKEN_ID_HIGH,
+    TOKEN_ID_LOW,
     MooncakeTrace,
     PromptJsonlTrace,
     RealTrace,
     ShareGPTTrace,
     WorkloadProfile,
     active_profiles,
+    fill_tail,
     get_profile,
     load_profiles,
 )
@@ -1458,6 +1464,57 @@ class TestConfigDefaults(unittest.TestCase):
         self.assertFalse(w.use_recorded_waits)
         self.assertFalse(w.use_recorded_arrivals)
         self.assertEqual(ModeCfg().load, "closed")
+
+
+def block_ids(*ids):
+    return np.asarray(ids, np.int32).tobytes()
+
+
+def block_request(ids, scope="row", prompt_len=None, **kw):
+    n = len(np.frombuffer(ids, np.int32)) * BLOCK_TOKENS
+    return Request([], n if prompt_len is None else prompt_len, block_ids=ids, block_scope=scope, **kw)
+
+
+class HashBlockPrompts(unittest.TestCase):
+    def test_one_scope_and_ids_give_one_prompt_and_another_scope_another(self):
+        ids = block_ids(0, 1, 2)
+        same = block_tokens("row", ids, 192)
+        self.assertEqual(same.tolist(), block_tokens("row", ids, 192).tolist())
+        self.assertEqual(len(same), 192)
+        self.assertNotEqual(same.tolist(), block_tokens("row:abc", ids, 192).tolist())
+        self.assertTrue(((same >= TOKEN_ID_LOW) & (same < TOKEN_ID_HIGH)).all())
+
+    def test_a_shared_block_expands_to_the_same_tokens_wherever_it_sits(self):
+        a, b = block_tokens("row", block_ids(0, 1, 2), 192), block_tokens("row", block_ids(0, 1, 7, 8), 256)
+        self.assertEqual(a[:128].tolist(), b[:128].tolist())
+        self.assertNotEqual(a[128:].tolist(), b[128:192].tolist())
+        lone = block_tokens("row", block_ids(7), 64)
+        self.assertEqual(lone.tolist(), b[128:192].tolist())
+
+    def test_a_length_past_the_blocks_is_filled_and_one_short_of_them_is_cut(self):
+        ids = block_ids(0, 1)
+        whole = block_tokens("row", ids, 128)
+        self.assertEqual(block_tokens("row", ids, 100).tolist(), whole[:100].tolist())
+        long = block_tokens("row", ids, 140)
+        self.assertEqual(long[:128].tolist(), whole.tolist())
+        self.assertEqual(long[128:].tolist(), fill_tail(2, 12, "row"))
+
+    def test_digests_cover_the_ids_the_scope_and_the_length(self):
+        base = block_request(block_ids(0, 1), output_length=3)
+        changed = [
+            block_request(block_ids(0, 2), output_length=3),
+            block_request(block_ids(0, 1), scope="row:abc", output_length=3),
+            block_request(block_ids(0, 1), prompt_len=100, output_length=3),
+        ]
+        for other in changed:
+            self.assertNotEqual(sent_digest(other), sent_digest(base))
+            self.assertNotEqual(request_digest(other), request_digest(base))
+        self.assertEqual(sent_digest(base), sent_digest(block_request(block_ids(0, 1), output_length=3)))
+
+    def test_the_replay_row_leaves_the_ids_out(self):
+        row = block_request(block_ids(0, 1), output_length=3).to_dict()
+        self.assertNotIn("block_ids", row)
+        self.assertEqual(row["block_scope"], "row")
 
 
 if __name__ == "__main__":
