@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import functools
 import http.client
+import io
 import json
 import os
 import re
@@ -363,8 +364,11 @@ async def _stream_completions(
         chunk_usage,
     )
     if prompt_bytes:
-        # json.dumps of a 100K-token id list takes 10 ms of a client loop that may stall 5 ms at most.
-        body = {"data": b'{"prompt":' + prompt_bytes + b"," + json.dumps(payload).encode()[1:]}
+        # json.dumps of a 100K-token id list takes 10 ms of a client loop that may stall 5 ms at most. The body is
+        # one copy, and aiohttp writes a BytesIO in 256 KB reads with the loop given back between them, where a bytes
+        # body is joined to its headers and sent in one piece (6 MB at 1M tokens, measured holding the loop 2-6 ms).
+        await asyncio.sleep(0)
+        body = {"data": io.BytesIO(b"".join((b'{"prompt":', prompt_bytes, b",", json.dumps(payload).encode()[1:])))}
     else:
         body = {"json": payload}
 
