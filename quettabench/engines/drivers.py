@@ -608,7 +608,7 @@ class HttpDriver(Driver):
             if self.endpoint != "completions":
                 error = "a hash-block prompt is token ids, which only /v1/completions takes"
                 return RequestResult(success=False, e2el=0.0, error=error, error_kind="client_error")
-            extra["prompt_bytes"] = prompt_bytes or BlockBodies().prompt_bytes(request)
+            extra["prompt_bytes"] = prompt_bytes or await BlockBodies().prompt_bytes(request)
         if capture_text:
             extra["capture_text"] = True
         if request.tools:

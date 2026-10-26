@@ -1,6 +1,7 @@
 """AgentX traces: Claude Code sessions recorded as 64-token hash blocks, replayed as token-id prompts with their
 subagents, timed as AIPerf's agentx scenario times them (dataset/loader/weka_trace.py)."""
 
+import asyncio
 import hashlib
 import json
 
@@ -56,29 +57,39 @@ TOKEN_TEXT = np.frombuffer("".join(f"{v:>{TOKEN_WIDTH}}," for v in range(TOKEN_I
 TOKEN_TEXT = TOKEN_TEXT.reshape(TOKEN_ID_HIGH, TOKEN_WIDTH + 1)
 
 
+# New blocks formatted between two yields to the event loop: 256 take about 0.45 ms, so a cold 1M-token turn (15,625
+# blocks, about 40 ms in one piece) never holds the loop near the 5 ms stall that voids latency.
+COLD_BLOCKS_PER_SLICE = 256
+
+
 class BlockBodies:
     """One play's prompts as JSON arrays, block by block: a block is formatted the first time a turn of the play
-    sends it, and a turn joins its blocks, so each turn costs a join and only its new blocks. The session dispatcher
+    sends it, and a turn joins its blocks, so each turn costs a join and only its new blocks. New blocks are
+    formatted COLD_BLOCKS_PER_SLICE at a time with the event loop given back between slices. The session dispatcher
     holds one per open play and drops it when the play ends."""
 
     def __init__(self):
         self.scope: str | None = None
         self.blocks: dict[int, bytes] = {}
 
-    def prompt_bytes(self, request) -> bytes:
+    async def prompt_bytes(self, request) -> bytes:
         if request.block_scope != self.scope:
             self.scope, self.blocks = request.block_scope, {}
+        blocks = self.blocks
         ids = np.frombuffer(request.block_ids, np.int32)
         if request.prompt_len != len(ids) * BLOCK_TOKENS:
             text = TOKEN_TEXT[block_tokens(request.block_scope, request.block_ids, request.prompt_len)]
             return b"[" + text.tobytes()[:-1] + b"]"
         keys = ids.tolist()
-        cold = list(dict.fromkeys(k for k in keys if k not in self.blocks))
-        if cold:
-            tokens = block_tokens(request.block_scope, np.asarray(cold, np.int32).tobytes(), len(cold) * BLOCK_TOKENS)
-            for key, row in zip(cold, TOKEN_TEXT[tokens].reshape(len(cold), -1)):
-                self.blocks[key] = row.tobytes()[:-1]
-        return b"[" + b",".join([self.blocks[k] for k in keys]) + b"]"
+        cold = list(dict.fromkeys(k for k in keys if k not in blocks))
+        for start in range(0, len(cold), COLD_BLOCKS_PER_SLICE):
+            if start:
+                await asyncio.sleep(0)
+            piece = cold[start : start + COLD_BLOCKS_PER_SLICE]
+            tokens = block_tokens(request.block_scope, np.asarray(piece, np.int32).tobytes(), len(piece) * BLOCK_TOKENS)
+            for key, row in zip(piece, TOKEN_TEXT[tokens].reshape(len(piece), -1)):
+                blocks[key] = row.tobytes()[:-1]
+        return b"[" + b",".join([blocks[k] for k in keys]) + b"]"
 
 
 # AIPerf joins a subagent to a root turn starting this close after its end (_JOIN_EPSILON_SECONDS).

@@ -296,7 +296,7 @@ class HashBlockBodies(unittest.TestCase):
         ids = np.asarray([3, 9, 4], np.int32).tobytes()
         request = Request([], 192, output_length=2, block_ids=ids, block_scope="row:abc")
         bodies = BlockBodies()
-        for kw in ({}, {"prompt_bytes": bodies.prompt_bytes(request)}):
+        for kw in ({}, {"prompt_bytes": asyncio.run(bodies.prompt_bytes(request))}):
             with self.subTest(prompt_bytes="prompt_bytes" in kw):
                 result, posts = self.send("completions", request, ignore_eos=True, min_tokens=2, **kw)
                 (_, body) = posts[0]

@@ -1,5 +1,6 @@
 """Traces, arrivals, grid prompts, pacing, profiles and pinned content hashes."""
 
+import asyncio
 import contextlib
 import dataclasses
 import gc
@@ -24,7 +25,14 @@ import numpy as np
 from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.modes.serve import make_trace_request_id
-from quettabench.workloads.agentx import BLOCK_TOKENS, AgentxSessionTrace, BlockBodies, IdleGapWarp, block_tokens
+from quettabench.workloads.agentx import (
+    BLOCK_TOKENS,
+    COLD_BLOCKS_PER_SLICE,
+    AgentxSessionTrace,
+    BlockBodies,
+    IdleGapWarp,
+    block_tokens,
+)
 from quettabench.workloads.arrival import (
     parse_arrival,
     poisson_arrivals,
@@ -1525,21 +1533,41 @@ class HashBlockPrompts(unittest.TestCase):
         bodies = BlockBodies()
         first, second = block_request(block_ids(0, 1)), block_request(block_ids(0, 1, 2, 3))
         for request in (first, second):
-            body = bodies.prompt_bytes(request)
+            body = asyncio.run(bodies.prompt_bytes(request))
             expected = block_tokens("row", request.block_ids, request.prompt_len).tolist()
             self.assertEqual(json.loads(body), expected)
         self.assertEqual(sorted(bodies.blocks), [0, 1, 2, 3])
         expand = mock.Mock(wraps=block_tokens)
         with mock.patch.dict(BlockBodies.prompt_bytes.__globals__, block_tokens=expand):
-            bodies.prompt_bytes(block_request(block_ids(0, 1, 2, 3, 4)))
+            asyncio.run(bodies.prompt_bytes(block_request(block_ids(0, 1, 2, 3, 4))))
         self.assertEqual(np.frombuffer(expand.call_args.args[1], np.int32).tolist(), [4])
         # Another scope is another prompt; a length off the blocks is expanded whole.
         salted = block_request(block_ids(0, 1), scope="row:abc")
         self.assertEqual(
-            json.loads(bodies.prompt_bytes(salted)), block_tokens("row:abc", salted.block_ids, 128).tolist()
+            json.loads(asyncio.run(bodies.prompt_bytes(salted))),
+            block_tokens("row:abc", salted.block_ids, 128).tolist(),
         )
         odd = block_request(block_ids(0, 1), prompt_len=100)
-        self.assertEqual(json.loads(bodies.prompt_bytes(odd)), block_tokens("row", odd.block_ids, 100).tolist())
+        self.assertEqual(
+            json.loads(asyncio.run(bodies.prompt_bytes(odd))), block_tokens("row", odd.block_ids, 100).tolist()
+        )
+
+    def test_a_cold_turn_gives_the_loop_back_between_slices_and_a_warm_one_never(self):
+        def drive(coroutine):
+            yields = 0
+            while True:
+                try:
+                    coroutine.send(None)
+                except StopIteration as done:
+                    return done.value, yields
+                yields += 1
+
+        bodies = BlockBodies()
+        request = block_request(np.arange(2 * COLD_BLOCKS_PER_SLICE + 1, dtype=np.int32).tobytes())
+        cold, yields = drive(bodies.prompt_bytes(request))
+        self.assertEqual(yields, 2)
+        self.assertEqual(json.loads(cold), block_tokens("row", request.block_ids, request.prompt_len).tolist())
+        self.assertEqual(drive(bodies.prompt_bytes(request)), (cold, 0))
 
     def test_the_replay_row_leaves_the_ids_out(self):
         row = block_request(block_ids(0, 1), output_length=3).to_dict()
