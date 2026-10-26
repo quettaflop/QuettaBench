@@ -93,6 +93,12 @@ def test_flash_attn_probe_tiny_grid(tmp_path):
     assert written_tables(tmp_path), "flash-attn probe wrote no table"
 
 
+def test_softmax_probe_tiny_grid(tmp_path):
+    run_probe(tmp_path, "softmax")
+    rows = [json.loads(line) for f in tmp_path.rglob("rows.jsonl") for line in f.read_text().splitlines()]
+    assert {r["table"] for r in rows} == {"softmax/SMOKE_standalone.csv"}
+
+
 def test_vllm_allreduce_probe_world2(tmp_path):
     if torch.cuda.device_count() < 2:
         pytest.skip("needs 2 GPUs")

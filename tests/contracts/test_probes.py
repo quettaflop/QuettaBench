@@ -561,6 +561,96 @@ def test_ncu_metric_names_reads_the_base_names_query_metrics_lists():
     assert names == {"dram__throughput", "sm__inst_executed_pipe_xu", "sm__warps_active"}
 
 
+@contextlib.contextmanager
+def softmax_without_gpu():
+    """The softmax probe over a mock torch and a vLLM with only its flash interface (no _custom_ops)."""
+    torch = mock.MagicMock(name="torch")
+    torch.version.hip = None
+    interface = types.ModuleType("vllm.vllm_flash_attn.flash_attn_interface")
+    interface.flash_attn_varlen_func = mock.Mock(name="flash_attn_varlen_func")
+    interface.is_fa_version_supported = lambda version: True
+    fakes = {
+        "torch": torch,
+        "vllm": types.ModuleType("vllm"),
+        "vllm.vllm_flash_attn": types.ModuleType("vllm.vllm_flash_attn"),
+        "vllm.vllm_flash_attn.flash_attn_interface": interface,
+    }
+    with mock.patch.dict(sys.modules, fakes):
+        for name in ("softmax", "flash_attn", "_timing"):
+            sys.modules.pop(f"quettabench.probes.{name}", None)
+        yield importlib.import_module("quettabench.probes.softmax")
+
+
+def softmax_args(**over):
+    return argparse.Namespace(**{"gpu_label": "RTX", "tables": ["standalone"], **over})
+
+
+def test_softmax_standalone_grid_has_sampler_and_routing_rows_in_both_dtypes():
+    with softmax_without_gpu() as softmax:
+        points = list(softmax.standalone_points())
+    sampler = {(p[4], p[5]) for p in points if p[1] == "sampler"}
+    assert sampler == {(b, v) for b in (1, 8, 32, 128, 256, 512) for v in (32000, 128256, 151936, 262144)}
+    routing = [p for p in points if p[1] == "routing"]
+    assert {p[5] for p in routing} == {8, 64, 128, 256}
+    assert {(p[2], p[6]) for p in routing if p[5] == 8} == {("torch.softmax", None), ("vllm.topk_softmax", 2)}
+    assert {p[3] for p in routing if p[4] >= 1024} == {"prefill"}
+    assert {p[7] for p in points} == {"bfloat16", "float32"}
+    assert len(points) == 4 * 6 * 2 + 4 * 9 * 2 * 2
+
+
+def test_softmax_standalone_row_states_bytes_and_gb_per_s_in_its_units():
+    with softmax_without_gpu() as softmax:
+        probe = softmax.SoftmaxProbe(softmax_args())
+        with (
+            mock.patch.object(softmax, "time_call", return_value=50.0),
+            mock.patch.object(softmax, "graph_median_us", return_value=4.0),
+        ):
+            sampler = probe.run_point(("standalone", "sampler", "torch.softmax", "decode", 8, 32000, None, "bfloat16"))
+            routing = probe.run_point(("standalone", "routing", "torch.softmax", "decode", 32, 128, None, "float32"))
+    # 8 x 32000 bf16 read and float32 written: 1,536,000 bytes in 50 us.
+    assert sampler.value == {"latency_us": 50.0, "bytes": 1536000, "gb_per_s": 30.7}
+    assert sampler.timing == "eager"
+    assert sampler.key == {
+        "op": "sampler",
+        "impl": "torch.softmax",
+        "phase": "decode",
+        "rows": 8,
+        "cols": 32000,
+        "top_k": None,
+        "in_dtype": "bfloat16",
+        "out_dtype": "float32",
+    }
+    assert routing.timing == "graph_replay"
+    assert routing.value == {"latency_us": 4.0, "bytes": 32768, "gb_per_s": 8.2}
+
+
+def test_softmax_routing_row_without_vllm_records_why_it_was_skipped():
+    with softmax_without_gpu() as softmax:
+        probe = softmax.SoftmaxProbe(softmax_args())
+        row = probe.run_point(("standalone", "routing", "vllm.topk_softmax", "prefill", 1024, 64, 8, "bfloat16"))
+    assert row.key["top_k"] == 8 and row.timing == "eager"
+    assert list(row.value) == ["skipped"] and row.value["skipped"].startswith("ImportError")
+
+
+def test_topk_softmax_bytes_count_the_gating_read_and_three_routing_outputs():
+    with softmax_without_gpu() as softmax:
+        assert softmax.topk_softmax_bytes(4, 128, 8, "bfloat16") == 4 * 128 * 2 + 4 * 8 * 12
+        assert softmax.gb_per_s(2_000_000, 1000.0) == 2.0
+        assert softmax.gb_per_s(1, 0.0) is None
+
+
+@pytest.mark.parametrize(
+    "flags,said",
+    [
+        (["--tables", "standalone,nope"], "unknown --tables"),
+    ],
+)
+def test_softmax_refuses_bad_flags_at_parse_time(flags, said, capsys):
+    with softmax_without_gpu() as softmax, pytest.raises(SystemExit) as stop:
+        softmax.main(["--gpu-label", "RTX", *flags])
+    assert stop.value.code == 2 and said in capsys.readouterr().err
+
+
 def test_elementwise_floor_survives_a_cache_knee():
     """residual_add measured on an RTX PRO 6000: flat while L2 holds the data, then memory bound."""
     mb = [1.6, 3.1, 6.3, 12.6, 25.2, 50.3, 100.7, 201.3, 402.7, 805.3, 1610.6, 3221.2]
@@ -682,6 +772,7 @@ SUPPORTED = {
     "collective": ("cuda", "rocm"),
     "reparallel": ("cuda", "rocm"),
     "vllm_allreduce": ("cuda",),
+    "softmax": ("cuda", "rocm"),
 }
 
 
