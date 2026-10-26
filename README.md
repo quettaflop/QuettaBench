@@ -104,6 +104,8 @@ just run configs/runs/llama-tp1-docker.yaml --set engine.model=/w/llama
 
 Grid runs write no `results/baselines/*.json`; `qbench compare` reads the run dir, and also reads baselines json files. Each probe run writes its own `results/probes/<gpu>/<probe>/<run-id>/` (the run id is its UTC start, e.g. `20261011T120000.000000Z`): `run.json` (argv, provenance, run_status) and `rows.jsonl`, one `ProbeRow` (probe, table, key, value, timing) per measured row. `just export` builds every kernel table from those rows, unioning every ok run's rows per table on the probe's row key, the run that finished last winning a key, and takes a table with no row key from the run that finished last (`docs/runbooks/probes.md`). It merges into the tables QuettaSim already holds, keeping their rows unless a run supersedes them, and stops where it would drop one unless given `--replace-tables`, which replaces just the tables that would stop. It is the only route to QuettaSim.
 
+Softmax is timed only where it is its own kernel. `just softmax <gpu>` (`probes/softmax.py`) times the sampler's and MoE routing's softmax (torch and vLLM's `topk_softmax`), and an unfused attention stand-in: QK^T, softmax and PV as three ops beside the fused kernel at flash_attn's shapes, which shows what softmax costs as a separate pass, not inside the fused kernel. Softmax inside fused attention has no kernel boundary and no tool times it; `--ncu` adds the fused kernel's instruction share per pipe, whose XU share bounds its exp work as a share of instructions, not a time. `qbench profile --source kernels` reports the `softmax (MoE routing)` and `softmax (standalone)` families with per-call p50 and p99 (`docs/runbooks/probes.md` "Softmax").
+
 ## Compare
 
 ### Measurement contract

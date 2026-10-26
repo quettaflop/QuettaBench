@@ -149,6 +149,7 @@ REDUCE = {
     "flash_attn": "median",
     "chunked_prefill_attn": "median",
     "gdn": "median",
+    "softmax": "median",
 }
 # The key a collectives row replaces a dest row on.
 COLLECTIVE_KEY = ("op", "world", "bytes")

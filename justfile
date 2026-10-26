@@ -110,6 +110,10 @@ elementwise gpu=gpu:
 flash gpu=gpu *args:
     {{visible_devices_env}}={{gpu_id}} {{python_bin}} -m quettabench.probes.flash_attn --gpu-label {{gpu}} --head-config {{head_config}} --n-heads {{n_heads}} --n-kv-heads {{n_kv_heads}} --head-dim {{head_dim}} --layers {{layers}} {{args}}
 
+# Softmax tables at the flash head config; --ncu adds the fused kernel's pipe mix (needs a real ncu in NCU_BIN)
+softmax gpu=gpu *args:
+    {{visible_devices_env}}={{gpu_id}} {{python_bin}} -m quettabench.probes.softmax --gpu-label {{gpu}} --head-config {{head_config}} --n-heads {{n_heads}} --n-kv-heads {{n_kv_heads}} --head-dim {{head_dim}} {{args}}
+
 moe gpu=gpu geometries="qwen3-30b-a3b,mixtral-8x7b,gpt-oss-20b,gpt-oss-120b" tp="1,2,4":
     {{visible_devices_env}}={{gpu_id}} {{python_bin}} -m quettabench.probes.moe --gpu-label {{gpu}} --geometries {{geometries}} --tp {{tp}}
 
