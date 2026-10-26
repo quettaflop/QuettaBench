@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import http.client
 import json
 import random
 import statistics as st
@@ -15,7 +16,9 @@ from pathlib import Path
 
 import aiohttp
 
+from quettabench.metrics.summary import counter_total
 from quettabench.probes.base import launch_vllm, run_recorded
+from quettabench.profiling.engine_side import scrape_metrics
 
 # Words are ~1 Llama token each.
 _VOCAB = (
@@ -49,36 +52,13 @@ _PROM_METRICS = {
 }
 
 
-def _parse_prom_sums(text: str) -> dict:
-    """Labels are ignored: one model means one line per histogram."""
-    wanted = {f"{base}_sum": key for key, base in _PROM_METRICS.items()}
-    out: dict[str, float | None] = {key: None for key in _PROM_METRICS}
-    for line in text.splitlines():
-        if not line or line[0] == "#":
-            continue
-        sp = line.rsplit(" ", 1)
-        if len(sp) != 2:
-            continue
-        name_and_labels, val = sp
-        metric_name = name_and_labels.split("{", 1)[0]
-        key = wanted.get(metric_name)
-        if key is not None:
-            try:
-                out[key] = float(val)
-            except ValueError:
-                pass
-    return out
-
-
-async def scrape_metrics(session: aiohttp.ClientSession, base_url: str) -> dict:
-    """A missing metric is None."""
+def histogram_sums(base_url: str) -> dict:
+    """Each histogram's _sum on the server, over all its label sets; a missing metric or a failed scrape is None."""
     try:
-        async with session.get(base_url + "/metrics") as resp:
-            if resp.status != 200:
-                return {k: None for k in _PROM_METRICS}
-            return _parse_prom_sums(await resp.text())
-    except aiohttp.ClientError:
+        metrics = scrape_metrics(base_url)
+    except (OSError, http.client.HTTPException, ValueError):
         return {k: None for k in _PROM_METRICS}
+    return {key: counter_total(metrics, f"{base}_sum") for key, base in _PROM_METRICS.items()}
 
 
 def _sub(after, before):
@@ -136,9 +116,9 @@ async def measure(session, base_url, model, cached, new, trials):
     for i in range(trials + 1):
         tail = fresh_tail(new)
         content = (prefix + " " + tail) if cached > 0 else tail
-        before = await scrape_metrics(session, base_url)
+        before = await asyncio.to_thread(histogram_sums, base_url)
         res = await ttft_once(session, chat_url, model, content, request_id=f"sss-{cached}-{new}-{i}")
-        after = await scrape_metrics(session, base_url)
+        after = await asyncio.to_thread(histogram_sums, base_url)
         queue_span = _sub(after["queue_span_s"], before["queue_span_s"])
         prefill_span = _sub(after["prefill_span_s"], before["prefill_span_s"])
         e2e_span = _sub(after["e2e_s"], before["e2e_s"])
@@ -265,7 +245,7 @@ async def run_sweep(base_url, model, news, cacheds, trials, out_path, api_key):
     timeout = aiohttp.ClientTimeout(total=300)
     auth = {"Authorization": f"Bearer {api_key}"}
     async with aiohttp.ClientSession(timeout=timeout, headers=auth) as s:
-        probe = await scrape_metrics(s, base_url)
+        probe = await asyncio.to_thread(histogram_sums, base_url)
         present = [k for k, v in probe.items() if v is not None]
         print(f"/metrics reachable; histograms present at start: {present}", flush=True)
         if "prefill_span_s" not in present:

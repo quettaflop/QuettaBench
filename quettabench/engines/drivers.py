@@ -25,7 +25,8 @@ from quettabench.config import env_map
 from quettabench.config.schema import OTHER_ACCELERATORS, ConfigError
 from quettabench.engines import launcher
 from quettabench.engines.base import EngineAdapter, LaunchSpec, register
-from quettabench.metrics.summary import NO_COUNT, RequestResult, parse_prometheus, spec_decode_counts
+from quettabench.metrics.summary import NO_COUNT, RequestResult, spec_decode_counts
+from quettabench.profiling import engine_side
 from quettabench.workloads.base import Request
 from quettabench.workloads.grid import distinct_ids
 
@@ -649,8 +650,7 @@ class HttpDriver(Driver):
         if not self.url:
             return None
         try:
-            with launcher.urlopen(f"{server_base_url(self.url)}/metrics", timeout=10) as resp:
-                return spec_decode_counts(parse_prometheus(resp.read().decode()), self.backend_name)
+            return spec_decode_counts(engine_side.scrape_metrics(server_base_url(self.url)), self.backend_name)
         except (OSError, http.client.HTTPException, ValueError):
             return None
 

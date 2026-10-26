@@ -27,6 +27,7 @@ import pytest
 from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.metrics.results import RunWriter
+from quettabench.metrics.summary import parse_prometheus
 from quettabench.probes import base as probes_base
 from quettabench.probes.base import ProbeRow, emit, launch_vllm, out_root, run_id, run_recorded
 
@@ -401,6 +402,22 @@ class StageSplitKey(unittest.TestCase):
             sss.asyncio.run(sss.run_sweep("http://h:1", "llama", [8], [0], 1, "/dev/null", api_key="sk-live"))
         self.assertEqual(made[0]["headers"], {"Authorization": "Bearer sk-live"})
         self.assertNotIn("Bearer test", (PROBES / "serving_stage_split.py").read_text())
+
+    def test_histogram_sums_read_the_shared_scrape(self):
+        from quettabench.probes import serving_stage_split as sss
+
+        text = (
+            'vllm:e2e_request_latency_seconds_sum{engine="0",model_name="m"} 1.5\n'
+            'vllm:e2e_request_latency_seconds_sum{engine="1",model_name="m"} 0.5\n'
+            'vllm:e2e_request_latency_seconds_count{engine="0",model_name="m"} 3\n'
+        )
+        with mock.patch.object(sss, "scrape_metrics", return_value=parse_prometheus(text)) as scrape:
+            sums = sss.histogram_sums("http://h:1")
+        scrape.assert_called_once_with("http://h:1")
+        self.assertEqual(sums["e2e_s"], 2.0)
+        self.assertIsNone(sums["prefill_span_s"])
+        with mock.patch.object(sss, "scrape_metrics", side_effect=OSError("refused")):
+            self.assertEqual(set(sss.histogram_sums("http://h:1").values()), {None})
 
     def test_the_nsys_command_takes_the_key_from_the_env(self):
         from quettabench.probes import serving_stage_split as sss
