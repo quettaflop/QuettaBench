@@ -1569,6 +1569,21 @@ class HashBlockPrompts(unittest.TestCase):
         self.assertEqual(json.loads(cold), block_tokens("row", request.block_ids, request.prompt_len).tolist())
         self.assertEqual(drive(bodies.prompt_bytes(request)), (cold, 0))
 
+    def test_a_chains_prompt_that_extends_its_last_is_that_one_plus_the_new_blocks_and_any_other_is_whole(self):
+        bodies = BlockBodies()
+        chains = {
+            "root": [block_ids(0, 1), block_ids(0, 1, 2), block_ids(0, 1, 2), block_ids(5, 6), block_ids(5, 6, 7)],
+            "child": [block_ids(0, 9), block_ids(0, 9, 8)],
+        }
+        for turn in range(5):
+            for chain, prompts in chains.items():
+                if turn < len(prompts):
+                    request = block_request(prompts[turn], session_id=chain)
+                    body = asyncio.run(bodies.prompt_bytes(request))
+                    expected = block_tokens("row", request.block_ids, request.prompt_len).tolist()
+                    self.assertEqual(json.loads(body), expected, (chain, turn))
+        self.assertEqual(sorted(bodies.last), ["child", "root"])
+
     def test_the_replay_row_leaves_the_ids_out(self):
         row = block_request(block_ids(0, 1), output_length=3).to_dict()
         self.assertNotIn("block_ids", row)

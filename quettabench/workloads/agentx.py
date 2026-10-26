@@ -65,23 +65,28 @@ COLD_BLOCKS_PER_SLICE = 256
 class BlockBodies:
     """One play's prompts as JSON arrays, block by block: a block is formatted the first time a turn of the play
     sends it, and a turn joins its blocks, so each turn costs a join and only its new blocks. New blocks are
-    formatted COLD_BLOCKS_PER_SLICE at a time with the event loop given back after each slice; the join is one copy.
-    The session dispatcher holds one per open play and drops it when the play ends."""
+    formatted COLD_BLOCKS_PER_SLICE at a time with the event loop given back after each slice. A chain's prompt that
+    extends its last one is that one's text plus the new blocks, so only the new blocks are looked up; either way the
+    join is one copy. The session dispatcher holds one per open play and drops it when the play ends."""
 
     def __init__(self):
         self.scope: str | None = None
         # Hash id -> the block's text with its trailing comma, so a prompt is one join with the last comma cut.
         self.blocks: dict[int, bytes] = {}
+        # Chain (session id) -> its last prompt's block ids and text.
+        self.last: dict = {}
 
     async def prompt_bytes(self, request) -> bytes:
         if request.block_scope != self.scope:
-            self.scope, self.blocks = request.block_scope, {}
+            self.scope, self.blocks, self.last = request.block_scope, {}, {}
         blocks = self.blocks
         ids = np.frombuffer(request.block_ids, np.int32)
         if request.prompt_len != len(ids) * BLOCK_TOKENS:
             text = TOKEN_TEXT[block_tokens(request.block_scope, request.block_ids, request.prompt_len)]
             return b"[" + text.tobytes()[:-1] + b"]"
-        keys = ids.tolist()
+        last_ids, last_text = self.last.get(request.session_id, (ids[:0], b"[]"))
+        extends = 0 < len(last_ids) <= len(ids) and np.array_equal(ids[: len(last_ids)], last_ids)
+        keys = ids[len(last_ids) :].tolist() if extends else ids.tolist()
         cold = list(dict.fromkeys(k for k in keys if k not in blocks))
         for start in range(0, len(cold), COLD_BLOCKS_PER_SLICE):
             piece = cold[start : start + COLD_BLOCKS_PER_SLICE]
@@ -90,10 +95,14 @@ class BlockBodies:
                 blocks[key] = row.tobytes()
             await asyncio.sleep(0)
         if not keys:
-            return b"[]"
-        parts = [b"[", *(blocks[k] for k in keys), b"]"]
-        parts[-2] = parts[-2][:-1]
-        return b"".join(parts)
+            text = last_text if extends else b"[]"
+        else:
+            head = [memoryview(last_text)[:-1], b","] if extends else [b"["]
+            parts = [*head, *(blocks[k] for k in keys), b"]"]
+            parts[-2] = parts[-2][:-1]
+            text = b"".join(parts)
+        self.last[request.session_id] = (ids, text)
+        return text
 
 
 # AIPerf joins a subagent to a root turn starting this close after its end (_JOIN_EPSILON_SECONDS).
