@@ -52,9 +52,8 @@ def block_tokens(scope: str, ids_bytes: bytes, prompt_len: int) -> np.ndarray:
 TOKEN_WIDTH = len(str(TOKEN_ID_HIGH - 1))
 # Each token id as JSON text, right-aligned to one width with a comma after it, so formatting a block is one lookup;
 # the leading spaces are JSON whitespace and parse away.
-TOKEN_TEXT = np.frombuffer(b"".join(f"{v:>{TOKEN_WIDTH}},".encode() for v in range(TOKEN_ID_HIGH)), np.uint8).reshape(
-    TOKEN_ID_HIGH, TOKEN_WIDTH + 1
-)
+TOKEN_TEXT = np.frombuffer("".join(f"{v:>{TOKEN_WIDTH}}," for v in range(TOKEN_ID_HIGH)).encode(), np.uint8)
+TOKEN_TEXT = TOKEN_TEXT.reshape(TOKEN_ID_HIGH, TOKEN_WIDTH + 1)
 
 
 class BlockBodies:
