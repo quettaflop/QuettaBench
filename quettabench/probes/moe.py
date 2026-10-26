@@ -14,6 +14,7 @@ import torch
 from quettabench.probes import _timing
 from quettabench.probes._timing import event_time_us, graph_time_us
 from quettabench.probes.base import ProbeRow, add_output_args, emit, out_root, run_recorded
+from quettabench.probes.softmax import topk_softmax_call, vllm_version
 
 # (n_experts, top_k, intermediate_per_expert, hidden); intermediate is sharded by tp at sweep time.
 GEOMETRIES: dict[str, tuple[int, int, int, int]] = {
@@ -178,7 +179,7 @@ def sweep_expert_kernel(name, e, k, inter, hidden, tokens_axis, dev, max_mem_gb)
 
 
 def fit_affine(points) -> tuple[float, float] | None:
-    """The ElementwiseTable model."""
+    """The ElementwiseTable model over (bytes, us) points: (floor_us, eff_bw_gb_s)."""
     pts = [(b, t) for b, t in points if b > 0 and t > 0]
     if len(pts) < 3:
         return None
@@ -194,14 +195,30 @@ def fit_affine(points) -> tuple[float, float] | None:
     floor = (sy - slope * sx) / n
     if slope <= 0:
         return None
-    return max(0.0, floor), 1e3 / slope
+    # slope is us per byte; 1 / slope bytes per us is MB/s.
+    return max(0.0, floor), 1e-3 / slope
+
+
+def routing_entry(fit, points, **shape):
+    return {
+        "floor_us": round(fit[0], 4),
+        "eff_bw_gb_s": round(fit[1], 1),
+        "n_points": len(points),
+        **shape,
+        "vllm_version": vllm_version(),
+    }
 
 
 def sweep_routing(dev, e_default=128, k_default=8):
-    """Byte counts must match kernel_composed/elementwise.py::_IO."""
+    """Byte counts must match kernel_composed/elementwise.py::_IO: a routing fit counts the gating read only.
+
+    moe_topk is torch.topk, kept under the name QuettaSim reads (sum_kernels.py:319); vllm_topk_softmax is vLLM's
+    routing kernel, recorded as skipped with the reason where vLLM's ops do not load.
+    """
     out: dict[str, dict | float] = {}
 
-    topk_pts, perm_pts = [], []
+    topk_pts, perm_pts, vllm_pts = [], [], []
+    vllm_skipped = None
     for n in ROUTE_ELEMS:
         rows = max(1, n // e_default)
         try:
@@ -210,6 +227,13 @@ def sweep_routing(dev, e_default=128, k_default=8):
             topk_pts.append((rows * e_default * DT_BYTES * 1, t))
         except Exception:  # noqa: BLE001
             pass
+        if vllm_skipped is None:
+            try:
+                vllm_pts.append(
+                    (rows * e_default * DT_BYTES, _time(topk_softmax_call(rows, e_default, k_default, "bfloat16", dev)))
+                )
+            except (ImportError, AttributeError, RuntimeError) as ex:
+                vllm_skipped = f"{type(ex).__name__}: {ex}"
         try:
             hidden = 2048
             src = torch.randn(max(1, n // hidden), hidden, device=dev, dtype=DT)
@@ -219,10 +243,38 @@ def sweep_routing(dev, e_default=128, k_default=8):
         except Exception:  # noqa: BLE001
             pass
 
-    for key, pts in (("moe_topk", topk_pts), ("moe_permute", perm_pts)):
+    topk_shape = {
+        "n_experts": e_default,
+        "top_k": k_default,
+        "rows": [max(1, ROUTE_ELEMS[0] // e_default), ROUTE_ELEMS[-1] // e_default],
+    }
+    torch_topk = {
+        "measures": "torch.topk(logits.float()), not vLLM's routing kernel",
+        "dtype": "bfloat16 in, float32 topk",
+        **topk_shape,
+    }
+    shapes = {
+        "moe_topk": torch_topk,
+        "torch_topk": torch_topk,
+        "vllm_topk_softmax": {
+            "measures": "vllm _moe_C.topk_softmax, renormalized",
+            "dtype": "bfloat16 gating, float32 weights",
+            **topk_shape,
+        },
+        "moe_permute": {
+            "measures": "torch.index_select of hidden rows",
+            "dtype": "bfloat16",
+            "hidden": 2048,
+            "rows": [max(1, ROUTE_ELEMS[0] // 2048), ROUTE_ELEMS[-1] // 2048],
+        },
+    }
+    points = {"moe_topk": topk_pts, "torch_topk": topk_pts, "vllm_topk_softmax": vllm_pts, "moe_permute": perm_pts}
+    for key, pts in points.items():
         fit = fit_affine(pts)
         if fit:
-            out[key] = {"floor_us": round(fit[0], 4), "eff_bw_gb_s": round(fit[1], 1), "n_points": len(pts)}
+            out[key] = routing_entry(fit, pts, **shapes[key])
+    if vllm_skipped:
+        out["vllm_topk_softmax"] = {"skipped": vllm_skipped, **shapes["vllm_topk_softmax"]}
 
     # moe_align_block_size is launch-bound, so its median is a flat per-layer constant.
     aligns = []
@@ -239,6 +291,9 @@ def sweep_routing(dev, e_default=128, k_default=8):
         print(f"  moe_align_block_size unavailable ({type(ex).__name__}); routing_launch_us not measured", flush=True)
     if aligns:
         out["_moe_align_launch_us"] = round(st.median(aligns), 3)
+        # QuettaSim reads the scalar above by name; its shape sits beside it.
+        shape = {"tokens": [8, 64, 512], "n_experts": e_default, "top_k": k_default, "block_size": 128}
+        out["moe_align_block_size"] = {**shape, "dtype": "int32 ids", "vllm_version": vllm_version()}
     return out
 
 

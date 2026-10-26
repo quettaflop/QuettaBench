@@ -1663,10 +1663,14 @@ def test_rows_export_matches_the_per_probe_tables_export(tmp_path: Path) -> None
     old, new = exported(tmp_path / "old", BASE_NAMES), exported(tmp_path / "new")
     for tree_dir in ("data", "fresh"):
         assert [t for t in IDENTITY_TABLES if f"{tree_dir}/kernel_data/{t}" in old] == IDENTITY_TABLES
-    # The elementwise fit changed on purpose: the floor now comes from the smallest sizes.
+    # Changed on purpose: the elementwise floor now comes from the smallest sizes, and the moe routing fits state
+    # GB/s (they were 1e6 too high) with their shapes beside a vllm_topk_softmax entry.
     changed = {k for k, v in new.items() if old.get(k) != v}
     assert changed == {
         f"{d}/kernel_data/{t}/elementwise/H200.json" for d in ("data", "fresh") for t in ("graph", "eager")
-    }
+    } | {f"{d}/kernel_data/graph/moe/H200_routing.json" for d in ("data", "fresh")}
+    routing = json.loads(new["fresh/kernel_data/graph/moe/H200_routing.json"])
+    assert routing["moe_topk"] == routing["torch_topk"]
+    assert routing["vllm_topk_softmax"]["skipped"] == "ImportError: no vllm _moe_C here"
     assert old.keys() == new.keys()
     assert b"keep 0 of its 15 rows" in old["stop.txt"]

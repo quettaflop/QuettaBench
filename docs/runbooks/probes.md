@@ -84,6 +84,8 @@ Every other kernel family here has a measured table; the grouped MoE FFN has non
 
 Timing method: the launch-cost rationale above only holds for eager execution. vLLM CUDA-graphs MoE decode, so the decode-faithful grid is dispatch-free. Use `--graph` (CUDA-graph-replay timing -> `graph/moe/`, preferred by the loader); the eager default (`eager/moe/`) overpriced H200 graphed decode 2.3x (188us vs 80.8us/layer at 8 tokens). `--graph` works on hosts where NCU counters are locked (`RmProfilingAdminOnly: 1`); see `_timing.py`. Loading a measured MoE grid also retires the `_decode_host_floor_us` patch automatically.
 
+`moe/{gpu}_routing.json` holds affine fits `floor_us + bytes / eff_bw_gb_s` over 128-expert, top-8 routing, each with its shape, dtype and vLLM version: `moe_topk` is `torch.topk` on float32 logits, not vLLM's routing kernel, kept under the name QuettaSim's `sum_kernels.py` reads; `torch_topk` is the same fit under its own name; `vllm_topk_softmax` is vLLM's `topk_softmax`, or the reason it was skipped. Tables exported before this fix stated `eff_bw_gb_s` 1e6 too high (bytes per us times 1e3), which priced routing at its floor alone.
+
 MXFP4-expert models (gpt-oss) are swept for shape coverage but not priced off this bf16 grid: only the weight-read term scales with expert dtype, and a measured latency can't be decomposed after the fact. They keep the roofline until an MXFP4 grid exists.
 
 ### Softmax: what can be timed and what cannot

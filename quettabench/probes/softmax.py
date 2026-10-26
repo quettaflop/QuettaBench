@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import importlib.metadata
 import os
 import statistics as st
 
@@ -75,20 +76,27 @@ def gb_per_s(nbytes, us):
     return round(nbytes / us / 1e3, 1) if us > 0 else None
 
 
+def vllm_version():
+    """The installed vLLM distribution's version; None without one."""
+    try:
+        return importlib.metadata.version("vllm")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def topk_softmax_call(tokens, n_experts, top_k, in_dtype, dev):
     """vLLM's MoE routing kernel on random gating logits, outputs allocated once; moe.py fits it too.
 
     Raises ImportError where vLLM is not installed.
     """
     # Imported here: vLLM is optional and only the routing rows call it.
-    import vllm
     from vllm import _custom_ops as ops
 
     gating = torch.randn(tokens, n_experts, device=dev, dtype=getattr(torch, in_dtype))
     weights = torch.empty(tokens, top_k, device=dev, dtype=torch.float32)
     ids = torch.empty(tokens, top_k, device=dev, dtype=torch.int32)
     token_expert = torch.empty_like(ids)
-    return (lambda: ops.topk_softmax(weights, ids, token_expert, gating, True)), vllm.__version__
+    return lambda: ops.topk_softmax(weights, ids, token_expert, gating, True)
 
 
 def standalone_points():
@@ -241,7 +249,8 @@ class SoftmaxProbe(Probe):
         value: dict = {}
         try:
             if impl == "vllm.topk_softmax":
-                fn, value["vllm_version"] = topk_softmax_call(rows, cols, top_k, in_dtype, self.dev)
+                fn = topk_softmax_call(rows, cols, top_k, in_dtype, self.dev)
+                value["vllm_version"] = vllm_version()
                 nbytes = topk_softmax_bytes(rows, cols, top_k, in_dtype)
             else:
                 x = torch.randn(rows, cols, device=self.dev, dtype=getattr(torch, in_dtype))

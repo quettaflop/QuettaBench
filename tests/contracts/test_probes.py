@@ -489,6 +489,37 @@ def test_moe_rotates_routings():
     assert seen == [("w0", "t0"), ("w1", "t1"), ("w0", "t0")]
 
 
+def test_moe_routing_fit_states_gb_per_s_not_bytes_per_us():
+    """10 us floor plus 1 MB per 20 us is 50 GB/s."""
+    moe = import_without_torch("moe")
+    floor, gb_s = moe.fit_affine([(1e6, 30.0), (2e6, 50.0), (3e6, 70.0)])
+    assert (round(floor, 6), round(gb_s, 6)) == (10.0, 50.0)
+
+
+def test_moe_routing_records_vllm_topk_softmax_beside_the_torch_topk_quettasim_reads():
+    moe = import_without_torch("moe")
+    times = iter(range(1, 10_000))
+    torch = mock.MagicMock()
+    torch.randn.side_effect = lambda *shape, **kw: mock.Mock(numel=lambda: shape[0] * shape[1], shape=shape)
+    with (
+        mock.patch.object(moe, "torch", torch),
+        mock.patch.object(moe, "_time", side_effect=lambda fn: float(next(times))),
+        mock.patch.object(moe, "topk_softmax_call", return_value=lambda: None),
+        mock.patch.object(moe, "vllm_version", return_value="0.31.0"),
+    ):
+        out = moe.sweep_routing("cpu")
+    assert out["moe_topk"] == out["torch_topk"] and "not vLLM" in out["moe_topk"]["measures"]
+    assert out["vllm_topk_softmax"]["vllm_version"] == "0.31.0"
+    assert (out["vllm_topk_softmax"]["n_experts"], out["vllm_topk_softmax"]["top_k"]) == (128, 8)
+    assert out["vllm_topk_softmax"]["rows"] == [32, 262144]
+    with (
+        mock.patch.object(moe, "_time", return_value=1.0),
+        mock.patch.object(moe, "topk_softmax_call", side_effect=ImportError("no vllm")),
+    ):
+        skipped = moe.sweep_routing("cpu")["vllm_topk_softmax"]
+    assert skipped["skipped"] == "ImportError: no vllm" and "floor_us" not in skipped
+
+
 def test_ncu_without_counter_access_raises_its_error():
     timing = import_without_torch("gemm")._timing
     denied = (

@@ -130,7 +130,11 @@ def gdn_time(*a, **k) -> float:
 FP8 = types.SimpleNamespace(quant_fit=lambda: (1.2345678, 812.25), quant_pts=[1, 2, 3])
 TIMING = {
     "gemm": {"time_matmul": SEQ, "time_matmul_fp8": SEQ, "ncu_gemm_min_us": SEQ, "fp8_linear_op": lambda: FP8},
-    "moe": {"_time": SEQ, "_fused_experts": lambda: (mock.MagicMock(), lambda *a: (1, 2, 3))},
+    "moe": {
+        "_time": SEQ,
+        "_fused_experts": lambda: (mock.MagicMock(), lambda *a: (1, 2, 3)),
+        "topk_softmax_call": mock.Mock(side_effect=ImportError("no vllm _moe_C here")),
+    },
     "elementwise": {"time_op": SEQ, "graph_median_us": SEQ, "op_for": mock.Mock(), "op_for_vllm": mock.Mock()},
     "flash_attn": {"time_call": SEQ, "graph_median_us": SEQ, "_ncu_us": SEQ},
     "chunked_prefill_attn": {"time_call": SEQ},
@@ -244,7 +248,9 @@ def run(results_dir: Path, probe: str, flags: list[str], at: int) -> None:
     argv = ["probe", "--gpu-label", "H200", "--out", str(results_dir / "probes" / "H200"), *map(named, flags)]
     with contextlib.ExitStack() as stack:
         for name, fake in TIMING[probe].items():
-            stack.enter_context(mock.patch.object(module, named(name), fake))
+            # The base tree's moe has no vLLM routing fit to stub.
+            if hasattr(module, named(name)):
+                stack.enter_context(mock.patch.object(module, named(name), fake))
         stack.enter_context(mock.patch.dict(os.environ, env if probe in TORCHRUN else {}))
         if probe not in TORCHRUN:
             os.environ.pop("RANK", None)
