@@ -47,11 +47,15 @@ from quettabench.workloads.live import (
     get_profile,
     load_profiles,
 )
-from quettabench.workloads.plan import sent_digest
+from quettabench.workloads.plan import freeze, sent_digest
 from quettabench.workloads.sessions import (
+    LoadedSessionTrace,
+    MultiTurnSession,
     SessionTrace,
+    Subagent,
     TrajectorySessionTrace,
     TurnPacing,
+    cut_subagents,
     inter_turn_wait_s,
     play,
     quartile,
@@ -1515,6 +1519,86 @@ class HashBlockPrompts(unittest.TestCase):
         row = block_request(block_ids(0, 1), output_length=3).to_dict()
         self.assertNotIn("block_ids", row)
         self.assertEqual(row["block_scope"], "row")
+
+
+def tree_session(session_id, root_turns=3, scope="row"):
+    """A root of root_turns block turns with two subagents: one spawned after turn 0 joining turn 2, one spawned
+    after turn 1 in the background."""
+
+    def turns(n, first):
+        return [block_request(block_ids(*range(first, first + t + 1)), scope, output_length=2) for t in range(n)]
+
+    subagents = [
+        Subagent(tuple(turns(2, 100)), 0, 2, 0.0, "a"),
+        Subagent(tuple(turns(4, 200)), 1, None, 5.0, "b"),
+    ]
+    return MultiTurnSession(session_id, turns(root_turns, 0), subagents=subagents)
+
+
+def tree_trace(sessions=2, **kw):
+    return LoadedSessionTrace([tree_session(i) for i in range(sessions)], "tree", "test", **kw)
+
+
+class SubagentTrees(unittest.TestCase):
+    def test_sessions_are_roots_and_each_subagent_chain_has_its_own_id(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            trace = tree_trace()
+        self.assertEqual(len(trace.sessions()), 2)
+        self.assertEqual(len(trace.requests()), 2 * (3 + 2 + 4))
+        root = trace.sessions()[0][0].session_id
+        subs = trace.subagents_of(root)
+        self.assertEqual([s.turns[0].session_id for s in subs], [f"{root}:sa0", f"{root}:sa1"])
+        self.assertEqual([r.turn for r in subs[1].turns], [0, 1, 2, 3])
+        self.assertEqual([(s.spawn_after_turn, s.join_before_turn) for s in subs], [(0, 2), (1, None)])
+        self.assertEqual(trace.max_turns, 4)
+        self.assertEqual(trace.subagents_of("nobody"), [])
+
+    def test_a_cut_drops_later_spawns_and_sends_later_joins_to_the_background(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            trace = tree_trace(max_turn_index=0)
+        root = trace.sessions()[0][0].session_id
+        (only,) = trace.subagents_of(root)
+        self.assertEqual((only.source_agent_id, only.join_before_turn, len(only.turns)), ("a", None, 1))
+        self.assertEqual(len(trace.requests()), 2 * 2)
+        self.assertEqual(cut_subagents(tree_session(0).subagents, 2), tree_session(0).subagents)
+
+    def test_a_text_play_reseeds_the_whole_tree_with_the_roots_tag(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            trace = tree_trace()
+        turns = trace.sessions()[0]
+        sub = trace.subagents_of(turns[0].session_id)[0]
+        root = play(turns, 42, 1)
+        child = play(list(sub.turns), 42, 1, root=turns[0].session_id)
+        scopes = {r.block_scope for r in root + child}
+        self.assertEqual(len(scopes), 1)
+        (scope,) = scopes
+        self.assertRegex(scope, r"^row:[0-9a-f]{12}$")
+        self.assertNotEqual(scope, play(turns, 42, 2)[0].block_scope)
+        self.assertNotEqual(scope, play(list(sub.turns), 42, 1)[0].block_scope)
+        self.assertEqual(child[0].session_id, f"{sub.turns[0].session_id}#1")
+        salted = play(turns, 42, 1, "cache_salt")
+        self.assertEqual({r.block_scope for r in salted}, {"row"})
+        self.assertEqual(salted[0].cache_salt, scope.rpartition(":")[2])
+
+    def test_a_recycled_plan_lists_a_started_plays_subagent_turns_salted_with_the_roots_tag(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            trace = tree_trace()
+        plan = freeze(trace, recycled=True, seed=42, run="r")
+        root = trace.sessions()[0][0].session_id
+        # Only the root's first turn went out; its subagents never started, and are still planned.
+        keys = plan.planned_keys({(f"{root}#3", 0): "x"})
+        self.assertEqual(len(keys), 3 + 2 + 4)
+        self.assertIn((f"{root}:sa1#3", 3), keys)
+        child = trace.subagents_of(root)[0].turns[1]
+        want = sent_digest(play([child], 42, 3, "text", "r", root=root)[0])
+        self.assertEqual(plan.digest((f"{root}:sa0#3", 1)), want)
+        self.assertNotEqual(plan.digest((f"{root}:sa0#3", 1)), sent_digest(play([child], 42, 3, "text", "r")[0]))
+
+    def test_a_plan_digests_every_subagent_turn(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            trace = tree_trace()
+        digests = freeze(trace).digests
+        self.assertEqual(set(digests), {(r.session_id, r.turn) for r in trace.requests()})
 
 
 if __name__ == "__main__":
