@@ -7,8 +7,16 @@ from quettabench.engines.base import (
     EngineAdapter,
     LaunchSpec,
     UnsupportedField,
+    extra_fragments,
+    flag,
+    kw,
+    kw_when,
+    nothing,
     nsys_argv,
     register,
+    switch,
+    switch_off,
+    unless,
 )
 from quettabench.engines.drivers import HttpDriver, InProcessDriver
 from quettabench.workloads.grid import GridTrace
@@ -23,35 +31,6 @@ SERVER_ENV = {
 KWARGS = {"disable_log_stats": True, "trust_remote_code": True}
 # extra.vllm.api_key goes in this env var: the startup log would print --api-key.
 API_KEY_ENV = "VLLM_API_KEY"
-
-
-def flag(name):
-    return lambda v: [name, str(v)]
-
-
-def switch(name):
-    return lambda v: [name] if v else []
-
-
-def switch_off(name):
-    return lambda v: [] if v else [name]
-
-
-def unless(default, name):
-    """A flag only when the value differs from the engine's own default."""
-    return lambda v: [] if v == default else [name, str(v)]
-
-
-def kw(key):
-    return lambda v: {key: v}
-
-
-def kw_when(key, keep):
-    return lambda v: {key: v} if keep(v) else {}
-
-
-def nothing(v):
-    return {}
 
 
 def aggregated_only(v):
@@ -82,25 +61,6 @@ FIELDS = {
     ),
     "serving_style": (lambda v: [], aggregated_only),
 }
-SCALARS = (str, int, float, bool)
-
-
-def extra_fragments(extra, taken):
-    """api_key is left to the env (API_KEY_ENV)."""
-    if not isinstance(extra, dict):
-        raise UnsupportedField("vllm", "extra.vllm", "expected a mapping of flag: value")
-    argv, kwargs = [], {}
-    for key, value in extra.items():
-        if key == "api_key":
-            continue
-        if not isinstance(value, SCALARS) or key in taken:
-            raise UnsupportedField(
-                "vllm", f"extra.vllm.{key}", "a table field" if key in taken else "value must be a scalar"
-            )
-        name = "--" + key.replace("_", "-")
-        argv += [name] if value is True else [] if value is False else [name, str(value)]
-        kwargs[key] = value
-    return argv, kwargs
 
 
 class VllmAdapter(EngineAdapter):
@@ -126,7 +86,7 @@ class VllmAdapter(EngineAdapter):
             argv += to_argv(value)
             kwargs.update(to_kwargs(value))
         extra = engine.extra.get("vllm", {})
-        extra_argv, extra_kwargs = extra_fragments(extra, kwargs)
+        extra_argv, extra_kwargs = extra_fragments("vllm", extra, kwargs)
         kwargs.update(extra_kwargs)
         env = {**SERVER_ENV, **{str(k): str(v) for k, v in engine.env.items()}}
         if extra.get("api_key") is not None:

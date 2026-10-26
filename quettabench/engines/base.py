@@ -57,6 +57,56 @@ class LaunchSpec:
 FACTS = frozenset({"name", "model_name", "kv_bytes_per_token", "weights_gib", "attention", "num_experts", "verified"})
 
 
+def flag(name):
+    return lambda v: [name, str(v)]
+
+
+def switch(name):
+    return lambda v: [name] if v else []
+
+
+def switch_off(name):
+    return lambda v: [] if v else [name]
+
+
+def unless(default, name):
+    """A flag only when the value differs from the engine's own default."""
+    return lambda v: [] if v == default else [name, str(v)]
+
+
+def kw(key):
+    return lambda v: {key: v}
+
+
+def kw_when(key, keep):
+    return lambda v: {key: v} if keep(v) else {}
+
+
+def nothing(v):
+    return {}
+
+
+SCALARS = (str, int, float, bool)
+
+
+def extra_fragments(engine, extra, taken):
+    """api_key is left to the env (API_KEY_ENV)."""
+    if not isinstance(extra, dict):
+        raise UnsupportedField(engine, f"extra.{engine}", "expected a mapping of flag: value")
+    argv, kwargs = [], {}
+    for key, value in extra.items():
+        if key == "api_key":
+            continue
+        if not isinstance(value, SCALARS) or key in taken:
+            raise UnsupportedField(
+                engine, f"extra.{engine}.{key}", "a table field" if key in taken else "value must be a scalar"
+            )
+        name = "--" + key.replace("_", "-")
+        argv += [name] if value is True else [] if value is False else [name, str(value)]
+        kwargs[key] = value
+    return argv, kwargs
+
+
 class EngineAdapter(ABC):
     name = ""
     supports: frozenset = frozenset()
