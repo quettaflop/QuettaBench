@@ -145,6 +145,29 @@ class RoundTrip(unittest.TestCase):
             results.RunWriter(None, config()).finish({}, status="done")
 
 
+class LongRows(unittest.TestCase):
+    def test_a_long_reply_row_is_the_json_it_always_was(self):
+        n = 3 * results.ROW_SLICE + 7
+        long = result(0, itl=array("d", [0.0012345 + i * 1e-6 for i in range(n)]), chunk_chars=array("q", [3] * n))
+        long.request_metadata = {"source_model": "m", "nested": {"a": [1, 2]}}
+        row = results.jsonl_row(long, probe="p")
+        self.assertEqual(results.row_line(row), json.dumps(row))
+        self.assertEqual(results.row_line({}), json.dumps({}))
+
+    def test_a_row_is_written_as_the_result_was_at_append_and_the_switch_interval_comes_back(self):
+        before = sys.getswitchinterval()
+        with tempfile.TemporaryDirectory() as td:
+            writer = results.RunWriter(Path(td) / "run1", config())
+            self.assertEqual(sys.getswitchinterval(), results.ROW_SWITCH_INTERVAL_S)
+            r = result(0)
+            writer.append(r)
+            r.input_tokens = 999
+            writer.finish({"n": 1})
+            (row,) = [json.loads(line) for line in (Path(td) / "run1" / "requests.jsonl").read_text().splitlines()]
+        self.assertEqual(row["input_tokens"], 10)
+        self.assertEqual(sys.getswitchinterval(), before)
+
+
 class Redaction(unittest.TestCase):
     def test_an_access_key_id_is_secret(self):
         self.assertTrue(results.secret("AWS_ACCESS_KEY_ID"))
