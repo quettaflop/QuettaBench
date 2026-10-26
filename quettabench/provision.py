@@ -15,6 +15,7 @@ REPO = Path(__file__).resolve().parents[1]
 CACHE_DIRS = ("vllm", "torch", "hf", "tmp", "models")
 NCCL_FLOOR = (2, 28)
 NCCL_VERSION = "import torch; print(*torch.cuda.nccl.version(), sep='.')"
+SGLANG_VERSION = "import sglang; print(sglang.__version__)"
 
 
 class Plan:
@@ -62,6 +63,15 @@ def nccl_version(py):
     return tuple(int(p) for p in out.split(".")[:2]) if out else None
 
 
+def sglang_version(py):
+    """None when py cannot import sglang."""
+    try:
+        done = subprocess.run([py, "-c", SGLANG_VERSION], capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    return (done.stdout.strip() or None) if done.returncode == 0 else None
+
+
 def docker_images(plan, configs):
     """Nothing is pulled."""
     if not shutil.which("docker"):
@@ -78,8 +88,8 @@ def docker_images(plan, configs):
             plan.need(f"docker image {image}; pull it with: docker pull {image}")
 
 
-def machine(plan, prov, docker=False, backend="cuda"):
-    """Steps 2 and 3 skipped for docker, 3 for non-cuda."""
+def machine(plan, prov, docker=False, backend="cuda", engines=("vllm",)):
+    """Steps 2 and 3 skipped for docker, 3 for non-cuda. SGLang is checked in the python, never installed."""
     cache = Path(prov["cache_root"])
     if plan.dry:
         plan.log("would: mkdir -p " + " ".join(str(cache / d) for d in CACHE_DIRS))
@@ -98,19 +108,28 @@ def machine(plan, prov, docker=False, backend="cuda"):
 
     py = prov.get("py") or "python3"
     plan.env["PYTHON_BIN"] = py
+    needs_vllm = any(engine != "sglang" for engine in engines)
     if docker:
-        plan.log("vllm: in the docker image")
-    elif succeeds([py, "-m", "pip", "show", "vllm"]):
-        plan.log(f"vllm python ok: {py}")
-    elif prov.get("vllm_spec"):
-        plan.act(
-            [py, "-m", "pip", "install", *shlex.split(prov["vllm_spec"])], f"pip install {prov['vllm_spec']!r} failed"
-        )
-    else:
-        plan.need(
-            f"no vllm in {py!r}; set hardware.provision.py to a vllm python or "
-            "hardware.provision.vllm_spec to install one"
-        )
+        plan.log("vllm: in the docker image" if needs_vllm else "sglang: in the docker image")
+    elif needs_vllm:
+        if succeeds([py, "-m", "pip", "show", "vllm"]):
+            plan.log(f"vllm python ok: {py}")
+        elif prov.get("vllm_spec"):
+            plan.act(
+                [py, "-m", "pip", "install", *shlex.split(prov["vllm_spec"])],
+                f"pip install {prov['vllm_spec']!r} failed",
+            )
+        else:
+            plan.need(
+                f"no vllm in {py!r}; set hardware.provision.py to a vllm python or "
+                "hardware.provision.vllm_spec to install one"
+            )
+    if "sglang" in engines and not docker:
+        version = sglang_version(py)
+        if version:
+            plan.log(f"sglang python ok: {py} (sglang {version})")
+        else:
+            plan.need(f"{py!r} cannot import sglang; set hardware.provision.py to a python with sglang installed")
 
     lib = prov.get("nccl_lib")
     if backend in OTHER_ACCELERATORS:
@@ -169,8 +188,12 @@ def bench_binary(plan, name, bench, prov, qs):
 def run(plan, name, cfg, py, qs):
     """The vLLM line only when the model yaml has no quettaserve: block."""
     prov, bench = cfg.hardware.provision, cfg.engine.extra.get("quettaserve")
+    sglang = cfg.engine.name == "sglang"
     binary = None
-    if bench:
+    if sglang:
+        bench = None
+        plan.log(f"{name}: sglang run; no QuettaServe bench")
+    elif bench:
         binary = bench_binary(plan, name, bench, prov, qs)
         if not prov.get("quettaserve_checkpoint"):
             plan.need(f"{name} engine checkpoint: set {name}:hardware.provision.quettaserve_checkpoint")
@@ -202,7 +225,8 @@ def run(plan, name, cfg, py, qs):
             f"{name}:hardware.provision.hf_id=<hf-repo-id>"
         )
     yaml_path = f"configs/runs/{name}.yaml"
-    lines = [shlex.join(["qbench", "run", yaml_path, "--set", f"engine.model={weights}"])]
+    engine_set = ["--set", "engine.name=sglang"] if sglang else []
+    lines = [shlex.join(["qbench", "run", yaml_path, *engine_set, "--set", f"engine.model={weights}"])]
     if bench:
         qs_sets = [
             ("engine.name", "quettaserve"),
@@ -275,7 +299,8 @@ def main(argv=None):
     if docker:
         docker_images(plan, docker)
     first = next(iter(configs.values())).hardware
-    py, qs = machine(plan, first.provision, len(docker) == len(configs), first.backend)
+    engines = {cfg.engine.name for cfg in configs.values()}
+    py, qs = machine(plan, first.provision, len(docker) == len(configs), first.backend, engines)
     lines = [line for name, cfg in configs.items() for line in run(plan, name, cfg, py, qs) or ()]
     if plan.missing:
         plan.log("provisioning incomplete; resolve the MISSING items above")

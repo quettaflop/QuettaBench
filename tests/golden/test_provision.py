@@ -97,6 +97,56 @@ class ProvisionPlanGolden(unittest.TestCase):
             out.getvalue().splitlines(), ["qbench run configs/runs/llama.yaml --set engine.model=/weights/llama"]
         )
 
+    def test_an_sglang_run_needs_sglang_in_its_python_and_never_vllm(self):
+        # The python imports sglang only when it can; it has no vllm, and pip would fail if anything were installed.
+        script = '#!/bin/sh\n[ "$1" = "-c" ] && [ -n "$SGLANG_OK" ] && echo 0.5.22 && exit 0\nexit 1\n'
+        results = {}
+        for importable in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_py = Path(tmp, "sglang-python")
+                fake_py.write_text(script.replace("$SGLANG_OK", "x" if importable else ""))
+                fake_py.chmod(0o755)
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(provision, "compute_capability", return_value=None),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    rc = provision.main(
+                        [
+                            str(RUNS / "llama.yaml"),
+                            "--env-file",
+                            f"{tmp}/qbench.env",
+                            "--set",
+                            f"hardware.provision.cache_root={tmp}/cache",
+                            "--set",
+                            f"hardware.provision.py={fake_py}",
+                            "--set",
+                            "hardware.provision.vllm_spec=vllm==0.31.0",
+                            "--set",
+                            "engine.name=sglang",
+                            "--set",
+                            "llama:hardware.provision.weights=/weights/llama",
+                        ]
+                    )
+                results[importable] = rc, out.getvalue(), err.getvalue().replace(tmp, "<TMP>")
+        rc, out, err = results[True]
+        self.assertEqual(rc, 0, err)
+        self.assertIn("sglang python ok: <TMP>/sglang-python (sglang 0.5.22)", err)
+        self.assertNotIn("vllm", err.replace("<TMP>/cache/vllm", ""))
+        self.assertEqual(
+            out.splitlines(),
+            ["qbench run configs/runs/llama.yaml --set engine.name=sglang --set engine.model=/weights/llama"],
+        )
+        rc, out, err = results[False]
+        self.assertEqual(rc, 1)
+        self.assertIn(
+            "MISSING: '<TMP>/sglang-python' cannot import sglang; set hardware.provision.py to a python with sglang "
+            "installed",
+            err,
+        )
+        self.assertNotIn("pip install", err)
+
     def test_a_refused_run_yaml_is_missing(self):
         record = run_dry_provision(["qwen"], [])
         self.assertEqual(record["rc"], 1)
