@@ -1,5 +1,7 @@
 """RunWriter owns results/<run>/: rows as they finish, run.json at the end."""
 
+import asyncio
+import collections
 import copy
 import dataclasses
 import json
@@ -7,7 +9,6 @@ import os
 import re
 import shlex
 import subprocess
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -281,25 +282,45 @@ def jsonl_row(r, **extra):
     return row
 
 
-# A row's long lists (a reply's per-chunk series) are encoded this many entries per json.dumps call: one call holds
-# the GIL throughout, and 2,048 timings take about 0.4 ms, where a 60K-token reply's whole row took 10 ms.
+# A row's long series (a reply's per-chunk timings and characters) are converted and encoded this many entries at a
+# time: 2,048 take about 0.4 ms, where a 60K-token reply's whole row took 25 ms of the event loop.
 ROW_SLICE = 2048
-# While rows are written the writer thread hands the GIL back after this long, not CPython's 5 ms, so the event loop
-# waits on it far below the 5 ms stall that voids latency.
-ROW_SWITCH_INTERVAL_S = 0.0005
 
 
-def row_line(row) -> str:
-    """json.dumps(row), byte for byte, with each long list encoded ROW_SLICE entries at a time."""
+def row_steps(result, extra):
+    """Build and encode one requests.jsonl line, yielding after each ROW_SLICE entries of a long series so a caller on
+    the event loop can give it back between them. The line, the generator's return value, is json.dumps of
+    jsonl_row's row (measured_row's for a dict), byte for byte."""
+    if isinstance(result, dict):
+        row = measured_row(result, **extra)
+    else:
+        row = jsonl_row(dataclasses.replace(result, itl=None), **extra)
+        itl_ms: list = []
+        for i in range(0, len(result.itl or ()), ROW_SLICE):
+            itl_ms.extend(_ms(t) for t in result.itl[i : i + ROW_SLICE])
+            yield
+        row["itl_ms"] = itl_ms
     fields = []
     for key, value in row.items():
         if isinstance(value, list) and len(value) > ROW_SLICE:
-            pieces = (json.dumps(value[i : i + ROW_SLICE])[1:-1] for i in range(0, len(value), ROW_SLICE))
+            pieces = []
+            for i in range(0, len(value), ROW_SLICE):
+                pieces.append(json.dumps(value[i : i + ROW_SLICE])[1:-1])
+                yield
             text = "[" + ", ".join(pieces) + "]"
         else:
             text = json.dumps(value)
         fields.append(f"{json.dumps(key)}: {text}")
     return "{" + ", ".join(fields) + "}"
+
+
+def row_line(result, **extra) -> str:
+    steps = row_steps(result, extra)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
 
 
 def measured_row(row, **extra):
@@ -343,25 +364,45 @@ class RunWriter:
             self.dir.parent.mkdir(parents=True, exist_ok=True)
             self.dir.mkdir(exist_ok=not exclusive)
             self._fh = (self.dir / "requests.jsonl").open("a")
-            # A flush can block for 100 ms on a network disk, and a long reply's row takes 25 ms to build and
-            # encode; on the event loop either stalls every stream, so both run on this thread.
+            # A flush can block for 100 ms on a network disk; on the event loop that stalls every stream.
             self._row_pool = ThreadPoolExecutor(max_workers=1)
-            self._switch_interval = sys.getswitchinterval()
-            sys.setswitchinterval(ROW_SWITCH_INTERVAL_S)
+        # Rows appended and not yet encoded, in order: on an event loop one task encodes them a slice at a time,
+        # since a thread building them would hold the GIL against the loop (measured: every stall over 15 ms on
+        # agentx-1m had one beside it); what a closed loop left is encoded when the rows close.
+        self._pending: collections.deque = collections.deque()
+        self._encoder: asyncio.Task | None = None
 
-    def _write_row(self, result, extra):
+    def _write_line(self, line):
         assert self._fh is not None
         try:
-            row = measured_row(result, **extra) if isinstance(result, dict) else jsonl_row(result, **extra)
-            self._fh.write(row_line(row) + "\n")
+            self._fh.write(line + "\n")
             self._fh.flush()
-        except Exception as e:
+        except OSError as e:
             self._row_errors.append(e)
+
+    def _encode_pending(self):
+        while self._pending:
+            result, extra = self._pending[0]
+            self._row_pool.submit(self._write_line, row_line(result, **extra))
+            self._pending.popleft()
+
+    async def _encode_pending_on_loop(self):
+        while self._pending:
+            steps = row_steps(*self._pending[0])
+            while True:
+                try:
+                    next(steps)
+                except StopIteration as done:
+                    line = done.value
+                    break
+                await asyncio.sleep(0)
+            self._row_pool.submit(self._write_line, line)
+            self._pending.popleft()
 
     def _close_rows(self):
         assert self._fh is not None
+        self._encode_pending()
         self._row_pool.shutdown(wait=True)
-        sys.setswitchinterval(self._switch_interval)
         self._fh.close()
         self._fh = None
         if self._fill is not None and self.dir is not None:
@@ -402,9 +443,17 @@ class RunWriter:
         if self._row_errors:
             raise self._row_errors[0]
         self.rows += 1
-        if self._fh is not None:
-            # A copy, so the row is the result as it was at append whenever the thread gets to it.
-            self._row_pool.submit(self._write_row, copy.copy(result), extra)
+        if self._fh is None:
+            return
+        # A copy, so the row is the result as it was at append whenever it is encoded.
+        self._pending.append((copy.copy(result), extra))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._encode_pending()
+            return
+        if self._encoder is None or self._encoder.done():
+            self._encoder = loop.create_task(self._encode_pending_on_loop())
 
     def probe_row(self, row):
         """Flushed, so a crash keeps every row measured."""

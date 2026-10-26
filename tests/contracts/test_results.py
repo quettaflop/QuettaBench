@@ -1,5 +1,6 @@
 """metrics/results.py: run.json and requests.jsonl through one writer."""
 
+import asyncio
 import dataclasses
 import json
 import subprocess
@@ -150,22 +151,47 @@ class LongRows(unittest.TestCase):
         n = 3 * results.ROW_SLICE + 7
         long = result(0, itl=array("d", [0.0012345 + i * 1e-6 for i in range(n)]), chunk_chars=array("q", [3] * n))
         long.request_metadata = {"source_model": "m", "nested": {"a": [1, 2]}}
-        row = results.jsonl_row(long, probe="p")
-        self.assertEqual(results.row_line(row), json.dumps(row))
-        self.assertEqual(results.row_line({}), json.dumps({}))
+        self.assertEqual(results.row_line(long, probe="p"), json.dumps(results.jsonl_row(long, probe="p")))
+        self.assertEqual(results.row_line({"x": [1] * n}), json.dumps(results.measured_row({"x": [1] * n})))
 
-    def test_a_row_is_written_as_the_result_was_at_append_and_the_switch_interval_comes_back(self):
-        before = sys.getswitchinterval()
+    def test_rows_appended_on_a_loop_are_encoded_between_its_turns_and_written_in_order(self):
+        n = 2 * results.ROW_SLICE
         with tempfile.TemporaryDirectory() as td:
             writer = results.RunWriter(Path(td) / "run1", config())
-            self.assertEqual(sys.getswitchinterval(), results.ROW_SWITCH_INTERVAL_S)
-            r = result(0)
-            writer.append(r)
-            r.input_tokens = 999
-            writer.finish({"n": 1})
-            (row,) = [json.loads(line) for line in (Path(td) / "run1" / "requests.jsonl").read_text().splitlines()]
-        self.assertEqual(row["input_tokens"], 10)
-        self.assertEqual(sys.getswitchinterval(), before)
+
+            async def go():
+                ticks = 0
+
+                async def tick():
+                    nonlocal ticks
+                    while True:
+                        ticks += 1
+                        await asyncio.sleep(0)
+
+                ticker = asyncio.create_task(tick())
+                for i in range(3):
+                    writer.append(result(i, itl=array("d", [0.001] * n)))
+                r = result(3)
+                writer.append(r)
+                r.input_tokens = 999
+                while writer._pending:
+                    await asyncio.sleep(0)
+                ticker.cancel()
+                return ticks
+
+            ticks = asyncio.run(go())
+
+            # A loop that closes with rows unencoded leaves them to the close.
+            async def leave():
+                writer.append(result(4, itl=array("d", [0.001] * n)))
+
+            asyncio.run(leave())
+            writer.finish({"n": 5})
+            rows = [json.loads(line) for line in (Path(td) / "run1" / "requests.jsonl").read_text().splitlines()]
+        self.assertGreater(ticks, 3)
+        self.assertEqual([r["request_index"] for r in rows], [0, 1, 2, 3, 4])
+        self.assertEqual(rows[3]["input_tokens"], 13)
+        self.assertEqual(len(rows[4]["itl_ms"]), n)
 
 
 class Redaction(unittest.TestCase):
