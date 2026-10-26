@@ -183,6 +183,60 @@ class Kernels(unittest.TestCase):
                 engine_side.kernel_summary(tmp, 1, window="decode")
 
 
+def softmax_trace(db):
+    """Ten standalone softmax calls of 100 to 1000 ns over two torch kernels, plus routing and fused attention."""
+    con = sqlite3.connect(db)
+    con.executescript("""
+        CREATE TABLE StringIds (id INTEGER, value TEXT);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INT, end INT, deviceId INT, shortName INT);
+        INSERT INTO StringIds VALUES (1, 'softmax_warp_forward'), (2, 'cunn_SoftMaxForward'),
+                                     (3, 'topkGating'), (4, 'moeSoftmax'), (5, 'moeTopK'),
+                                     (6, 'flash_fwd_splitkv_kernel');
+    """)
+    rows = [(10_000 * i, 10_000 * i + 100 * i, 0, 1 if i <= 5 else 2) for i in range(1, 11)]
+    rows += [(200_000, 200_300, 0, 3), (201_000, 201_100, 0, 4), (202_000, 202_050, 0, 5)]
+    rows += [(300_000, 302_000, 0, 6)]
+    con.executemany("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, ?, ?)", rows)
+    con.commit()
+    con.close()
+
+
+class SoftmaxFamilies(unittest.TestCase):
+    def summary(self, steps=1):
+        with tempfile.TemporaryDirectory() as tmp:
+            softmax_trace(Path(tmp) / "nsys.sqlite")
+            out = engine_side.kernel_summary(tmp, steps)
+        return {f["family"]: f for f in out["families"]}, out
+
+    def test_routing_and_standalone_softmax_kernels_land_in_their_families(self):
+        families, _ = self.summary()
+        self.assertEqual(families["softmax (MoE routing)"]["calls"], 2)
+        self.assertEqual(families["softmax (standalone)"]["calls"], 10)
+        self.assertEqual(families["sort / top-k"]["calls"], 1)
+        self.assertIn("no kernel boundary", families["KDA / attention (fused)"]["note"])
+        self.assertIn("topk_sigmoid", families["softmax (MoE routing)"]["note"])
+        self.assertNotIn("note", families["softmax (standalone)"])
+
+    def test_per_call_percentiles_are_nearest_rank_over_every_call_in_the_family(self):
+        families, out = self.summary(steps=2)
+        standalone = families["softmax (standalone)"]
+        self.assertEqual(out["per_call_percentile_method"], "nearest")
+        self.assertAlmostEqual(standalone["total_ms"], 0.0055)
+        self.assertAlmostEqual(standalone["ms_per_step"], 0.00275)
+        self.assertAlmostEqual(standalone["us_per_call_mean"], 0.55)
+        self.assertAlmostEqual(standalone["us_per_call_p50"], 0.5)
+        self.assertAlmostEqual(standalone["us_per_call_p99"], 1.0)
+        self.assertAlmostEqual(standalone["share_pct"], 100.0 * 5500 / 7950)
+
+    def test_a_subtracted_window_has_no_per_call_percentiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_nsys_export(Path(tmp) / "nsys.sqlite")
+            out = engine_side.kernel_summary(tmp, 1, window="prefill_decode", subtract="prefill_only")
+        gemm = next(f for f in out["families"] if f["family"] == "GEMM / GEMV (library)")
+        self.assertEqual((gemm["calls"], gemm["us_per_call_p50"], gemm["us_per_call_p99"]), (1, None, None))
+        self.assertAlmostEqual(gemm["us_per_call_mean"], 0.6)
+
+
 def fake_probe(result):
 
     def parser():

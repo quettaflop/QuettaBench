@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 from quettabench.engines import launcher
-from quettabench.metrics.summary import counter_total, parse_prometheus
+from quettabench.metrics.summary import counter_total, parse_prometheus, percentile
 
 # vLLM renamed gpu_prefix_cache_* to prefix_cache_*; the old names are still read.
 # (hits, queries) in tokens. SGLang's pair counts each finished request's prompt and its cached part, every cache tier
@@ -61,7 +61,10 @@ def collect_armed_traces(results_dir, instrumentation):
 
 
 # First match wins; the kimi_* patterns are QuettaServe kernel symbols.
+# vLLM 0.31.0 topk_softmax launches topkGating, or moeSoftmax then moeTopK when the expert count has no
+# specialization (csrc/libtorch_stable/moe/topk_softmax_kernels.cu:280, 80, 165, dispatch at 679-745).
 KERNEL_FAMILIES = [
+    (r"moeSoftmax|topkGating", "softmax (MoE routing)"),
     (r"kimi_moe_gemv", "expert MXFP4 GEMV (ours, fused)"),
     (r"Marlin", "expert MXFP4 GEMM (vLLM MARLIN)"),
     (r"moe_align|moe_sum|count_and_sort_expert|group_topk|kimi_moe_topk", "MoE routing / scatter"),
@@ -69,6 +72,8 @@ KERNEL_FAMILIES = [
     (r"kimi_(rmsnorm|situ|moe_combine)", "act / norm (fused)"),
     (r"kimi_(scatter_rows|copy|causal_mask)", "cache/state plumbing"),
     (r"kda_decode_fusion|MLADecode|attn_res_kernel|flash|fmha|attn_", "KDA / attention (fused)"),
+    # torch's softmax_warp_forward and cunn_SoftMaxForward, the samplers' softmax, unfused attention.
+    (r"softmax", "softmax (standalone)"),
     (r"situ_and_mul|rmsnorm_kernel|rms_norm|_fused_q_kv", "act / norm (fused)"),
     (
         r"one_shot|nccl|AllReduce|Allreduce|allreduce|all_reduce|"
@@ -88,10 +93,16 @@ KERNEL_FAMILIES = [
         r"floor|exp|sigmoid|silu|sqr|sqrt|recip|where|powf|elu|relu|gelu|tanh",
         "elementwise",
     ),
-    (r"reduce|sum|max_|min_|softmax|layernorm|argmax|fast_", "reduce / norm"),
+    (r"reduce|sum|max_|min_|layernorm|argmax|fast_", "reduce / norm"),
     (r"sort|topk", "sort / top-k"),
     (r"fill|memset", "fill"),
 ]
+FAMILY_NOTES = {
+    "softmax (MoE routing)": "topkGating also runs topk_sigmoid routing; its short name does not say which",
+    "KDA / attention (fused)": "softmax runs inside these kernels with no kernel boundary, so it has no time here",
+}
+# Per-call percentiles are nearest-rank, as the serve summary publishes.
+PER_CALL_PERCENTILE = "nearest"
 
 
 def _merged(intervals):
@@ -104,8 +115,26 @@ def _merged(intervals):
     return out
 
 
+def per_call(count, total_ns, durations_ns):
+    """A family's per-call figures; a subtracted window has no calls of its own, so no percentiles."""
+    p50 = p99 = None
+    if durations_ns:
+        p50 = percentile(durations_ns, 50, PER_CALL_PERCENTILE) / 1e3
+        p99 = percentile(durations_ns, 99, PER_CALL_PERCENTILE) / 1e3
+    return {
+        "calls": count,
+        "total_ms": total_ns / 1e6,
+        "us_per_call_mean": total_ns / 1e3 / max(count, 1),
+        "us_per_call_p50": p50,
+        "us_per_call_p99": p99,
+    }
+
+
 def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_us=20.0, nsys="nsys"):
-    """Exported once to <results_dir>/nsys.sqlite."""
+    """Exported once to <results_dir>/nsys.sqlite.
+
+    A family's share_pct is of the summed kernel time in the window, not of its wall span.
+    """
     results_dir = Path(results_dir)
     db = results_dir / "nsys.sqlite"
     if not db.exists():
@@ -140,6 +169,7 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
             """win None means everything."""
             bound, args = (" WHERE k.start >= ? AND k.end <= ?", win) if win else ("", ())
             kernels: dict[str, list[int]] = {}
+            calls: dict[str, list[int]] = {}
             devices: dict[int, list[tuple]] = {}
             mem: dict[str, list[int]] = {}
             for s, e, dev, name in con.execute(
@@ -149,6 +179,7 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
             ):
                 k = kernels.setdefault(name, [0, 0])
                 k[0], k[1] = k[0] + 1, k[1] + e - s
+                calls.setdefault(name, []).append(e - s)
                 devices.setdefault(dev, []).append((s, e))
             for table, kind in (("CUPTI_ACTIVITY_KIND_MEMCPY", "memcpy"), ("CUPTI_ACTIVITY_KIND_MEMSET", "memset")):
                 try:
@@ -158,14 +189,14 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
                 for s, e in rows:
                     m = mem.setdefault(kind, [0, 0])
                     m[0], m[1] = m[0] + 1, m[1] + e - s
-            return kernels, devices, mem
+            return kernels, calls, devices, mem
 
         win = nvtx(window) if window else None
-        kernels, devices, mem = tally(win)
+        kernels, calls, devices, mem = tally(win)
         if not kernels:
             raise ValueError("no kernel rows in the trace; was it captured with -t cuda?")
         if subtract:
-            less_kernels, _, less_mem = tally(nvtx(subtract))
+            less_kernels, _, _, less_mem = tally(nvtx(subtract))
             for totals, less in ((kernels, less_kernels), (mem, less_mem)):
                 for name, (c, d) in less.items():
                     if name in totals:
@@ -174,18 +205,28 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
     n = steps
     total_ns = sum(d for _, d in kernels.values())
     families: dict[str, list[int]] = {}
+    family_calls: dict[str, list[int]] = {}
     for name, (c, d) in kernels.items():
         fam = next((f for pat, f in KERNEL_FAMILIES if re.search(pat, name, re.I)), "other")
         f = families.setdefault(fam, [0, 0])
         f[0], f[1] = f[0] + c, f[1] + d
+        family_calls.setdefault(fam, []).extend(calls.get(name, ()))
     out = {
         "window": window or "whole capture",
         "subtract": subtract,
         "steps": n,
         "launches_per_step": sum(c for c, _ in kernels.values()) / n,
         "kernel_ms_per_step": total_ns / 1e6 / n,
+        "per_call_percentile_method": PER_CALL_PERCENTILE,
         "families": [
-            {"family": f, "launches_per_step": c / n, "ms_per_step": d / 1e6 / n, "share_pct": 100.0 * d / total_ns}
+            {
+                "family": f,
+                "launches_per_step": c / n,
+                "ms_per_step": d / 1e6 / n,
+                "share_pct": 100.0 * d / total_ns,
+                **per_call(c, d, None if subtract else family_calls[f]),
+                **({"note": FAMILY_NOTES[f]} if f in FAMILY_NOTES else {}),
+            }
             for f, (c, d) in sorted(families.items(), key=lambda kv: -kv[1][1])
         ],
         "kernels": [
