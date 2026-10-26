@@ -46,6 +46,16 @@ class Parse(unittest.TestCase):
         )
         self.assertEqual(engine_side.prefix_cache_hit_rate(m), 0.75)
 
+    def test_sglang_reads_its_run_totals_over_every_cache_tier_not_its_windowed_gauge(self):
+        m = engine_side.parse_prometheus(
+            'sglang:cache_hit_rate{model_name="m"} 0.1\n'
+            'sglang:prompt_tokens_total{model_name="m",is_streaming="true"} 1500\n'
+            'sglang:prompt_tokens_total{model_name="m",is_streaming="false"} 500\n'
+            'sglang:cached_tokens_total{model_name="m",cache_source="device"} 1200\n'
+            'sglang:cached_tokens_total{model_name="m",cache_source="host"} 300\n'
+        )
+        self.assertEqual(engine_side.prefix_cache_hit_rate(m), 0.75)
+
     def test_unsuffixed_counters_and_absent_ones(self):
         m = engine_side.parse_prometheus("vllm:gpu_prefix_cache_hits 3\nvllm:gpu_prefix_cache_queries 4\n")
         self.assertEqual(engine_side.prefix_cache_hit_rate(m), 0.75)

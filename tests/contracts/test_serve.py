@@ -23,7 +23,7 @@ from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCf
 from quettabench.engines import launcher
 from quettabench.engines.drivers import HttpDriver
 from quettabench.metrics.results import RunWriter, jsonl_row, summary_tag_lines
-from quettabench.metrics.summary import RequestResult
+from quettabench.metrics.summary import SPEC_NOT_TOTALLED, RequestResult
 from quettabench.modes import serve
 from quettabench.workloads.base import Request
 from quettabench.workloads.live import RealTrace
@@ -1201,6 +1201,23 @@ class Sections(unittest.TestCase):
                 "drafts=60 draft_tokens=180 accepted_tokens=90"
             ],
         )
+
+    def test_sglang_spec_decoding_is_withheld_for_want_of_run_totals(self):
+        scrapes = iter([0, 40, 40, 40])
+
+        def metrics():
+            return f'sglang:spec_verify_calls_total{{model_name="m"}} {next(scrapes)}\n'
+
+        with helpers.serve(metrics) as (endpoint, _):
+            ran = HttpDriver("completions", "sglang", url=endpoint + "/v1/completions", model="m")
+            summary, out = run_sections(single_trace(3), ran, ModeCfg(warmup=0, concurrency=3))
+            idle = HttpDriver("completions", "sglang", url=endpoint + "/v1/completions", model="m")
+            idle_summary, _ = run_sections(single_trace(3), idle, ModeCfg(warmup=0, concurrency=3))
+        self.assertEqual(summary.sections["spec_decode"], {"spec": "withheld", "why": SPEC_NOT_TOTALLED})
+        self.assertEqual(
+            tail(out, "SPEC_DECODE_SUMMARY"), [f"SPEC_DECODE_SUMMARY spec=withheld why={SPEC_NOT_TOTALLED!r}"]
+        )
+        self.assertEqual(idle_summary.sections["spec_decode"], {"spec": "off"})
 
     def test_http_without_spec_counters_is_spec_off(self):
         with helpers.serve() as (endpoint, _):

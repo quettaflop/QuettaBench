@@ -496,11 +496,13 @@ ENDPOINTS: dict[str, tuple[Callable[..., Awaitable[RequestResult]], str]] = {
     "completions": (_stream_completions, "first_nonempty_text"),
 }
 
-# vLLM mounts the reset router only with VLLM_SERVER_DEV_MODE=1; otherwise 404.
+# vLLM mounts the reset router only with VLLM_SERVER_DEV_MODE=1; otherwise 404. SGLang's flush is always mounted
+# and refuses (400) while a request runs or waits.
 _RESET_ENDPOINTS = {
     "vllm": "/reset_prefix_cache",
     "vllm-completions": "/reset_prefix_cache",
     "openai": "/reset_prefix_cache",
+    "sglang": "/flush_cache",
 }
 
 _DEV_MODE_HINT = (
@@ -646,7 +648,7 @@ class HttpDriver(Driver):
             return None
         try:
             with launcher.urlopen(f"{server_base_url(self.url)}/metrics", timeout=10) as resp:
-                return spec_decode_counts(parse_prometheus(resp.read().decode()))
+                return spec_decode_counts(parse_prometheus(resp.read().decode()), self.backend_name)
         except (OSError, http.client.HTTPException, ValueError):
             return None
 
@@ -704,7 +706,7 @@ class HttpDriver(Driver):
             ) as resp:
                 if resp.status != 200:
                     body = (await resp.text())[:200]
-                    hint = f" {_DEV_MODE_HINT}" if resp.status == 404 else ""
+                    hint = f" {_DEV_MODE_HINT}" if resp.status == 404 and endpoint == "/reset_prefix_cache" else ""
                     raise PrefixCacheResetError(f"POST {reset_url} returned HTTP {resp.status}: {body}.{hint}")
         except PrefixCacheResetError:
             raise

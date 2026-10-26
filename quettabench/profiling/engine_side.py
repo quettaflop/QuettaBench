@@ -12,9 +12,12 @@ from quettabench.engines import launcher
 from quettabench.metrics.summary import counter_total, parse_prometheus
 
 # vLLM renamed gpu_prefix_cache_* to prefix_cache_*; the old names are still read.
+# (hits, queries) in tokens. SGLang's pair counts each finished request's prompt and its cached part, every cache tier
+# summed as usage.cached_tokens reports it; its sglang:cache_hit_rate is a windowed gauge and is not read.
 PREFIX_CACHE_COUNTERS = (
     ("vllm:prefix_cache_hits", "vllm:prefix_cache_queries"),
     ("vllm:gpu_prefix_cache_hits", "vllm:gpu_prefix_cache_queries"),
+    ("sglang:cached_tokens", "sglang:prompt_tokens"),
 )
 
 # Imported on demand: it needs QuettaSim, which the GPU-free profiler must not.

@@ -24,6 +24,7 @@ from ..metrics.results import goodput_probe_line, grid_event_line, print_grid_ta
 from ..metrics.step_fit import GIB, fit, fit_run
 from ..metrics.summary import (
     MIN_RECYCLED_WINDOW_S,
+    SPEC_NOT_TOTALLED,
     BenchmarkSummary,
     acceptance,
     aggregate,
@@ -630,10 +631,13 @@ def spec_decode_section(pairs):
 
 
 def server_spec_decode_section(before, after):
-    """As vllm bench serve defines them; None without both scrapes or a draft in the window."""
+    """As vllm bench serve defines them; None without both scrapes or a draft in the window. Counters that show only
+    verify steps (SGLang) withhold the section when spec decoding ran in the window."""
     if before is None or after is None:
         return None
     d = {key: int(after[key] - before[key]) for key in after}
+    if "drafts" not in d:
+        return {"spec": "withheld", "why": SPEC_NOT_TOTALLED} if d.get("verify_calls", 0) > 0 else None
     if d["drafts"] <= 0 or d["draft_tokens"] <= 0:
         return None
     return {

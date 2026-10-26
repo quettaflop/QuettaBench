@@ -161,6 +161,12 @@ class SpecCountsTest(unittest.TestCase):
     def test_none_without_spec_decoding(self):
         self.assertIsNone(spec_decode_counts(parse_prometheus("process_open_fds 42\n")))
 
+    def test_sglang_counts_only_verify_steps_and_an_unknown_engine_nothing(self):
+        text = 'sglang:spec_verify_calls_total{model_name="m"} 7\nsglang:spec_accept_length{model_name="m"} 2.5\n'
+        self.assertEqual(spec_decode_counts(parse_prometheus(text), "sglang"), {"verify_calls": 7.0})
+        self.assertIsNone(spec_decode_counts(parse_prometheus(text), "vllm"))
+        self.assertIsNone(spec_decode_counts(parse_prometheus(text), "trtllm"))
+
 
 class SlaVerdictTest(unittest.TestCase):
     S = {"ttft_ms": {"p99": 900.0}, "tpot_ms": {"p99": 40.0}}

@@ -501,6 +501,8 @@ def summary_tag_lines(summary, whole_run=False):
             f"drafts={spec['drafts']} draft_tokens={spec['draft_tokens']} "
             f"accepted_tokens={spec['accepted_tokens']}"
         )
+    elif spec is not None and spec["spec"] == "withheld":
+        lines.append(f"SPEC_DECODE_SUMMARY spec=withheld why={spec['why']!r}")
     elif spec is not None:
         lines.append(
             f"SPEC_DECODE_SUMMARY spec=measured accept_len={spec['accept_len']:.2f} "

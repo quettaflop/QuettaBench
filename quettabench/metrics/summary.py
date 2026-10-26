@@ -1322,12 +1322,17 @@ def print_summary(s: BenchmarkSummary) -> None:
         print()
 
 
-# Only on a server with spec decoding.
+# Only on a server with spec decoding. SGLang keeps acceptance in windowed gauges and counts only verify steps
+# (metrics_collector.py 0.5.22), which tell that spec decoding ran but not how well.
 SPEC_COUNTERS = {
-    "accepted_tokens": "vllm:spec_decode_num_accepted_tokens",
-    "draft_tokens": "vllm:spec_decode_num_draft_tokens",
-    "drafts": "vllm:spec_decode_num_drafts",
+    "vllm": {
+        "accepted_tokens": "vllm:spec_decode_num_accepted_tokens",
+        "draft_tokens": "vllm:spec_decode_num_draft_tokens",
+        "drafts": "vllm:spec_decode_num_drafts",
+    },
+    "sglang": {"verify_calls": "sglang:spec_verify_calls"},
 }
+SPEC_NOT_TOTALLED = "sglang reports windowed gauges, not run totals"
 
 # name{labels} value [timestamp]; label values may hold escaped quotes.
 SAMPLE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+(\S+)(?:\s+\S+)?$")
@@ -1361,9 +1366,11 @@ def counter_total(metrics, name):
     return sum(vals) if vals else None
 
 
-def spec_decode_counts(metrics):
-    counts = {key: counter_total(metrics, name) for key, name in SPEC_COUNTERS.items()}
-    return None if None in counts.values() else counts
+def spec_decode_counts(metrics, engine="vllm"):
+    """None for an engine with no spec counters or a server that exposes none of them."""
+    names = SPEC_COUNTERS.get(engine, {})
+    counts = {key: counter_total(metrics, name) for key, name in names.items()}
+    return None if not counts or None in counts.values() else counts
 
 
 # Event k>0 arrives at t_first_wall + sum(deltas_ms[:k])/1e3.

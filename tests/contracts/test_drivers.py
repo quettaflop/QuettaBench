@@ -123,13 +123,22 @@ class Reset(unittest.TestCase):
         status = asyncio.run(HttpDriver("chat", "vllm").reset(session, "http://h:8000/v1/completions"))
         self.assertEqual(status, "prefix cache reset via http://h:8000/reset_prefix_cache")
 
-    def test_reset_has_no_sglang_endpoint(self):
-        with self.assertRaisesRegex(PrefixCacheResetError, "backend 'sglang'"):
-            asyncio.run(HttpDriver("chat", "sglang").reset(_Session([]), "http://h:1/v1/x"))
+    def test_sglang_resets_through_its_flush_cache(self):
+        session = _Session([])
+        status = asyncio.run(HttpDriver("chat", "sglang").reset(session, "http://h:30000/v1/completions"))
+        self.assertEqual(status, "prefix cache reset via http://h:30000/flush_cache")
+        self.assertEqual(session.posts[0][0], "http://h:30000/flush_cache")
 
-    def test_reset_404_names_dev_mode(self):
+    def test_an_engine_without_a_reset_endpoint_is_refused(self):
+        with self.assertRaisesRegex(PrefixCacheResetError, "backend 'trtllm'"):
+            asyncio.run(HttpDriver("chat", "trtllm").reset(_Session([]), "http://h:1/v1/x"))
+
+    def test_reset_404_names_dev_mode_on_vllm_only(self):
         with self.assertRaisesRegex(PrefixCacheResetError, "VLLM_SERVER_DEV_MODE=1"):
             asyncio.run(HttpDriver("chat", "vllm").reset(_Session([], status=404), "http://h:1/v1/x"))
+        with self.assertRaises(PrefixCacheResetError) as refused:
+            asyncio.run(HttpDriver("chat", "sglang").reset(_Session([], status=404), "http://h:1/v1/x"))
+        self.assertNotIn("DEV_MODE", str(refused.exception))
 
     def test_a_bad_url_is_not_a_reset_error(self):
         with self.assertRaisesRegex(ValueError, "'nowhere'"):
