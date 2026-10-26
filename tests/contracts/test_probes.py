@@ -582,7 +582,9 @@ def softmax_without_gpu():
 
 
 def softmax_args(**over):
-    return argparse.Namespace(**{"gpu_label": "RTX", "tables": ["standalone"], **over})
+    args = dict(gpu_label="RTX", tables=["standalone", "attention_split"], n_heads=32, n_kv_heads=8, head_dim=128)
+    args |= dict(head_config="tp1", fa_version=2, max_mem_gb=40.0, kv_axis=None, batch_axis=None)
+    return argparse.Namespace(**{**args, **over})
 
 
 def test_softmax_standalone_grid_has_sampler_and_routing_rows_in_both_dtypes():
@@ -596,6 +598,45 @@ def test_softmax_standalone_grid_has_sampler_and_routing_rows_in_both_dtypes():
     assert {p[3] for p in routing if p[4] >= 1024} == {"prefill"}
     assert {p[7] for p in points} == {"bfloat16", "float32"}
     assert len(points) == 4 * 6 * 2 + 4 * 9 * 2 * 2
+
+
+def test_softmax_attention_grid_takes_flash_attn_axes_under_the_memory_cap():
+    with softmax_without_gpu() as softmax:
+        from quettabench.probes import flash_attn
+
+        a = softmax_args(kv_axis="1024,4096", batch_axis="1,8", max_mem_gb=5.0)
+        points = list(softmax.attention_points(a, "attention_split"))
+        whole = list(softmax.attention_points(softmax_args(), "attention_split"))
+        seqs = flash_attn.SEQ_AXIS
+    decode = [(kv, b) for _, phase, kv, b in points if phase == "decode"]
+    assert decode == [(1024, 1), (1024, 8), (4096, 1), (4096, 8)]
+    # 8192 tokens of prefill hold 8.6 GB of scores and probabilities at 32 heads, over the 5 GB cap.
+    assert [n for _, phase, n, _ in points if phase == "prefill"] == [s for s in seqs if s <= 4096]
+    assert {p[1] for p in whole} == {"decode", "prefill"} and all(p[0] == "attention_split" for p in whole)
+
+
+def test_softmax_split_row_shares_its_unfused_time_and_compares_the_fused_kernel():
+    times = {"qk": 30.0, "softmax": 10.0, "pv": 60.0, "fused": 25.0}
+    with softmax_without_gpu() as softmax:
+        probe = softmax.SoftmaxProbe(softmax_args())
+        probe.split_calls = lambda phase, n, batch: tuple(times)
+        timer = mock.Mock(side_effect=times.get)
+        with mock.patch.object(softmax, "graph_median_us", timer), mock.patch.object(softmax, "time_call", timer):
+            decode = probe.run_point(("attention_split", "decode", 4096, 8))
+            prefill = probe.run_point(("attention_split", "prefill", 2048, 1))
+    assert decode.value == {
+        "qk_us": 30.0,
+        "softmax_us": 10.0,
+        "pv_us": 60.0,
+        "unfused_us": 100.0,
+        "softmax_share_pct": 10.0,
+        "fused_us": 25.0,
+        "fused_over_unfused": 0.25,
+    }
+    assert (decode.timing, prefill.timing) == ("graph_replay", "eager")
+    assert decode.table == "softmax/RTX_attention_split.csv"
+    assert (decode.key["q_len"], decode.key["kv_len"], decode.key["batch"]) == (1, 4096, 8)
+    assert (prefill.key["q_len"], prefill.key["kv_len"], prefill.key["causal"]) == (2048, 2048, False)
 
 
 def test_softmax_standalone_row_states_bytes_and_gb_per_s_in_its_units():
@@ -643,6 +684,7 @@ def test_topk_softmax_bytes_count_the_gating_read_and_three_routing_outputs():
     "flags,said",
     [
         (["--tables", "standalone,nope"], "unknown --tables"),
+        (["--n-heads", "12", "--n-kv-heads", "8"], "not a multiple"),
     ],
 )
 def test_softmax_refuses_bad_flags_at_parse_time(flags, said, capsys):

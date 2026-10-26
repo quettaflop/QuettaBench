@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Softmax timing of the kernels that run it on its own: the sampler's and MoE routing's."""
+"""Softmax timing: standalone softmax kernels, and attention with softmax as its own pass.
+
+Softmax inside a fused attention kernel has no kernel boundary, so nothing here gives it a time: the split table
+times an unfused stand-in beside the fused kernel.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +17,7 @@ from quettabench.probes import _timing
 from quettabench.probes._timing import event_time_us, graph_median_us
 from quettabench.probes.base import Probe, ProbeRow, add_output_args, run_recorded
 
-TABLES = ("standalone",)
+TABLES = ("standalone", "attention_split")
 DTYPE_BYTES = {"bfloat16": 2, "float32": 4}
 # Llama-2, Llama-3, Qwen2/Qwen3 and Gemma-3 vocabularies.
 VOCABS = [32000, 128256, 151936, 262144]
@@ -71,8 +75,59 @@ def standalone_points():
                     yield "standalone", "routing", "vllm.topk_softmax", phase, tokens, n_experts, top_k, dtype
 
 
+def unfused_gb(a, q_len, kv, batch):
+    """Both K/V copies (the fused layout and the unfused one) plus the scores and probabilities."""
+    kv_bytes = 2 * 2 * batch * kv * a.n_kv_heads * a.head_dim * 2
+    score_bytes = 2 * batch * a.n_heads * q_len * kv * 2
+    return (kv_bytes + score_bytes) / 1e9
+
+
+def attention_points(a, table):
+    """flash_attn's decode axes and prefill lengths; prefill is one sequence of each length."""
+    # Imported here: flash_attn imports vLLM's flash kernel, which only the attention tables need.
+    from quettabench.probes import flash_attn
+
+    kv_axis = [int(x) for x in a.kv_axis.split(",")] if a.kv_axis else None
+    batch_axis = [int(x) for x in a.batch_axis.split(",")] if a.batch_axis else None
+    for kv in kv_axis or flash_attn.KV_AXIS:
+        for batch in batch_axis or flash_attn.BATCH_AXIS:
+            if unfused_gb(a, 1, kv, batch) <= a.max_mem_gb:
+                yield table, "decode", kv, batch
+    for seq in flash_attn.SEQ_AXIS:
+        if unfused_gb(a, seq, seq, 1) <= a.max_mem_gb:
+            yield table, "prefill", seq, 1
+
+
+def split_value(qk_us, softmax_us, pv_us, fused_us):
+    unfused_us = qk_us + softmax_us + pv_us
+    return {
+        "qk_us": round(qk_us, 3),
+        "softmax_us": round(softmax_us, 3),
+        "pv_us": round(pv_us, 3),
+        "unfused_us": round(unfused_us, 3),
+        "softmax_share_pct": round(100.0 * softmax_us / unfused_us, 2),
+        "fused_us": round(fused_us, 3),
+        "fused_over_unfused": round(fused_us / unfused_us, 4),
+    }
+
+
+def vllm_fa_version(requested):
+    """0 picks as vLLM 0.31.0 does (fa_utils.py:99-107): FA3 on sm90, FA4 on sm100 when built, else FA2."""
+    if requested:
+        return requested
+    # Imported here: only the attention tables need vLLM's flash kernel.
+    from vllm.vllm_flash_attn.flash_attn_interface import is_fa_version_supported
+
+    major = _timing.device_capability()[0]
+    if major == 9 and is_fa_version_supported(3):
+        return 3
+    if major == 10 and is_fa_version_supported(4):
+        return 4
+    return 2
+
+
 class SoftmaxProbe(Probe):
-    """One row per standalone point."""
+    """Standalone rows first, then the attention rows of one head config."""
 
     def __init__(self, a):
         self.a = a
@@ -82,10 +137,12 @@ class SoftmaxProbe(Probe):
         a = self.a
         if "standalone" in a.tables:
             yield from standalone_points()
+        if "attention_split" in a.tables:
+            yield from attention_points(a, "attention_split")
 
     def run_point(self, point):
         table, *rest = point
-        return self.standalone(*rest)
+        return self.standalone(*rest) if table == "standalone" else self.attention_split(*rest)
 
     def standalone(self, op, impl, phase, rows, cols, top_k, in_dtype):
         a = self.a
@@ -112,22 +169,98 @@ class SoftmaxProbe(Probe):
         value |= {"latency_us": round(us, 3), "bytes": nbytes, "gb_per_s": gb_per_s(nbytes, us)}
         return ProbeRow("softmax", table, key, value, timing)
 
+    def attention_key(self, phase, n, batch):
+        a = self.a
+        return {
+            "head_config": a.head_config,
+            "phase": phase,
+            "batch": batch,
+            "q_len": 1 if phase == "decode" else n,
+            "kv_len": n,
+            "n_heads": a.n_heads,
+            "n_kv_heads": a.n_kv_heads,
+            "head_dim": a.head_dim,
+            "causal": False,
+            "dtype": "bfloat16",
+            "fa_version": a.fa_version,
+        }
+
+    def split_calls(self, phase, n, batch):
+        """QK^T, softmax and PV as three ops, then the fused kernel, on one shape; the 1/sqrt(d) scale is left out."""
+        # Imported here: only the attention tables need vLLM's flash kernel.
+        from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
+
+        a, dev, dt = self.a, self.dev, torch.bfloat16
+        q_len = 1 if phase == "decode" else n
+        # A KV head's query group is one matrix: (batch, kv heads, group * q_len, head_dim).
+        rows = a.n_heads // a.n_kv_heads * q_len
+        q = torch.randn(batch, a.n_kv_heads, rows, a.head_dim, device=dev, dtype=dt)
+        k = torch.randn(batch, a.n_kv_heads, n, a.head_dim, device=dev, dtype=dt)
+        v = torch.randn_like(k)
+        scores = torch.empty(batch, a.n_kv_heads, rows, n, device=dev, dtype=dt)
+        torch.matmul(q, k.transpose(-1, -2), out=scores)
+        probs = torch.softmax(scores, dim=-1)
+        out = torch.empty_like(q)
+        fq = torch.randn(batch * q_len, a.n_heads, a.head_dim, device=dev, dtype=dt)
+        fk = torch.randn(batch * n, a.n_kv_heads, a.head_dim, device=dev, dtype=dt)
+        fv = torch.randn_like(fk)
+        cu_q = torch.arange(0, (batch + 1) * q_len, q_len, dtype=torch.int32, device=dev)
+        cu_k = torch.arange(0, (batch + 1) * n, n, dtype=torch.int32, device=dev)
+        return (
+            lambda: torch.matmul(q, k.transpose(-1, -2), out=scores),
+            lambda: torch.softmax(scores, dim=-1),
+            lambda: torch.matmul(probs, v, out=out),
+            lambda: flash_attn_varlen_func(
+                fq, fk, fv, q_len, cu_q, n, cu_seqlens_k=cu_k, causal=False, fa_version=self.a.fa_version
+            ),
+        )
+
+    def attention_split(self, phase, n, batch):
+        # Decode is CUDA-graphed in serving and prefill is not, as in flash_attn.
+        timing = "graph_replay" if phase == "decode" else "eager"
+        timer = graph_median_us if phase == "decode" else time_call
+        qk_us, softmax_us, pv_us, fused_us = (timer(fn) for fn in self.split_calls(phase, n, batch))
+        _timing.empty_cache()
+        value = split_value(qk_us, softmax_us, pv_us, fused_us)
+        print(f"split {phase} n={n} b={batch}: softmax {value['softmax_share_pct']}% of unfused", flush=True)
+        return ProbeRow(
+            "softmax",
+            f"softmax/{self.a.gpu_label}_attention_split.csv",
+            self.attention_key(phase, n, batch),
+            value,
+            timing,
+        )
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     add_output_args(ap)
     ap.add_argument(
         "--tables",
-        default="standalone",
+        default="standalone,attention_split",
         help=f"comma-separated, of {', '.join(TABLES)}",
     )
+    ap.add_argument("--n-heads", type=int, default=32)
+    ap.add_argument("--n-kv-heads", type=int, default=8)
+    ap.add_argument("--head-dim", type=int, default=128)
+    ap.add_argument("--head-config", default="tp1", help="grid tag, e.g. tp1/tp2/tp4 (head config)")
+    ap.add_argument(
+        "--fa-version", type=int, default=0, help="0=as vLLM picks it (FA3 on sm90, FA4 on sm100, else FA2)"
+    )
+    ap.add_argument("--max-mem-gb", type=float, default=40.0)
+    ap.add_argument("--kv-axis", default=None, help="comma-separated decode kv_len axis override")
+    ap.add_argument("--batch-axis", default=None, help="comma-separated decode batch axis override")
     a = ap.parse_args(argv)
     a.tables = [t.strip() for t in a.tables.split(",") if t.strip()]
     unknown = [t for t in a.tables if t not in TABLES]
     if unknown:
         ap.error(f"unknown --tables {unknown}; use {','.join(TABLES)}")
+    if a.n_heads % a.n_kv_heads:
+        ap.error(f"--n-heads {a.n_heads} is not a multiple of --n-kv-heads {a.n_kv_heads}")
     _timing.require_backend("softmax", "cuda", "rocm")
-    print(f"[softmax] {_timing.device_name()} | tables={','.join(a.tables)}", flush=True)
+    if "attention_split" in a.tables:
+        a.fa_version = vllm_fa_version(a.fa_version)
+    print(f"[softmax] {_timing.device_name()} | tables={','.join(a.tables)} | fa_version={a.fa_version}", flush=True)
     n = SoftmaxProbe(a).run()
     print(f"[softmax] {n} rows under softmax/{a.gpu_label}_*.csv", flush=True)
 

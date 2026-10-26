@@ -94,9 +94,20 @@ def test_flash_attn_probe_tiny_grid(tmp_path):
 
 
 def test_softmax_probe_tiny_grid(tmp_path):
-    run_probe(tmp_path, "softmax")
+    run_probe(
+        tmp_path,
+        "softmax",
+        "--n-heads",
+        "8",
+        "--n-kv-heads",
+        "2",
+        "--kv-axis",
+        "1024",
+        "--batch-axis",
+        "1,8",
+    )
     rows = [json.loads(line) for f in tmp_path.rglob("rows.jsonl") for line in f.read_text().splitlines()]
-    assert {r["table"] for r in rows} == {"softmax/SMOKE_standalone.csv"}
+    assert {r["table"] for r in rows} == {"softmax/SMOKE_standalone.csv", "softmax/SMOKE_attention_split.csv"}
 
 
 def test_vllm_allreduce_probe_world2(tmp_path):
