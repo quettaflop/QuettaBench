@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import math
 import tempfile
 import types
 import unittest
@@ -39,6 +40,7 @@ from quettabench.metrics.summary import (
     success_rate_gate,
     summarize_serve,
     tokens_by_arrival,
+    tpot_ms,
     transient_gate,
     usage_gate,
     width_weighted,
@@ -121,6 +123,30 @@ class ServeSummaryTest(unittest.TestCase):
     def test_no_records_raises(self):
         with self.assertRaisesRegex(ValueError, "no completed requests"):
             summarize_serve([], 1.0, "nearest")
+
+
+class TpotTest(unittest.TestCase):
+    RESULTS = [
+        RequestResult(success=True, ttft=0.137, e2el=4.912, output_tokens=257),
+        RequestResult(success=True, ttft=0.0213, e2el=1.0049, output_tokens=33),
+        RequestResult(success=True, ttft=2.5, e2el=31.77, output_tokens=1023),
+        RequestResult(success=True, ttft=0.3, e2el=0.7, output_tokens=2),
+        RequestResult(success=True, ttft=0.081, e2el=12.006, output_tokens=4096),
+    ]
+
+    def test_tpot_matches_the_aggregate_and_bound_formula_exactly(self):
+        for r in self.RESULTS:
+            self.assertEqual(tpot_ms(r), (r.e2el - r.ttft) / (r.output_tokens - 1) * 1000)
+
+    def test_tpot_is_within_one_ulp_of_the_serve_and_steady_formula(self):
+        for r in self.RESULTS:
+            replaced = (r.e2el - r.ttft) * 1000 / (r.output_tokens - 1)
+            self.assertLessEqual(abs(tpot_ms(r) - replaced), math.ulp(replaced))
+
+    def test_tpot_needs_a_first_chunk_and_two_output_tokens(self):
+        self.assertIsNone(tpot_ms(RequestResult(success=True, ttft=0.1, e2el=0.3, output_tokens=1)))
+        self.assertIsNone(tpot_ms(RequestResult(success=True, e2el=0.3, output_tokens=10)))
+        self.assertIsNone(tpot_ms(RequestResult(success=False, output_tokens=10)))
 
 
 class SteadyTtftTest(unittest.TestCase):

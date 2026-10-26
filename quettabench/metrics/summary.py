@@ -117,6 +117,12 @@ class RequestResult:
         return (self.e2el - self.ttft) / (self.output_tokens - 1)
 
 
+def tpot_ms(result) -> float | None:
+    """The one TPOT every summary, bound and window reads, in ms; None under 2 output tokens. vllm bench serve's
+    rule (serve.py:624-628 in v0.31.0): (latency - ttft) / (output tokens - 1)."""
+    return None if result.tpot is None else result.tpot * 1000
+
+
 def annotate_request_observability(
     result: RequestResult,
     *,
@@ -721,11 +727,7 @@ def steady_section(
     series = {
         "ttft_ms": [r.ttft * 1000 for r in inside if r.ttft is not None],
         # (E2E - TTFT) / (output tokens - 1) per request: AIPerf's and AgentX's inter-token latency.
-        "tpot_ms": [
-            (r.e2el - r.ttft) * 1000 / (r.output_tokens - 1)
-            for r in inside
-            if r.e2el is not None and r.ttft is not None and r.output_tokens > 1
-        ],
+        "tpot_ms": [tpot for r in inside if (tpot := tpot_ms(r)) is not None],
         # Gaps between streamed chunks, pooled: AIPerf's inter-chunk latency, not its ITL.
         "chunk_gap_ms": [t * 1000 for r in inside for t in (r.itl or [])],
     }
@@ -866,8 +868,8 @@ def aggregate(
             if r.ttft is not None:
                 ttfts.append(r.ttft * 1000)
                 steady_pairs.append((r.request_index if r.request_index is not None else pos, r.ttft * 1000))
-            if r.tpot is not None:
-                tpots.append(r.tpot * 1000)
+            if (tpot := tpot_ms(r)) is not None:
+                tpots.append(tpot)
             if r.itl:
                 itls.extend(t * 1000 for t in r.itl)
             if r.e2el is not None:
@@ -1035,8 +1037,8 @@ def aggregate_per_turn(results_by_turn: dict[int, list]) -> list[TurnSummary]:
                 ts.successful += 1
                 if r.ttft is not None:
                     ttfts.append(r.ttft * 1000)
-                if r.tpot is not None:
-                    tpots.append(r.tpot * 1000)
+                if (tpot := tpot_ms(r)) is not None:
+                    tpots.append(tpot)
                 if r.e2el is not None:
                     e2els.append(r.e2el * 1000)
                 input_toks.append(r.input_tokens)

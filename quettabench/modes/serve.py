@@ -40,6 +40,7 @@ from ..metrics.summary import (
     steady_section,
     success_rate_gate,
     summarize_serve,
+    tpot_ms,
     transient_gate,
     usage_gate,
     withhold_latency,
@@ -408,9 +409,9 @@ def latency_bounds(results) -> dict:
         out["ttft"][1].append((r.ttft - stall_ttft) * 1000)
         out["e2el"][0].append(r.e2el * 1000)
         out["e2el"][1].append((r.e2el - stall) * 1000)
-        if r.output_tokens > 1:
+        if (tpot := tpot_ms(r)) is not None:
             decode = r.e2el - r.ttft
-            out["tpot"][0].append(decode / (r.output_tokens - 1) * 1000)
+            out["tpot"][0].append(tpot)
             out["tpot"][1].append(max(0.0, decode - (stall - stall_ttft)) / (r.output_tokens - 1) * 1000)
     return out
 
@@ -612,7 +613,7 @@ def serve_records(pairs, open_loop):
                 "index": r.request_index,
                 "out_tokens": n,
                 "arrival_s": arrival,
-                "tpot_ms": (r.e2el - r.ttft) * 1e3 / (n - 1) if r.ttft and n > 1 else None,
+                "tpot_ms": tpot_ms(r),
             }
         )
     return out
