@@ -1447,12 +1447,14 @@ def print_summary(s: BenchmarkSummary) -> None:
         print()
 
 
-# Only on a server with spec decoding.
+# Only on a server with spec decoding. QuettaServe's api names DeepSeek-V4.1's drafts as vLLM does, under its own
+# namespace; the first namespace with all three counters is the server's.
 SPEC_COUNTERS = {
-    "accepted_tokens": "vllm:spec_decode_num_accepted_tokens",
-    "draft_tokens": "vllm:spec_decode_num_draft_tokens",
-    "drafts": "vllm:spec_decode_num_drafts",
+    "accepted_tokens": "spec_decode_num_accepted_tokens",
+    "draft_tokens": "spec_decode_num_draft_tokens",
+    "drafts": "spec_decode_num_drafts",
 }
+SPEC_NAMESPACES = ("vllm:", "quettaserve:")
 
 # name{labels} value [timestamp]; label values may hold escaped quotes.
 SAMPLE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+(\S+)(?:\s+\S+)?$")
@@ -1487,8 +1489,11 @@ def counter_total(metrics, name):
 
 
 def spec_decode_counts(metrics):
-    counts = {key: counter_total(metrics, name) for key, name in SPEC_COUNTERS.items()}
-    return None if None in counts.values() else counts
+    for namespace in SPEC_NAMESPACES:
+        counts = {key: counter_total(metrics, namespace + name) for key, name in SPEC_COUNTERS.items()}
+        if None not in counts.values():
+            return counts
+    return None
 
 
 # Event k>0 arrives at t_first_wall + sum(deltas_ms[:k])/1e3.

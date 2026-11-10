@@ -338,6 +338,17 @@ class SpecCountsTest(unittest.TestCase):
     def test_none_without_spec_decoding(self):
         self.assertIsNone(spec_decode_counts(parse_prometheus("process_open_fds 42\n")))
 
+    def test_quettaserves_counters_are_read_under_its_namespace(self):
+        # The api's /metrics (kev/dsv41-integ): DeepSeek-V4.1's drafts, named as vLLM's are.
+        text = "".join(
+            f"# TYPE quettaserve:spec_decode_num_{name}_total counter\nquettaserve:spec_decode_num_{name}_total {v}\n"
+            for name, v in (("drafts", 12), ("draft_tokens", 60), ("accepted_tokens", 33))
+        )
+        counts = spec_decode_counts(parse_prometheus(text))
+        self.assertEqual(counts, {"accepted_tokens": 33.0, "draft_tokens": 60.0, "drafts": 12.0})
+        partial = parse_prometheus("quettaserve:spec_decode_num_drafts_total 3\n")
+        self.assertIsNone(spec_decode_counts(partial))
+
 
 class SlaVerdictTest(unittest.TestCase):
     S = {"ttft_ms": {"p99": 900.0}, "tpot_ms": {"p99": 40.0}}
