@@ -21,6 +21,7 @@ from quettabench.probes import base as probes_base
 from quettabench.workloads.base import sha256_file
 from quettabench.workloads.grid import GridTrace
 from quettabench.workloads.live import (
+    KIMI_SWARM,
     PROFILES,
     TRAJECTORY_DATASETS,
     MooncakeTrace,
@@ -31,6 +32,7 @@ from quettabench.workloads.live import (
     get_profile,
 )
 from quettabench.workloads.sessions import (
+    KimiSwarmTrace,
     ShareGPTSessionTrace,
     TrajectorySessionTrace,
     TurnPacing,
@@ -62,12 +64,24 @@ def single_turn_trace(profile, seed):
             max_osl_tokens=profile.osl_tokens,
             context_safety_margin_tokens=CONTEXT_SAFETY_MARGIN,
         )
-    if d == "sharegpt-multi-turn" or d in TRAJECTORY_DATASETS:
+    if d == "sharegpt-multi-turn" or d in TRAJECTORY_DATASETS or d == KIMI_SWARM:
         raise ValueError(f"Profile '{profile.name}' is multi-turn; run it with workload.kind=sessions")
     raise ValueError(f"Unknown dataset type: {d}")
 
 
-def session_trace(profile, num_sessions, seed, **trace_kw):
+def session_trace(profile, num_sessions, seed, system_tag="", **trace_kw):
+    if profile.dataset == KIMI_SWARM:
+        return KimiSwarmTrace(
+            profile.file_path,
+            max_turns=profile.max_turns,
+            tag=system_tag,
+            tool_choice=profile.tool_choice,
+            chat_template_kwargs=profile.chat_template_kwargs,
+            num_sessions=num_sessions,
+            seed=seed,
+            profile=profile,
+            **trace_kw,
+        )
     if profile.dataset == "sharegpt-multi-turn":
         return ShareGPTSessionTrace(
             min_turns=profile.min_turns,
@@ -96,13 +110,18 @@ def session_trace(profile, num_sessions, seed, **trace_kw):
     raise ValueError(f"Profile '{profile.name}' does not use a multi-turn dataset")
 
 
-def manifest_check(path, allow_unverified=False) -> dict:
-    """The replayed file's sha256 against the MANIFEST.json beside it (data/MANIFEST.json). A mismatch is refused
-    unless allow_unverified, which marks the run not comparable; a file no manifest lists runs, but is not comparable
-    either, since nothing pins what it held."""
+def manifest_check(path, allow_unverified=False, pinned="", pinned_by="") -> dict:
+    """The replayed file's sha256 against the MANIFEST.json beside it (data/MANIFEST.json), or against pinned, the
+    profile's own file_sha256 for a private file no manifest lists (pinned_by names it). A mismatch is refused unless
+    allow_unverified, which marks the run not comparable; a file nothing pins runs, but is not comparable either,
+    since nothing pins what it held."""
     file = Path(path)
-    manifest = file.parent / "MANIFEST.json"
-    entry = json.loads(manifest.read_text()).get("files", {}).get(file.name) if manifest.is_file() else None
+    entry: dict | None
+    if pinned:
+        manifest, entry = pinned_by, {"sha256": pinned}
+    else:
+        manifest = file.parent / "MANIFEST.json"
+        entry = json.loads(manifest.read_text()).get("files", {}).get(file.name) if manifest.is_file() else None
     if not entry or "sha256" not in entry:
         return {"file": str(file), "manifest": str(manifest), "listed": False, "comparable": False}
     if not file.is_file():
@@ -112,8 +131,9 @@ def manifest_check(path, allow_unverified=False) -> dict:
     out = {"file": str(file), "manifest": str(manifest), "listed": True, "sha256": actual, "expected": entry["sha256"]}
     out["comparable"] = actual == entry["sha256"]
     if not out["comparable"] and not allow_unverified:
+        fix = "point workload.file_path at the pinned file" if pinned else "rebuild it (just fetch)"
         raise ConfigError(
-            f"{file}: sha256 {actual[:12]} is not {manifest}'s {entry['sha256'][:12]}; rebuild it (just fetch), "
+            f"{file}: sha256 {actual[:12]} is not {manifest}'s {entry['sha256'][:12]}; {fix}, "
             "or pass --allow-unverified to run it as not comparable"
         )
     return out
@@ -132,7 +152,16 @@ def build_trace(cfg, tokenizer=None, allow_unverified=False):
     profile = get_profile(w.source)
     if profile.refused:
         raise ConfigError(f"workload profile {w.source} cannot run: {profile.refused}")
-    manifest = manifest_check(profile.file_path, allow_unverified) if profile.file_path else None
+    if w.file_path:
+        profile = dataclasses.replace(profile, file_path=w.file_path)
+    if profile.file_sha256 and not profile.file_path:
+        raise ConfigError(f"workload profile {w.source} reads a file outside the repo; set workload.file_path")
+    pinned_by = f"configs/workloads.yaml {profile.name}.file_sha256"
+    manifest = (
+        manifest_check(profile.file_path, allow_unverified, profile.file_sha256, pinned_by)
+        if profile.file_path
+        else None
+    )
     trace = profile_trace(cfg, profile)
     trace.manifest = manifest
     return trace
@@ -147,6 +176,7 @@ def profile_trace(cfg, profile):
             profile,
             sessions,
             w.seed,
+            system_tag=w.system_tag,
             warmup=cfg.mode.warmup,
             pacing=pacing,
             max_turn_index=w.max_turn_index,

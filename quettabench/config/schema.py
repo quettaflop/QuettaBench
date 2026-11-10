@@ -127,6 +127,11 @@ class WorkloadCfg:
     # How a recycled play misses earlier plays' cache: text puts a tag before the first user message;
     # cache_salt sends vLLM's cache_salt field and leaves the prompt as recorded.
     salt: str = "text"
+    # The profile's file read from this path instead; a private trace lives outside the repo and is pinned by the
+    # profile's file_sha256.
+    file_path: str = ""
+    # kimi-swarm only: every system prompt starts "[system_tag] ", as the swarm client's --tag made it.
+    system_tag: str = ""
 
 
 @dataclass(frozen=True)

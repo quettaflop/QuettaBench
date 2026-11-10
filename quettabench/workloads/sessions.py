@@ -152,7 +152,8 @@ def sample_digest(ids):
 
 class LoadedSessionTrace(SessionTrace):
     """Turn 0 carries the recorded arrival. The sample is every eligible session, or the first num_sessions of a
-    seeded shuffle; it is the same at every concurrency, and a file with fewer sessions than asked for is refused."""
+    seeded shuffle (of the file's order when ordered); it is the same at every concurrency, and a file with fewer
+    sessions than asked for is refused."""
 
     def __init__(
         self,
@@ -166,10 +167,12 @@ class LoadedSessionTrace(SessionTrace):
         pacing=None,
         profile=None,
         stratified=False,
+        ordered=False,
     ):
         # The replayed file's digest, the one data/MANIFEST.json lists; None when the source is not a file.
         self.file_sha256 = sha256_file(path) if isinstance(path, str) and os.path.isfile(path) else None
-        random.Random(seed).shuffle(sessions)
+        if not ordered:
+            random.Random(seed).shuffle(sessions)
         if num_sessions is not None and len(sessions) < num_sessions:
             raise ValueError(
                 f"{path}: {len(sessions)} eligible sessions, fewer than the {num_sessions} asked for; "
@@ -363,6 +366,50 @@ class TrajectorySessionTrace(LoadedSessionTrace):
             "sessions_dropped": self.sessions_dropped,
             "sessions_dropped_no_waits": self.sessions_dropped_no_waits,
         }
+
+
+class KimiSwarmTrace(LoadedSessionTrace):
+    """The recorded Kimi swarm, sent as its own client sent it (QuettaServe helper/kimi_replay_swarm.py): one session
+    per agent but "main", in file order; a turn per recorded request among the agent's first max_turns that did not
+    error and produced output. A turn sends the agent's system prompt (prefixed "[tag] " under a tag), its first n
+    recorded messages, and the tools the request named, with tool_choice beside them; its output length is the
+    recorded one."""
+
+    def __init__(
+        self, path, max_turns=100, tag="", tool_choice=None, chat_template_kwargs=None, num_sessions=None, **trace_kw
+    ):
+        with open(path) as f:
+            agents = [a for a in json.load(f)["agents"] if a["agent"] != "main"]
+        sessions: list[MultiTurnSession] = []
+        for a in agents:
+            system = f"[{tag}] {a['system']}" if tag and a.get("system") else a.get("system")
+            head = [{"role": "system", "content": system}] if system else []
+            turns = []
+            for r in a["requests"][:max_turns]:
+                if r.get("finish") == "error" or r["out"] <= 0:
+                    continue
+                tools = (a.get("tools") or {}).get(r.get("tools") or "") or None
+                metadata = {"source_session_id": a["agent"], "agent": a["agent"], "n": r["n"]}
+                metadata["planned_total_context_tokens"] = r["in"]
+                turns.append(
+                    Request(
+                        [],
+                        0,
+                        output_length=r["out"],
+                        messages=head + a["messages"][: r["n"]],
+                        tools=tools,
+                        tool_choice=tool_choice if tools else None,
+                        chat_template_kwargs=chat_template_kwargs,
+                        metadata=metadata,
+                    )
+                )
+            if turns:
+                sessions.append(MultiTurnSession(len(sessions), turns))
+        self.agents, self.tag = len(agents), tag
+        super().__init__(sessions, path, "kimi-swarm", num_sessions=num_sessions, ordered=True, **trace_kw)
+
+    def source_meta(self):
+        return {**super().source_meta(), "agents": self.agents, "tag": self.tag}
 
 
 def inter_turn_wait_s(

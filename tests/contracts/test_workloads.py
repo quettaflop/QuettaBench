@@ -1,5 +1,6 @@
 """Traces, arrivals, grid prompts, pacing, profiles and pinned content hashes."""
 
+import asyncio
 import contextlib
 import dataclasses
 import gc
@@ -21,16 +22,18 @@ from unittest.mock import patch
 
 from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
-from quettabench.modes.serve import make_trace_request_id
+from quettabench.engines.drivers import HttpDriver
+from quettabench.modes.serve import make_trace_request_id, sampling
 from quettabench.workloads.arrival import (
     parse_arrival,
     poisson_arrivals,
     ramp_arrivals,
     rebase_arrivals,
 )
-from quettabench.workloads.base import Request, request_digest, workload_hash
+from quettabench.workloads.base import Request, request_digest, sha256_file, workload_hash
 from quettabench.workloads.grid import GridTrace, clone_ids
 from quettabench.workloads.live import (
+    KIMI_SWARM,
     PROFILES,
     MooncakeTrace,
     PromptJsonlTrace,
@@ -43,6 +46,7 @@ from quettabench.workloads.live import (
 )
 from quettabench.workloads.plan import sent_digest
 from quettabench.workloads.sessions import (
+    KimiSwarmTrace,
     SessionTrace,
     TrajectorySessionTrace,
     TurnPacing,
@@ -640,6 +644,7 @@ class ProfileRegistryTests(unittest.TestCase):
                 "coding-singleturn",
                 "deepresearch-multiturn",
                 "deepsearch-multiturn",
+                "kimi-swarm-dsv41-chat",
                 "mooncake-trace",
                 "swebench-qwen-multiturn-long",
                 "swebench-qwen-multiturn-medium",
@@ -749,6 +754,7 @@ PINS = {
     "deepresearch-multiturn": ("3f95464ab226ff8f", "b42b5f4449e073e1"),
     "mooncake-trace": ("a03be7b0ed268d81", "1b333bc510a3d736"),
     "deepsearch-multiturn": ("e4224f2a4551c063", "839c68468820ad30"),
+    "kimi-swarm-dsv41-chat": ("e1c895c05bcbe933", "0c9b3654e1a8a513"),
     "swebench-qwen-multiturn-long": ("36475a9de1586a56", "8597a8a0a958c864"),
     "swebench-qwen-multiturn-medium": ("152d31a287902055", "0dc0f204ba2642ce"),
     "terminalbench-qwen-multiturn-long": ("304c01f98afc8c32", "5a59fe5d925983ae"),
@@ -830,6 +836,7 @@ def write_fixtures(root):
         path = Path(root) / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (Path(root) / KIMI_FIXTURE).write_text(json.dumps(kimi_swarm_fixture()))
 
 
 class FakeTokenizer:
@@ -855,7 +862,7 @@ FAKE_MODULES = {
     ),
 }
 
-MULTI_TURN = ("sharegpt-multi-turn", *runner.TRAJECTORY_DATASETS)
+MULTI_TURN = ("sharegpt-multi-turn", *runner.TRAJECTORY_DATASETS, KIMI_SWARM)
 
 
 def profile_config(name, kind, max_turn_index=None):
@@ -913,8 +920,16 @@ def fixture_cwd():
 
 
 def pinned_build(name, max_turn_index=None):
-    kind = "sessions" if get_profile(name).dataset in MULTI_TURN else "live"
-    trace = runner.build_trace(profile_config(name, kind, max_turn_index))
+    profile = get_profile(name)
+    kind = "sessions" if profile.dataset in MULTI_TURN else "live"
+    cfg = profile_config(name, kind, max_turn_index)
+    if profile.dataset != KIMI_SWARM:
+        trace = runner.build_trace(cfg)
+        return trace.workload_hash(), digest(trace)
+    # The swarm file is private: the fixture stands in, read from workload.file_path and pinned by its own digest.
+    cfg = dataclasses.replace(cfg, workload=dataclasses.replace(cfg.workload, file_path=KIMI_FIXTURE))
+    with patch.dict(PROFILES, {name: dataclasses.replace(profile, file_sha256=sha256_file(KIMI_FIXTURE))}):
+        trace = runner.build_trace(cfg)
     return trace.workload_hash(), digest(trace)
 
 
@@ -1348,6 +1363,200 @@ class DataManifest(unittest.TestCase):
                 self.fetch.verify(path, "0" * 64)
             self.assertIn("is not the manifest's", str(e.exception))
             self.assertFalse(path.exists())
+
+
+KIMI_FIXTURE = "kimi_swarm.json"
+SWARM_MODEL = "deepseek-v4.1-flash"
+SWARM_KWARGS = '{"thinking": false}'
+
+
+def kimi_swarm_fixture():
+    """A recorded swarm in kimi_trace.py's shape: the main agent (never replayed), agents with and without a system
+    prompt, tools named by hash (one an empty list), multipart user and tool content, reasoning_content, tool calls,
+    an errored request and one with no output."""
+    shell = {"type": "function", "function": {"name": "Shell", "description": "run", "parameters": {"type": "object"}}}
+    tools = {"h1": [shell], "h2": []}
+    call = {"id": "c1", "type": "function", "function": {"name": "Shell", "arguments": '{"cmd": "cat a.py"}'}}
+    msgs = [
+        {"role": "user", "content": [{"type": "text", "text": "fix the bug"}, {"type": "text", "text": "in a.py"}]},
+        {"role": "assistant", "content": "", "reasoning_content": "look first", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "print(1)"}]},
+        {"role": "assistant", "content": "done", "reasoning_content": "it prints"},
+        {"role": "user", "content": "thanks"},
+    ]
+
+    def req(n, out, tools="h1", finish="tool_use"):
+        return {"n": n, "t": 0, "tools": tools, "effort": "high", "in": 100 * n, "out": out, "finish": finish}
+
+    def agent(name, system, requests, messages=msgs):
+        return {"agent": name, "t0": 0, "system": system, "tools": tools, "messages": messages, "requests": requests}
+
+    return {
+        "session": "fixture",
+        "agents": [
+            agent(
+                "agent-0", "you are kimi", [req(1, 7), req(3, 5), req(3, 4, finish="error"), req(5, 0), req(5, 9, "h2")]
+            ),
+            agent("main", "orchestrator", [req(1, 2)]),
+            agent("agent-1", "", [req(1, 3, tools=""), req(3, 6)], msgs[:3]),
+            agent("agent-2", "you are kimi", [req(1, 2), req(2, 3), req(4, 4)]),
+        ],
+    }
+
+
+def kimi_body(a, r, model, tag, template_kwargs):
+    """The body QuettaServe helper/kimi_replay_swarm.py send() posts, as swarm_ab.sh runs it (--template-kwargs,
+    --tag, no --omit-tools); copied line for line."""
+    system = f"[{tag}] {a['system']}" if tag and a.get("system") else a.get("system")
+    msgs = ([{"role": "system", "content": system}] if system else []) + a["messages"][: r["n"]]
+    body = {
+        "model": model,
+        "messages": msgs,
+        "max_tokens": r["out"],
+        "min_tokens": r["out"],
+        "temperature": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    body["chat_template_kwargs"] = json.loads(template_kwargs)
+    tools = a["tools"].get(r.get("tools") or "", None)
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "none"
+    return body
+
+
+def kimi_jobs(swarm, per_agent):
+    """The client's jobs: every agent but main, its first per_agent requests that did not error and had output."""
+    return [
+        (a, [r for r in a["requests"][:per_agent] if r.get("finish") != "error" and r["out"] > 0])
+        for a in swarm["agents"]
+        if a["agent"] != "main"
+    ]
+
+
+class _CaptureSession:
+    """Answers every post with one content chunk and a usage chunk, and keeps each body."""
+
+    def __init__(self):
+        self.bodies = []
+
+    def post(self, url, headers=None, json=None):
+        self.bodies.append(json)
+        return _CaptureResp()
+
+
+class _CaptureResp:
+    status = 200
+
+    @property
+    def content(self):
+        async def lines():
+            yield b'data: {"choices": [{"delta": {"content": "a"}}]}\n'
+            yield b'data: {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}\n'
+            yield b"data: [DONE]\n"
+
+        return lines()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def swarm_bodies(trace, temperature=0):
+    """What qbench posts for every turn of the trace, under the swarm run's mode."""
+    mode = ModeCfg(exact_output_length=True, output_pin="min_tokens", temperature=temperature)
+    driver = HttpDriver("chat", url="http://stub/v1/chat/completions", model=SWARM_MODEL)
+    driver._http = _CaptureSession()
+
+    async def go():
+        for request in trace.requests():
+            await driver.send(request, **sampling(mode, request))
+
+    asyncio.run(go())
+    return driver._http.bodies
+
+
+def swarm_trace(path, tag="", per_agent=100):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return KimiSwarmTrace(
+            str(path), max_turns=per_agent, tag=tag, tool_choice="none", chat_template_kwargs={"thinking": False}
+        )
+
+
+def same_bodies(case, trace, swarm, tag, per_agent=100, every=1):
+    """Each turn's body is the client's, byte for byte once keys are sorted, in the client's order of requests."""
+    expected = [kimi_body(a, r, SWARM_MODEL, tag, SWARM_KWARGS) for a, rs in kimi_jobs(swarm, per_agent) for r in rs]
+    got = swarm_bodies(trace)
+    case.assertEqual(len(got), len(expected))
+    # Turns go out session by session in the trace's order, as the client's jobs did.
+    order = sorted(range(len(got)), key=lambda i: (trace.requests()[i].session_id, trace.requests()[i].turn))
+    for k, i in enumerate(order):
+        if k % every:
+            continue
+        with case.subTest(request=k):
+            case.assertEqual(json.dumps(got[i], sort_keys=True), json.dumps(expected[k], sort_keys=True))
+
+
+class KimiSwarm(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.path = Path(self.td.name) / KIMI_FIXTURE
+        self.path.write_text(json.dumps(kimi_swarm_fixture()))
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_sessions_are_the_agents_in_file_order_with_their_eligible_requests(self):
+        trace = swarm_trace(self.path)
+        self.assertEqual(trace.sample, ["agent-0", "agent-1", "agent-2"])
+        self.assertEqual([len(s) for s in trace.sessions()], [3, 2, 3])
+        self.assertEqual([r.metadata["n"] for r in trace.sessions()[0]], [1, 3, 5])
+        self.assertEqual([r.max_tokens for r in trace.sessions()[0]], [7, 5, 9])
+        self.assertFalse(trace.live_replies)
+        # The cap counts recorded requests, errored ones included, before the filter.
+        self.assertEqual([len(s) for s in swarm_trace(self.path, per_agent=3).sessions()], [2, 2, 3])
+
+    def test_every_request_sends_the_swarm_clients_body(self):
+        swarm = kimi_swarm_fixture()
+        for tag in ("", "ours-dspark-c32"):
+            with self.subTest(tag=tag):
+                same_bodies(self, swarm_trace(self.path, tag), swarm, tag)
+        same_bodies(self, swarm_trace(self.path, per_agent=3), swarm, "", per_agent=3)
+
+    def test_a_float_temperature_is_the_one_difference_a_sorted_body_shows(self):
+        # JSON writes 0.0 where the client wrote 0; the run yaml sets temperature: 0 to keep the bytes equal.
+        got = swarm_bodies(swarm_trace(self.path), temperature=0.0)[0]
+        self.assertEqual(json.dumps(got["temperature"]), "0.0")
+
+    def test_the_profile_reads_its_file_from_the_run_pinned_by_its_digest(self):
+        profile = get_profile("kimi-swarm-dsv41-chat")
+        cfg = profile_config(profile.name, "sessions")
+        with_file = dataclasses.replace(cfg, workload=dataclasses.replace(cfg.workload, file_path=str(self.path)))
+        with self.assertRaisesRegex(ConfigError, "set workload.file_path"):
+            runner.build_trace(cfg)
+        # The committed digest is the private file's, so the fixture is refused unless the run allows it.
+        with self.assertRaisesRegex(ConfigError, "is not configs/workloads.yaml kimi-swarm-dsv41-chat.file_sha256"):
+            runner.build_trace(with_file)
+        pinned = dataclasses.replace(profile, file_sha256=sha256_file(self.path))
+        with patch.dict(PROFILES, {profile.name: pinned}), contextlib.redirect_stdout(io.StringIO()):
+            trace = runner.build_trace(with_file)
+        self.assertEqual((trace.manifest["listed"], trace.manifest["comparable"]), (True, True))
+        self.assertEqual(trace.source_meta()["path"], str(self.path))
+        tools = [r for r in trace.requests() if r.tools]
+        self.assertEqual({(r.tool_choice, json.dumps(r.chat_template_kwargs)) for r in tools}, {("none", SWARM_KWARGS)})
+        self.assertIsNone(next(r for r in trace.requests() if not r.tools).tool_choice)
+
+    @unittest.skipUnless(os.environ.get("QBENCH_KIMI_SWARM_TRACE"), "set QBENCH_KIMI_SWARM_TRACE to the private trace")
+    def test_the_recorded_swarm_sends_the_swarm_clients_body(self):
+        # Opt-in: the private file never enters the repo. Every 7th request, in the client's order.
+        path = Path(os.environ["QBENCH_KIMI_SWARM_TRACE"])
+        swarm = json.loads(path.read_text())
+        trace = swarm_trace(path, "ours-dspark-g32o1-c32")
+        self.assertEqual((len(trace.sessions()), len(trace.requests())), (75, 1441))
+        same_bodies(self, trace, swarm, "ours-dspark-g32o1-c32", every=7)
 
 
 class ProfileHashPins(unittest.TestCase):

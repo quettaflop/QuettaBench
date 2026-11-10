@@ -347,6 +347,11 @@ def _validate(values, origins, allow_unverified, where):
                 f"{where}: mode.timeout={values['mode.timeout']} s cannot cover {source}'s {osl}-token turns at "
                 f"{SLOWEST_TOKEN_S * 1000:g} ms a token ({osl * SLOWEST_TOKEN_S:.0f} s); a cut turn ends its session"
             )
+    profile = live.get_profile(source) if source in live.PROFILES else None
+    if values["workload.file_path"] and profile is None:
+        raise ConfigError(f"{where}: workload.file_path replaces a profile's file; {source!r} is not a profile")
+    if values["workload.system_tag"] and (profile is None or profile.dataset != live.KIMI_SWARM):
+        raise ConfigError(f"{where}: workload.system_tag tags the {live.KIMI_SWARM} trace's system prompts only")
     if values["mode.stop_sending_s"] and (
         values["workload.kind"] != "sessions"
         or values["mode.load"] != "closed"

@@ -11,6 +11,12 @@ The README has the short version. This file is the reference: what each field me
 - Each turn's prompt is the session's whole context so far, with the `prompt_tokens` and `osl_tokens` the serving engine reported when the session was recorded. A turn without the counts refuses the file; nothing is estimated.
 - `just fetch` pulls the files in `data/MANIFEST.json` (sha256, source run, agent, model, date, token quantiles) and refuses one whose digest differs. `data/build_trajectories.py` rebuilds them from the recorded runs. A run on a file whose digest is not the manifest's needs `--allow-unverified` and is marked not comparable; a file the manifest does not list runs without the flag but is not comparable either, and `compare` withholds every ratio for both. The manifest is the `MANIFEST.json` beside the file, so a file in another directory (the Mooncake trace under `data/mooncake/`, or any path given directly) is not comparable until a manifest beside it lists it; run.json names the manifest the check read.
 
+## The recorded Kimi swarm (`kimi-swarm-dsv41-chat`)
+
+- The trace is private (real, redacted text): it is never committed, uploaded or listed in `data/MANIFEST.json`. A run names its local path in `workload.file_path`, and the profile's `file_sha256` pins it the way a manifest entry pins a public file (`summary.trace.manifest`).
+- One session per agent but `main`, in file order; a turn per request among the agent's first `max_turns` (100) that did not error and produced output. A turn sends the agent's system prompt (`workload.system_tag` prefixes `[tag] `, the client's `--tag`), its first `n` recorded messages as recorded (multipart content, `role: tool` results, `reasoning_content`), the tools the request named with `tool_choice: none` beside them, and `chat_template_kwargs` from the profile; every body equals the client's (`tests/contracts/test_workloads.py` `KimiSwarm`).
+- Run it the way the client ran: `mode.stop_sending_s` (agent pool), `mode.exact_output_length` with `mode.output_pin: min_tokens`, `mode.warmup: 0`, `mode.temperature: 0`; `configs/runs/dsv41_kimi_swarm_*.yaml` do.
+
 ## Agents and sessions
 
 - `mode.concurrency` is the number of agents. An agent holds its slot from its session's first turn to its last, waits included, so the server never has more than `concurrency` sessions open and no request waits in a client queue. This is TensorRT-LLM's trace replay and GenAI-Perf's `--session-concurrency`.

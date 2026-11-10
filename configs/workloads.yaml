@@ -109,3 +109,25 @@ test:
   osl_tokens: 20
   dataset: test
   active: false
+
+kimi-swarm-dsv41-chat:
+  # The recorded Kimi Code swarm (session 89c00289: 75 agents, 1,441 requests with tools, tool calls, role:tool
+  # results, multipart content and reasoning_content), sent as its own client sent it (QuettaServe
+  # helper/kimi_replay_swarm.py): one session per agent in file order, each agent's first 100 requests that did not
+  # error, outputs at the recorded length. chat_template_kwargs is DeepSeek-V4.1's chat mode; tool_choice "none"
+  # keeps the tools in the prompt while no engine parses a call out of the reply. The file holds real (redacted)
+  # text: it is never committed, uploaded or listed in data/MANIFEST.json; a run reads it from workload.file_path
+  # and this sha256 pins it. isl_tokens is the serving context: 30 of agent-4's recorded prompts plus outputs pass it
+  # (Kimi's token counts); a server refusing one ends that agent's session, as it did under the client.
+  isl_tokens: 262144
+  osl_tokens: 34177
+  dataset: kimi-swarm
+  system_prompt: ''
+  mode: multi-turn
+  prefix_caching_required: true
+  min_turns: 1
+  max_turns: 100
+  active: false
+  file_sha256: 4da7b732fc14cebf44963a71f5cd33f96d740d4b54d9e400497f17607ce51dfe
+  tool_choice: 'none'
+  chat_template_kwargs: {thinking: false}

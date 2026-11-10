@@ -338,6 +338,8 @@ TRAJECTORY_DATASETS = (
     "terminalbench-multi-turn",
     "deepresearch-multi-turn",
 )
+# The recorded Kimi Code swarm (kimi_trace.py's JSON): one agent per session, each request's recorded output length.
+KIMI_SWARM = "kimi-swarm"
 
 
 @dataclass
@@ -356,11 +358,17 @@ class WorkloadProfile:
     active: bool = True  # False: runnable but hidden from default listings
     # Why the profile cannot run, until its file carries what is missing; empty when it can.
     refused: str = ""
+    # The file's sha256, for a private file data/MANIFEST.json must not list (fetch.py pulls what it lists from the
+    # public prefix); its path comes from the run (workload.file_path), never from the repo.
+    file_sha256: str = ""
+    # Sent with every request that carries tools / with every request, as they are.
+    tool_choice: str | None = None
+    chat_template_kwargs: dict | None = None
 
     @property
     def recorded_lengths(self) -> bool:
         """Its turns carry recorded output lengths, which a replay reproduces exactly or fails the turn."""
-        return self.dataset in TRAJECTORY_DATASETS
+        return self.dataset in TRAJECTORY_DATASETS or self.dataset == KIMI_SWARM
 
 
 def load_profiles(path=WORKLOADS):
