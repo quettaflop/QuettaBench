@@ -60,8 +60,10 @@ def _payload(
     tools=None,
     cache_salt=None,
     chunk_usage=False,
+    tool_choice=None,
+    chat_template_kwargs=None,
 ):
-    """Build the request body; with both options off it matches vllm bench serve's and AIPerf's."""
+    """Build the request body; with every option off it matches vllm bench serve's and AIPerf's."""
     payload = {
         "model": model,
         **prompt,
@@ -72,6 +74,10 @@ def _payload(
     }
     if tools:
         payload["tools"] = tools
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
+    if chat_template_kwargs is not None:
+        payload["chat_template_kwargs"] = chat_template_kwargs
     if cache_salt:
         payload["cache_salt"] = cache_salt
     if ignore_eos:
@@ -150,6 +156,8 @@ async def _stream_chat(
     tools: list | None = None,
     cache_salt: str | None = None,
     chunk_usage: bool = False,
+    tool_choice: str | None = None,
+    chat_template_kwargs: dict | None = None,
 ) -> RequestResult:
     """Every chunk with choices is a token event; each records its delta characters and, under chunk_usage, the
     server's cumulative completion_tokens."""
@@ -166,6 +174,8 @@ async def _stream_chat(
         tools,
         cache_salt,
         chunk_usage,
+        tool_choice,
+        chat_template_kwargs,
     )
 
     start_time = time.perf_counter()
@@ -594,6 +604,10 @@ class HttpDriver(Driver):
             extra["tools"] = request.tools
         if request.cache_salt:
             extra["cache_salt"] = request.cache_salt
+        if request.tool_choice is not None:
+            extra["tool_choice"] = request.tool_choice
+        if request.chat_template_kwargs is not None:
+            extra["chat_template_kwargs"] = request.chat_template_kwargs
         return await self.send_request(
             session=self._http,
             url=self.url,

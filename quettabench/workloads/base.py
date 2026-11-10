@@ -37,13 +37,18 @@ class Request:
     metadata: dict | None = None
     # vLLM's cache_salt field, set on a recycled play under workload.salt=cache_salt; not in the replay schema.
     cache_salt: str | None = None
+    # The request's tool_choice and chat_template_kwargs fields, sent as they are; not in the replay schema.
+    tool_choice: str | None = None
+    chat_template_kwargs: dict | None = None
 
     @property
     def max_tokens(self):
         return self.output_length
 
     def to_dict(self):
-        plain = replace(self, messages=None, tools=None, metadata=None, cache_salt=None)
+        plain = replace(
+            self, messages=None, tools=None, metadata=None, cache_salt=None, tool_choice=None, chat_template_kwargs=None
+        )
         return {k: v for k, v in asdict(plain).items() if v is not None}
 
 
@@ -65,10 +70,18 @@ def messages_digest(messages, live_replies=False):
     return hashlib.sha256(json.dumps(plain, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def chat_fields(r) -> dict:
+    """The tool_choice and chat_template_kwargs a request sends; empty when it sends neither, so a request without
+    them hashes as it did before they existed."""
+    out = {"tool_choice": r.tool_choice, "chat_template_kwargs": r.chat_template_kwargs}
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def request_digest(r, live_replies=False):
     """Never generated tokens or timings."""
     messages = r.messages if isinstance(r, Request) else r.get("messages")
     tools = r.tools if isinstance(r, Request) else r.get("tools")
+    fields = chat_fields(r) if isinstance(r, Request) else {}
     if isinstance(r, Request):
         r = r.to_dict()
     ids = r.get("prompt_token_ids") or []
@@ -86,6 +99,8 @@ def request_digest(r, live_replies=False):
         parts.append(messages_digest(messages, live_replies))
     if not ids and tools:
         parts.append(hashlib.sha256(json.dumps(tools, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+    if fields:
+        parts.append(hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
     return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 

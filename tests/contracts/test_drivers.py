@@ -34,7 +34,8 @@ from quettabench.metrics.results import RunWriter, jsonl_row
 from quettabench.metrics.step_fit import fit_run
 from quettabench.metrics.summary import RequestResult, annotate_request_observability
 from quettabench.modes import serve
-from quettabench.workloads.base import Request
+from quettabench.workloads.base import Request, request_digest
+from quettabench.workloads.plan import sent_digest
 from tests.contracts import helpers
 from tests.golden._harness import FIXTURES, REPO, compare_path, fresh_import, grid_argv, run_grid_cli
 
@@ -115,6 +116,35 @@ class TtftRules(unittest.TestCase):
             HttpDriver("completions").send_request(session=None, url="u", model="m", messages=[], max_tokens=1)
         )
         self.assertEqual((r.success, r.error_kind, r.ttft_rule), (False, "client_error", "first_nonempty_text"))
+
+
+class ChatFields(unittest.TestCase):
+    """tool_choice and chat_template_kwargs ride on the request; a request without them sends neither."""
+
+    def sent(self, **fields):
+        drv = HttpDriver("chat", url="http://stub/v1/chat/completions", model="m")
+        drv._http = _Session([{"choices": [{"delta": {"content": "a"}}]}])
+        request = Request([], 0, output_length=4, messages=[{"role": "user", "content": "hi"}], **fields)
+        asyncio.run(drv.send(request, min_tokens=4))
+        return drv._http.posts[0][1]
+
+    def test_the_fields_are_sent_as_the_request_carries_them(self):
+        body = self.sent(tool_choice="none", chat_template_kwargs={"thinking": False})
+        self.assertEqual((body["tool_choice"], body["chat_template_kwargs"]), ("none", {"thinking": False}))
+        self.assertEqual((body["max_tokens"], body["min_tokens"]), (4, 4))
+        self.assertNotIn("ignore_eos", body)
+
+    def test_a_request_without_them_sends_the_body_it_sent_before(self):
+        body = self.sent()
+        self.assertNotIn("tool_choice", body)
+        self.assertNotIn("chat_template_kwargs", body)
+
+    def test_they_join_the_digests_only_when_set(self):
+        plain = Request([], 0, output_length=4, messages=[{"role": "user", "content": "hi"}])
+        chat = Request([], 0, output_length=4, messages=plain.messages, chat_template_kwargs={"thinking": False})
+        self.assertNotEqual(sent_digest(plain), sent_digest(chat))
+        self.assertNotEqual(request_digest(plain), request_digest(chat))
+        self.assertEqual(plain.to_dict(), chat.to_dict())
 
 
 class Reset(unittest.TestCase):
