@@ -20,7 +20,13 @@ from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 
 from ..config.schema import ConfigError, WorkloadCfg
 from ..engines.drivers import PrefixCacheResetError
-from ..metrics.results import goodput_probe_line, grid_event_line, print_grid_tag_lines, print_summary_tag_lines
+from ..metrics.results import (
+    goodput_probe_line,
+    grid_event_line,
+    jsonl_row,
+    print_grid_tag_lines,
+    print_summary_tag_lines,
+)
 from ..metrics.step_fit import GIB, fit, fit_run
 from ..metrics.summary import (
     MIN_RECYCLED_WINDOW_S,
@@ -39,6 +45,8 @@ from ..metrics.summary import (
     steady_section,
     success_rate_gate,
     summarize_serve,
+    swarm_records,
+    swarm_windows,
     transient_gate,
     usage_gate,
     withhold_latency,
@@ -589,6 +597,29 @@ def steady_line(s: dict) -> str:
     )
 
 
+def swarm_lines(swarm: dict) -> list[str]:
+    """The recorded Kimi swarm client's numbers, one line for the whole run and one per window."""
+
+    def fmt(v, digits):
+        return "nan" if v is None else f"{v:.{digits}f}"
+
+    w = swarm["whole_run"]
+    lines = [
+        f"Swarm whole run: {w['requests']} requests over {w['wall_s']:.0f} s, {fmt(w['reply_tok_s'], 0)} reply tok/s, "
+        f"TTFT s p50 {fmt(w['ttft_s']['p50'], 2)} p90 {fmt(w['ttft_s']['p90'], 2)}, per-request decode tok/s "
+        f"p50 {fmt(w['decode_tok_s']['p50'], 1)} p10 {fmt(w['decode_tok_s']['p10'], 1)}, "
+        f"outputs not at recorded length {w['short_outputs']}"
+    ]
+    for x in swarm["windows"]:
+        lines.append(
+            f"Swarm window [{x['lo_s']:g}, {x['hi_s']:g}] s: {x['reply_tok_s']:.0f} reply tok/s, "
+            f"{x['requests_started']} requests started, decode p50 {fmt(x['decode_tok_s']['p50'], 1)} "
+            f"p10 {fmt(x['decode_tok_s']['p10'], 1)} tok/s, TTFT p50 {fmt(x['ttft_s']['p50'], 3)} "
+            f"p90 {fmt(x['ttft_s']['p90'], 3)} s"
+        )
+    return lines
+
+
 def cold_start_line(s: dict) -> str | None:
     """The cold-start TTFT beside the steady window: each agent's first turn, then everything before the window."""
     parts = []
@@ -1015,6 +1046,12 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
         print(steady_line(steady), flush=True)
         if cold := cold_start_line(steady):
             print(cold, flush=True)
+    if getattr(trace, "windows", ()):
+        swarm = summary.sections["swarm"] = swarm_windows(
+            swarm_records(jsonl_row(r) for r in results if r is not None), duration, trace.windows
+        )
+        for line in swarm_lines(swarm):
+            print(line, flush=True)
     if not ident["match"]:
         stop(writer, summary.to_dict(), "failed", "workload identity", IDENTITY_EXIT)
     if goodput and goodput["max_req_s"] is None:

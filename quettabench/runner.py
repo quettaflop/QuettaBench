@@ -77,6 +77,7 @@ def session_trace(profile, num_sessions, seed, system_tag="", **trace_kw):
             tag=system_tag,
             tool_choice=profile.tool_choice,
             chat_template_kwargs=profile.chat_template_kwargs,
+            windows=profile.windows or (),
             num_sessions=num_sessions,
             seed=seed,
             profile=profile,

@@ -626,6 +626,22 @@ class Sessions(unittest.TestCase):
         self.assertEqual(summary.sections["workload"]["turns_not_sent"], [{"session": 0, "turn": 1}])
         self.assertNotIn("turns_past_deadline", summary.sections["workload"])
 
+    def test_a_trace_with_windows_reports_the_swarm_clients_numbers(self):
+        trace = recorded_trace(4, 2)
+        trace.windows = ((0, 1), (0, 2))
+        with tempfile.TemporaryDirectory() as td:
+            summary, out = run(trace, TimedDriver(last_turn=1), ModeCfg(concurrency=2, warmup=0), results_dir=td)
+            written = json.loads((Path(td) / "run.json").read_text())["summary"]["swarm"]
+        swarm = summary.sections["swarm"]
+        self.assertEqual(written, json.loads(json.dumps(swarm)))
+        self.assertEqual(swarm["whole_run"]["requests"], 8)
+        self.assertEqual(
+            [(w["lo_s"], w["hi_s"], w["requests_started"]) for w in swarm["windows"]], [(0, 1, 8), (0, 2, 8)]
+        )
+        self.assertIn("Swarm whole run: 8 requests over", out)
+        self.assertIn("Swarm window [0, 1] s:", out)
+        self.assertNotIn("swarm", run(recorded_trace(4, 2), FakeDriver(), ModeCfg(concurrency=2, warmup=0))[0].sections)
+
     def test_agents_start_their_first_sessions_staggered_not_at_one_instant(self):
         # 8 agents start 10 ms apart; 256 would start 2.0 / 256 s apart, so all fit in 2 s.
         self.assertEqual(serve.first_start_stagger_s(8), 0.01)

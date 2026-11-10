@@ -1118,6 +1118,39 @@ class ServerParity(unittest.TestCase):
             )
 
 
+class MatchedDecode(unittest.TestCase):
+    def test_the_matched_flag_prints_the_swarm_clients_ratio(self):
+        def row(agent, n, decode_ms, out=5, sent_ms=1000.0):
+            itl = [decode_ms / (out - 1)] * (out - 1)
+            meta = {"agent": agent, "n": n}
+            return {
+                "success": True,
+                "sent_at_ms": sent_ms,
+                "ttft_ms": 50.0,
+                "itl_ms": itl,
+                "output_tokens": out,
+                "chunk_chars": [1] * out,
+                "request_metadata": meta,
+            }
+
+        ours = [row("a", 1, 100.0), row("a", 2, 200.0), row("b", 1, 100.0), row("b", 2, 100.0, sent_ms=400e3)]
+        theirs = [row("a", 1, 50.0), row("a", 2, 300.0), row("b", 1, 100.0, out=6), row("b", 2, 10.0)]
+        with tempfile.TemporaryDirectory() as td:
+            dirs = []
+            for name, rows in (("ours", ours), ("theirs", theirs)):
+                (Path(td) / name).mkdir()
+                (Path(td) / name / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+                dirs.append(str(Path(td) / name))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                compare.main([*dirs, "--matched"])
+        # b/1 differs in length and b/2 was sent after 300 s: a/1 at 0.5 and a/2 at 1.5 are matched.
+        self.assertEqual(
+            out.getvalue(),
+            "MATCHED 2 requests (sent before 300 s), decode-time ratio theirs/ours p10 0.500 median 1.000 p90 1.500\n",
+        )
+
+
 BASELINE = FIXTURES / "baseline_llama.json"
 
 

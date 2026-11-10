@@ -3,6 +3,8 @@
 import contextlib
 import io
 import json
+import random
+import statistics
 import tempfile
 import types
 import unittest
@@ -10,7 +12,7 @@ from array import array
 from pathlib import Path
 
 from quettabench.config.schema import Config, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
-from quettabench.metrics.results import RunWriter
+from quettabench.metrics.results import RunWriter, jsonl_row
 from quettabench.metrics.step_fit import fit, fit_run, ms_at_eval
 from quettabench.metrics.summary import (
     CACHE_DRIFT_LIMIT,
@@ -26,7 +28,9 @@ from quettabench.metrics.summary import (
     bin_widths,
     burst_recovery,
     chunk_shares,
+    content_span_s,
     first_error,
+    matched_decode_ratios,
     parse_prometheus,
     pcts,
     percentile,
@@ -38,6 +42,8 @@ from quettabench.metrics.summary import (
     steady_window,
     success_rate_gate,
     summarize_serve,
+    swarm_records,
+    swarm_windows,
     tokens_by_arrival,
     transient_gate,
     usage_gate,
@@ -90,6 +96,177 @@ class PercentileTest(unittest.TestCase):
     def test_unknown_method_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "unknown percentile method"):
             percentile([1.0], 50, "midpoint")
+
+
+def client_q(v, p):
+    """kimi_replay_swarm.py's and swarm_steady.py's percentile, copied."""
+    return sorted(v)[min(len(v) - 1, int(p * len(v)))] if v else float("nan")
+
+
+def client_steady(records, lo, hi):
+    """swarm_steady.py's loop over one run's results, copied line for line (recorded starts)."""
+    W = hi - lo
+    tok = 0.0
+    dec, ttft, n_in = [], [], 0
+    for r in records:
+        s = r["start"]
+        first = s + r["ttft"]
+        if lo <= first <= hi:
+            tok += 1
+        if r["out"] > 1 and r["decode_s"]:
+            a, b = first, first + r["decode_s"]
+            per = (r["out"] - 1) / (b - a)
+            tok += per * max(0.0, min(b, hi) - max(a, lo))
+        if lo <= s <= hi:
+            n_in += 1
+            ttft.append(r["ttft"])
+            if r["out"] > 1 and r["decode_s"]:
+                dec.append((r["out"] - 1) / r["decode_s"])
+    return tok / W, n_in, client_q(dec, 0.5), client_q(dec, 0.1), client_q(ttft, 0.5), client_q(ttft, 0.9)
+
+
+def client_match(A, B, before):
+    """swarm_match.py's ratios, copied line for line; A and B keyed by (agent, n)."""
+    ratios = []
+    for key, ra in A.items():
+        rb = B.get(key)
+        if rb is None or ra["out"] != rb["out"] or ra["out"] < 2:
+            continue
+        if ra["start"] >= before or rb["start"] >= before:
+            continue
+        if ra["decode_s"] <= 0 or rb["decode_s"] <= 0:
+            continue
+        ratios.append(rb["decode_s"] / ra["decode_s"])
+    ratios.sort()
+    q = lambda p: ratios[min(len(ratios) - 1, int(p * len(ratios)))]  # noqa: E731
+    return len(ratios), q(0.1), statistics.median(ratios), q(0.9)
+
+
+def random_records(seed, n=400):
+    rng = random.Random(seed)
+    out = []
+    for i in range(n):
+        tokens = rng.choice([1, 2, rng.randint(3, 4000)])
+        out.append(
+            {
+                "agent": f"agent-{i % 40}",
+                "n": i // 40,
+                "start": rng.uniform(0, 700),
+                "ttft": rng.uniform(0.05, 20),
+                "decode_s": None if tokens == 1 else rng.choice([0.0, rng.uniform(0.1, 120)]),
+                "e2e": 1.0,
+                "out": tokens,
+                "out_rec": tokens if rng.random() < 0.95 else tokens + 1,
+                "in": 30000,
+                "in_rec": 29000,
+                "cached": 20000,
+            }
+        )
+    return out
+
+
+class SwarmClientMetricsTest(unittest.TestCase):
+    """The recorded Kimi swarm client's numbers: the same values its scripts print, from the same records."""
+
+    def test_floor_rank_is_the_clients_percentile(self):
+        for n in (1, 2, 7, 10, 30, 101, 1441):
+            values = random.Random(n).sample(range(10 * n), n)
+            for p in (10, 50, 90):
+                with self.subTest(n=n, p=p):
+                    self.assertEqual(percentile(values, p, "floor_rank"), client_q(values, p / 100))
+
+    def test_windows_are_swarm_steadys_numbers(self):
+        for seed in range(5):
+            records = random_records(seed)
+            got = swarm_windows(records, 650.0, ((60, 300), (60, 600), (0, 700)))
+            for w in got["windows"]:
+                with self.subTest(seed=seed, window=(w["lo_s"], w["hi_s"])):
+                    want = client_steady(records, w["lo_s"], w["hi_s"])
+                    self.assertEqual(
+                        (
+                            w["reply_tok_s"],
+                            w["requests_started"],
+                            w["decode_tok_s"]["p50"],
+                            w["decode_tok_s"]["p10"],
+                            w["ttft_s"]["p50"],
+                            w["ttft_s"]["p90"],
+                        ),
+                        want,
+                    )
+
+    def test_a_window_counts_the_part_of_a_reply_inside_it(self):
+        # [10, 20] s: A's first token lands at 8 s and its 10 others over [8, 18] s, 8 of them inside; B's first at
+        # 13 s and 20 more over [13, 17] s; C's single token at 19 s. 1 + 8 + 20 + 1 tokens over 10 s.
+        rec = dict(e2e=1.0, out_rec=None, agent="a", n=0, **{"in": 1, "in_rec": None, "cached": 0})
+        records = [
+            {**rec, "start": 5.0, "ttft": 3.0, "decode_s": 10.0, "out": 11},
+            {**rec, "start": 12.0, "ttft": 1.0, "decode_s": 4.0, "out": 21},
+            {**rec, "start": 18.0, "ttft": 1.0, "decode_s": None, "out": 1},
+        ]
+        (w,) = swarm_windows(records, 30.0, ((10, 20),))["windows"]
+        self.assertAlmostEqual(w["reply_tok_s"], 3.0)
+        self.assertEqual((w["requests_started"], w["decode_tok_s"]["p50"], w["ttft_s"]["p50"]), (2, 5.0, 1.0))
+        whole = swarm_windows(records, 30.0, ())["whole_run"]
+        self.assertEqual((whole["requests"], whole["reply_tok_s"], whole["short_outputs"]), (3, 33 / 30.0, 3))
+
+    def test_matched_ratios_are_the_ones_swarm_match_prints(self):
+        a, b = random_records(1), random_records(1)
+        rng = random.Random(9)
+        for r in b:
+            r["decode_s"] = r["decode_s"] and r["decode_s"] * rng.uniform(0.7, 1.3)
+            r["start"] += rng.uniform(-30, 30)
+        clean = [r for r in a if r["decode_s"] is not None]
+        keys = {(r["agent"], r["n"]) for r in clean}
+        got = matched_decode_ratios(clean, [r for r in b if (r["agent"], r["n"]) in keys], 300.0)
+        want = client_match(
+            {(r["agent"], r["n"]): r for r in clean},
+            {(r["agent"], r["n"]): r for r in b if (r["agent"], r["n"]) in keys and r["decode_s"] is not None},
+            300.0,
+        )
+        self.assertEqual((got["matched"], got["p10"], got["median"], got["p90"]), want)
+        self.assertEqual(matched_decode_ratios(clean, [], 300.0), {"matched": 0, "before_s": 300.0})
+
+    def test_a_reply_is_timed_between_its_content_chunks(self):
+        # The role chunk (no characters) and the finish chunk are not the client's token events.
+        row = {"ttft_ms": 100.0, "itl_ms": [50.0, 10.0, 10.0, 30.0], "chunk_chars": [0, 4, 3, 5, 0]}
+        self.assertEqual(content_span_s(row), (0.15, 0.17))
+        self.assertEqual(content_span_s({**row, "chunk_chars": None}), (0.1, 0.2))
+        self.assertIsNone(content_span_s({"ttft_ms": None}))
+        self.assertIsNone(content_span_s({**row, "chunk_chars": [0] * 5}))
+
+    def test_records_come_from_request_rows(self):
+        r = RequestResult(
+            success=True,
+            ttft=0.1,
+            itl=array("d", [0.05, 0.01]),
+            e2el=0.16,
+            input_tokens=900,
+            output_tokens=3,
+            usage_reported=True,
+            server_cached_tokens=800,
+            stream_closed_s=0.2,
+            sent_perf_s=12.0,
+            chunk_chars=array("q", [0, 2, 1]),
+        )
+        request = types.SimpleNamespace(
+            max_tokens=3, metadata={"agent": "agent-7", "n": 12, "planned_total_context_tokens": 1000}, messages=[]
+        )
+        annotate_request_observability(
+            r,
+            request_index=0,
+            request=request,
+            scheduled_at_s=None,
+            dispatch_started_at_s=2.0,
+            semaphore_acquired_at_s=2.0,
+            completed_at_s=2.2,
+            run_start=10.0,
+        )
+        (rec,) = swarm_records([jsonl_row(r), {"success": False}])
+        self.assertEqual((rec["agent"], rec["n"], rec["start"], rec["out"], rec["out_rec"]), ("agent-7", 12, 2.0, 3, 3))
+        self.assertAlmostEqual(rec["ttft"], 0.15)
+        self.assertAlmostEqual(rec["decode_s"], 0.01)
+        self.assertAlmostEqual(rec["e2e"], 0.2)
+        self.assertEqual((rec["in"], rec["in_rec"], rec["cached"]), (900, 1000, 800))
 
 
 class ServeSummaryTest(unittest.TestCase):

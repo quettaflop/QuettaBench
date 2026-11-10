@@ -353,7 +353,8 @@ def _inflight_halves(results) -> tuple[float, float]:
     return mean_over(t0, tm), mean_over(tm, t1)
 
 
-PERCENTILE_METHODS = ("nearest", "linear")
+# floor_rank is the recorded Kimi swarm client's rule: the int(p / 100 * n)-th value counting from 0.
+PERCENTILE_METHODS = ("nearest", "linear", "floor_rank")
 
 
 def percentile(values, p: float, method: str) -> float:
@@ -362,10 +363,11 @@ def percentile(values, p: float, method: str) -> float:
         raise ValueError(f"unknown percentile method {method!r}; expected one of {PERCENTILE_METHODS}")
     sorted_data = sorted(values)
     n = len(sorted_data)
-    if method == "nearest":
+    if method in ("nearest", "floor_rank"):
         if not n:
-            raise ValueError("nearest-rank percentile of no values")
-        return sorted_data[min(n - 1, max(0, math.ceil(p * n / 100) - 1))]
+            raise ValueError(f"{'nearest-rank' if method == 'nearest' else method} percentile of no values")
+        rank = math.ceil(p * n / 100) - 1 if method == "nearest" else int(p / 100 * n)
+        return sorted_data[min(n - 1, max(0, rank))]
     if not n:
         return 0.0
     idx = (p / 100) * (n - 1)
@@ -375,6 +377,129 @@ def percentile(values, p: float, method: str) -> float:
         return sorted_data[-1]
     frac = idx - lo
     return sorted_data[lo] * (1 - frac) + sorted_data[hi] * frac
+
+
+def content_span_s(row) -> tuple[float, float] | None:
+    """(first, last) token event whose delta carried characters, in seconds from the send, from a requests.jsonl row:
+    the recorded Kimi swarm client timed a reply from its first to its last chunk with content, reasoning or a tool
+    call, so an empty role or finish chunk is not in it. Every event counts when the row has no chunk_chars; None
+    without a first chunk."""
+    if row.get("ttft_ms") is None:
+        return None
+    times = [row["ttft_ms"]]
+    for gap in row.get("itl_ms") or ():
+        times.append(times[-1] + gap)
+    chars = row.get("chunk_chars")
+    content = [t for t, c in zip(times, chars) if c > 0] if chars and len(chars) == len(times) else times
+    return (content[0] / 1000, content[-1] / 1000) if content else None
+
+
+def swarm_records(rows) -> list:
+    """The recorded Kimi swarm client's per-request record (kimi_replay_swarm.py's results) for each successful row:
+    agent and n from the request's metadata, start on the run clock, ttft and decode_s between content chunks, e2e
+    to the stream's close, and the served and recorded token counts."""
+    out = []
+    for row in rows:
+        if not row.get("success") or row.get("sent_at_ms") is None:
+            continue
+        meta = row.get("request_metadata") or {}
+        span = content_span_s(row)
+        start = row["sent_at_ms"] / 1000
+        closed = row.get("stream_closed_ms")
+        e2e = (closed / 1000 - start) if closed is not None else (row.get("e2el_ms") or 0) / 1000
+        out.append(
+            {
+                "agent": meta.get("agent", row.get("session_id")),
+                "n": meta.get("n", row.get("turn_index")),
+                "start": start,
+                "ttft": span[0] if span else e2e,
+                "decode_s": span[1] - span[0] if span else None,
+                "e2e": e2e,
+                "out": row.get("output_tokens") or 0,
+                "out_rec": row.get("max_tokens_requested"),
+                "in": row.get("input_tokens") or 0,
+                "in_rec": meta.get("planned_total_context_tokens"),
+                "cached": row.get("server_cached_tokens") or 0,
+            }
+        )
+    return out
+
+
+def _floor_ranks(values, ps) -> dict:
+    return {f"p{p}": percentile(values, p, "floor_rank") if values else None for p in ps}
+
+
+def swarm_windows(records, wall_s, windows) -> dict:
+    """The recorded Kimi swarm client's numbers (kimi_replay_swarm.py's line and swarm_steady.py's windows), from
+    swarm_records. Per window [lo, hi] s of the run: reply tok/s counts each request's first token where it arrived
+    and spreads the rest evenly over its decode span, so a request straddling an edge counts in part; per-request
+    decode tok/s ((out - 1) / decode_s) and TTFT over the requests sent inside it. Percentiles by floor_rank, the
+    client's rule. whole_run covers every request over the wall time, ramp and drain included."""
+    decode = [(r["out"] - 1) / r["decode_s"] for r in records if r["out"] > 1 and r["decode_s"]]
+    fidelity = [abs(r["in"] - r["in_rec"]) / r["in_rec"] for r in records if r["in_rec"]]
+    served_in = sum(r["in"] for r in records)
+    whole = {
+        "requests": len(records),
+        "wall_s": wall_s,
+        "reply_tok_s": sum(r["out"] for r in records) / wall_s if wall_s else None,
+        "ttft_s": _floor_ranks([r["ttft"] for r in records], (50, 90)),
+        "decode_tok_s": _floor_ranks(decode, (50, 10)),
+        "short_outputs": sum(1 for r in records if r["out"] != r["out_rec"]),
+        "cached_share": sum(r["cached"] for r in records) / served_in if served_in else None,
+        "prompt_tokens_off_recorded": _floor_ranks(fidelity, (50, 90)),
+    }
+    out = []
+    for lo, hi in windows:
+        tokens, ttft, dec = 0.0, [], []
+        for r in records:
+            first = r["start"] + r["ttft"]
+            if lo <= first <= hi:
+                tokens += 1
+            if r["out"] > 1 and r["decode_s"]:
+                # The rate over the span as the client computed it, end - first, to its last bit.
+                end = first + r["decode_s"]
+                tokens += (r["out"] - 1) / (end - first) * max(0.0, min(end, hi) - max(first, lo))
+            if lo <= r["start"] <= hi:
+                ttft.append(r["ttft"])
+                if r["out"] > 1 and r["decode_s"]:
+                    dec.append((r["out"] - 1) / r["decode_s"])
+        out.append(
+            {
+                "lo_s": lo,
+                "hi_s": hi,
+                "reply_tok_s": tokens / (hi - lo),
+                "requests_started": len(ttft),
+                "decode_tok_s": _floor_ranks(dec, (50, 10)),
+                "ttft_s": _floor_ranks(ttft, (50, 90)),
+            }
+        )
+    return {"whole_run": whole, "windows": out, "percentile_method": "floor_rank"}
+
+
+def matched_decode_ratios(a, b, before_s=300.0) -> dict:
+    """swarm_match.py's comparison of two runs' swarm_records: requests matched by (agent, n) with the same output
+    length of at least 2 tokens, both sent before before_s, and each one's decode time B over A; under 1, B decoded
+    that request faster. p10 and p90 by floor_rank, the median interpolated (statistics.median)."""
+    by_key = {(r["agent"], r["n"]): r for r in b}
+    ratios = []
+    for ra in a:
+        rb = by_key.get((ra["agent"], ra["n"]))
+        if rb is None or ra["out"] != rb["out"] or ra["out"] < 2:
+            continue
+        if ra["start"] >= before_s or rb["start"] >= before_s:
+            continue
+        if not ra["decode_s"] or not rb["decode_s"] or ra["decode_s"] <= 0 or rb["decode_s"] <= 0:
+            continue
+        ratios.append(rb["decode_s"] / ra["decode_s"])
+    if not ratios:
+        return {"matched": 0, "before_s": before_s}
+    return {
+        "matched": len(ratios),
+        "before_s": before_s,
+        "p10": percentile(ratios, 10, "floor_rank"),
+        "median": percentile(ratios, 50, "linear"),
+        "p90": percentile(ratios, 90, "floor_rank"),
+    }
 
 
 def pcts(values, method: str) -> dict:

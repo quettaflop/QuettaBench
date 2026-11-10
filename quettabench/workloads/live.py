@@ -364,6 +364,8 @@ class WorkloadProfile:
     # Sent with every request that carries tools / with every request, as they are.
     tool_choice: str | None = None
     chat_template_kwargs: dict | None = None
+    # [lo, hi] s windows of the run the recorded Kimi swarm client's numbers are reported in (sections.swarm).
+    windows: list | None = None
 
     @property
     def recorded_lengths(self) -> bool:

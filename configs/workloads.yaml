@@ -131,3 +131,4 @@ kimi-swarm-dsv41-chat:
   file_sha256: 4da7b732fc14cebf44963a71f5cd33f96d740d4b54d9e400497f17607ce51dfe
   tool_choice: 'none'
   chat_template_kwargs: {thinking: false}
+  windows: [[60, 300], [60, 600]]

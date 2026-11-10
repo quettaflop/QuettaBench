@@ -16,6 +16,7 @@ import yaml
 
 from quettabench.config import env_map
 from quettabench.config.schema import serving_style_compatible
+from quettabench.metrics.summary import matched_decode_ratios, swarm_records
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIGS = REPO / "configs"
@@ -269,6 +270,17 @@ def read_rows(results_dir):
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def matched_line(ours, theirs, before_s) -> str:
+    """swarm_match.py's line: requests matched by agent and request index, decode time theirs over ours."""
+    m = matched_decode_ratios(ours, theirs, before_s)
+    if not m["matched"]:
+        return "MATCHED none"
+    return (
+        f"MATCHED {m['matched']} requests (sent before {before_s:g} s), decode-time ratio theirs/ours "
+        f"p10 {m['p10']:.3f} median {m['median']:.3f} p90 {m['p90']:.3f}"
+    )
 
 
 def not_comparable(run) -> str | None:
@@ -861,6 +873,12 @@ def main(argv=None):
     ap.add_argument(
         "--servers", action="store_true", help="only check that two run dirs measured the same server; exit 1 if not"
     )
+    ap.add_argument(
+        "--matched",
+        action="store_true",
+        help="only print the recorded Kimi swarm client's matched per-request decode-time ratio, theirs over ours",
+    )
+    ap.add_argument("--before", type=float, default=300.0, help="--matched: both sends before this many seconds")
     args = ap.parse_args(argv)
     for path in (args.ours, args.theirs, *args.floor):
         if not Path(path).exists():
@@ -873,6 +891,13 @@ def main(argv=None):
         diff = server_parity(*(json.loads((Path(p) / "run.json").read_text()) for p in (args.ours, args.theirs)))
         print("".join(f"SERVER DIFF {d}\n" for d in diff) or "SERVER PARITY same server\n", end="")
         sys.exit(1 if diff else 0)
+    if args.matched:
+        if args.floor or args.json or args.servers:
+            ap.error("--matched takes no --floor, --json or --servers: it only prints the matched decode ratio")
+        if not (Path(args.ours).is_dir() and Path(args.theirs).is_dir()):
+            ap.error("--matched compares two run dirs")
+        print(matched_line(swarm_records(read_rows(args.ours)), swarm_records(read_rows(args.theirs)), args.before))
+        return
     if args.floor and not all(Path(p).is_dir() for p in (args.ours, args.theirs, *args.floor)):
         ap.error("--floor compares logits runs: ours, theirs and every floor must be run dirs")
 

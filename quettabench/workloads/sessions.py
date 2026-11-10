@@ -32,6 +32,8 @@ class SessionTrace(RealTrace):
 
     pacing = TurnPacing()
     replies: Mapping = MappingProxyType({})
+    # [lo, hi] s windows for the recorded Kimi swarm client's numbers (sections.swarm); none for other traces.
+    windows: tuple = ()
 
     def sessions(self):
         groups: dict[object, list[Request]] = {}
@@ -376,7 +378,15 @@ class KimiSwarmTrace(LoadedSessionTrace):
     recorded one."""
 
     def __init__(
-        self, path, max_turns=100, tag="", tool_choice=None, chat_template_kwargs=None, num_sessions=None, **trace_kw
+        self,
+        path,
+        max_turns=100,
+        tag="",
+        tool_choice=None,
+        chat_template_kwargs=None,
+        windows=(),
+        num_sessions=None,
+        **trace_kw,
     ):
         with open(path) as f:
             agents = [a for a in json.load(f)["agents"] if a["agent"] != "main"]
@@ -405,7 +415,7 @@ class KimiSwarmTrace(LoadedSessionTrace):
                 )
             if turns:
                 sessions.append(MultiTurnSession(len(sessions), turns))
-        self.agents, self.tag = len(agents), tag
+        self.agents, self.tag, self.windows = len(agents), tag, tuple(tuple(w) for w in windows)
         super().__init__(sessions, path, "kimi-swarm", num_sessions=num_sessions, ordered=True, **trace_kw)
 
     def source_meta(self):
