@@ -6,6 +6,8 @@ The README has the short version. This file is the reference: what each field me
 
 `hardware.launcher: attach` measures the server already answering on `engine.port`. qbench checks it is healthy and serves the model, sending the server's own key (`engine.extra.vllm.api_key`) on those calls as it does on every request, then starts and stops nothing, so qbench and another harness can measure the same server back to back. `engine.json` records what the server serves, its `/version`, and the launch spec qbench would have used; the server's real argv and environment are the operator's to record.
 
+`engine.name: quettaserve` serve runs only attach: qbench never starts QuettaServe's api, whose operator starts it with its secondaries. The api answers health on `/internal/health` and lists no models, so attach checks health alone, and requests name `engine.extra.served_model_name`. A grid still runs the QuettaServe bench.
+
 ## Trace files
 
 - Each turn's prompt is the session's whole context so far, with the `prompt_tokens` and `osl_tokens` the serving engine reported when the session was recorded. A turn without the counts refuses the file; nothing is estimated.

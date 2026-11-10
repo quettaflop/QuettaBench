@@ -62,11 +62,13 @@ class EngineAdapter(ABC):
     supports: frozenset = frozenset()
     benchmarked = True  # False: a scoring side only (reference), not an engine.
 
-    def refuse_unsupported(self, cfg):
+    def refuse_unsupported(self, cfg, supports=None):
+        """supports defaults to the adapter's own; an adapter with two kinds of run passes the one at hand."""
+        supports = self.supports if supports is None else supports
         defaults = EngineCfg()
         for f in fields(EngineCfg):
             value = getattr(cfg.engine, f.name)
-            if f.name in FACTS or f.name in self.supports or value == getattr(defaults, f.name):
+            if f.name in FACTS or f.name in supports or value == getattr(defaults, f.name):
                 continue
             path = f"engine.{f.name}"
             asked = [

@@ -12,12 +12,13 @@ from unittest import mock
 
 from quettabench import cli
 from quettabench.config import loader
-from quettabench.config.schema import ConfigError
+from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.engines import base, launcher, quettaserve, vllm as vllm_adapter
 from quettabench.engines.drivers import HttpDriver, InProcessDriver
 from quettabench.profiling import engine_side
 from quettabench.workloads.base import Request
 from quettabench.workloads.grid import GridTrace
+from quettabench.workloads.sessions import SessionTrace
 from tests.golden._harness import ENV_OVERRIDE, FIXTURES, REPO
 
 
@@ -305,6 +306,51 @@ class GridDriver(unittest.TestCase):
                 "none": "http://127.0.0.1:8000/v1/completions",
             },
         )
+
+
+def api_cfg(launcher_kind="attach", origins=None, **engine):
+    engine = {"name": "quettaserve", "port": 3712, "extra": {"served_model_name": "deepseek-v4.1-flash"}, **engine}
+    return Config(
+        engine=EngineCfg(**engine),
+        workload=WorkloadCfg(kind="sessions"),
+        mode=ModeCfg(timeout=7200),
+        hardware=HardwareCfg(launcher=launcher_kind),
+        origins=origins or {},
+    )
+
+
+class QuettaServeApi(unittest.TestCase):
+    """A serve run attaches to the api the operator started; a grid still runs the bench."""
+
+    def test_a_serve_run_attaches_to_the_api_on_its_health_path(self):
+        adapter = quettaserve.ADAPTER
+        cfg = api_cfg(prefix_caching=True, origins={"engine.prefix_caching": "profile", "engine.port": "run"})
+        self.assertTrue(adapter.needs_server(cfg))
+        spec = adapter.translate(cfg)
+        self.assertEqual((spec.health_path, spec.port, spec.served_name), ("/internal/health", 3712, ""))
+        self.assertEqual((spec.server_argv, spec.bench_argv, spec.timeout_s), ((), (), 7200))
+        handle = launcher.Attached(Path("r"), "http://127.0.0.1:3712")
+        trace = SessionTrace(
+            [Request([], 0, messages=[{"role": "user", "content": "x"}], session_id=0, turn=0)], "t", "t"
+        )
+        driver = adapter.driver(spec, handle, trace)
+        self.assertIsInstance(driver, HttpDriver)
+        self.assertEqual(
+            (driver.url, driver.model, driver.backend_name, driver.timeout),
+            ("http://127.0.0.1:3712/v1/chat/completions", "deepseek-v4.1-flash", "quettaserve", 7200),
+        )
+
+    def test_qbench_never_starts_the_api(self):
+        with self.assertRaisesRegex(ConfigError, "set hardware.launcher=attach"):
+            quettaserve.ADAPTER.translate(api_cfg("local"))
+
+    def test_an_attached_run_refuses_fields_it_cannot_set(self):
+        with self.assertRaisesRegex(base.UnsupportedField, "gpu_util=0.5"):
+            quettaserve.ADAPTER.translate(api_cfg(gpu_util=0.5, origins={"engine.gpu_util": "run"}))
+
+    def test_a_grid_still_runs_the_bench(self):
+        (cfg,) = loader.load(RUNS / "deepseek.yaml", ["allow_unverified=true", "engine.name=quettaserve", *DS], env={})
+        self.assertFalse(quettaserve.ADAPTER.needs_server(cfg))
 
 
 def quettaserve_spec(name, cell, link="nvlink", sets=()):

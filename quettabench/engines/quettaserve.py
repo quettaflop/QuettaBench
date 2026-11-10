@@ -1,4 +1,4 @@
-"""QuettaServe adapter: one cargo bench run per grid cell; the engine cannot listen yet."""
+"""QuettaServe adapter: one cargo bench run per grid cell; a serve run measures the api already listening."""
 
 from pathlib import Path
 
@@ -10,7 +10,8 @@ from quettabench.engines.base import (
     nsys_argv,
     register,
 )
-from quettabench.engines.drivers import BenchDriver
+from quettabench.engines.drivers import BenchDriver, HttpDriver
+from quettabench.engines.vllm import chat_requests
 
 OK_BY_TEST = {
     "decode_loop": r"^LOOP ",
@@ -47,12 +48,39 @@ FAMILY_RULES = {
 }
 
 
+# A serve run attaches to the api its operator started (with its secondaries, one per GPU): these fields describe that
+# server or name the requests' model, and none of them launches anything.
+ATTACH_FIELDS = frozenset({"model", "port", "prefix_caching", "max_model_len", "extra"})
+API_HEALTH = "/internal/health"
+
+
 class QuettaServeAdapter(EngineAdapter):
     name = "quettaserve"
     # max_model_len has no bench flag; the grid loop reads it to SKIP cells past it.
     supports = frozenset({"model", "tp", "extra", "instrumentation", "layers", "max_model_len"})
 
+    def attach_spec(self, cfg):
+        """The api answers health on /internal/health and lists no models, so attach checks health alone; requests
+        name engine.extra.served_model_name, else the model's name."""
+        if cfg.hardware.launcher != "attach":
+            raise ConfigError(
+                "quettaserve: a serve run measures the api already listening on engine.port; qbench does not start "
+                "it, so set hardware.launcher=attach"
+            )
+        self.refuse_unsupported(cfg, ATTACH_FIELDS)
+        engine = cfg.engine
+        name = engine.extra.get("served_model_name") or engine.model_name or engine.model or ""
+        return LaunchSpec(
+            adapter=self.name,
+            health_path=API_HEALTH,
+            port=engine.port,
+            engine_kwargs={"served_model_name": str(name)},
+            timeout_s=cfg.mode.timeout,
+        )
+
     def translate(self, cfg, run_dir=None, cell=None):
+        if cfg.mode.grid is None:
+            return self.attach_spec(cfg)
         self.refuse_unsupported(cfg)
         engine, hw = cfg.engine, cfg.hardware
         bench = engine.extra.get("quettaserve")
@@ -119,10 +147,21 @@ class QuettaServeAdapter(EngineAdapter):
         )
 
     def needs_server(self, cfg):
-        return False
+        """A grid runs the bench, which is its own engine; a serve run needs the api (attached, never started)."""
+        return cfg.mode.grid is None
 
     def driver(self, spec, handle, trace=None):
-        return BenchDriver(Path(handle.results_dir) / "bench.log", spec.cells)
+        if getattr(handle, "endpoint", None) is None:
+            return BenchDriver(Path(handle.results_dir) / "bench.log", spec.cells)
+        path = "/v1/chat/completions" if chat_requests(trace) else "/v1/completions"
+        return HttpDriver(
+            "chat" if chat_requests(trace) else "completions",
+            backend_name=self.name,
+            url=handle.endpoint + path,
+            model=spec.engine_kwargs["served_model_name"],
+            timeout=spec.timeout_s,
+            accelerator=getattr(handle, "backend", "cuda"),
+        )
 
 
 ADAPTER = register(QuettaServeAdapter())
