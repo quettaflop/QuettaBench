@@ -33,6 +33,11 @@ The README has the short version. This file is the reference: what each field me
 - `plan_hash` covers the sample, the seed and the play rule (`sections.plays.play_rule`), not how many plays started.
 - Results are comparable only at the same sample, seed, duration and agent count. `compare` checks the sample and seed through `plan_hash` and the window's workload mix; the duration and agent count it does not check, so the run names carry them. A trace that fills its replies from the engine (ShareGPT) cannot be recycled.
 
+## Agent pool (`mode.stop_sending_s`)
+
+- The recorded Kimi swarm client's schedule (QuettaServe `helper/kimi_replay_swarm.py`): every agent starts at once, with no stagger, and takes the next session in file order, not a shuffle; it plays the session's turns back to back and then takes the next. No turn is sent after `stop_sending_s` (an agent checks before each turn and before taking a session); turns in flight finish.
+- Turns the deadline left unsent are counted in `workload.turns_past_deadline` and are neither failures nor identity mismatches. A failed turn still ends its session (`turns_not_sent`, kind `not_sent`), and the agent takes the next session.
+
 ## The steady window (`sections.steady`)
 
 - Opens when every agent has finished its own first session (the dispatcher records which agent played each session; the first C admissions are not that, since a fast agent can play again before the last agent has started), so the synchronized cold-cache first sessions stay out. Closes at the deadline for a recycled run, else at the first session finish after the last admission. A completion at the opening itself was a cold first play and is not counted.

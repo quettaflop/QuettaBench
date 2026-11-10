@@ -148,6 +148,9 @@ class ModeCfg:
     output_pin: str = "ignore_eos"
     # Recycled replay: the agents draw the sample in a cycle for this long, each play salted; 0 plays each once.
     duration_s: float = 0.0
+    # Closed-loop sessions as the recorded Kimi swarm client ran them: every agent starts at once and takes the
+    # next session in file order, and no turn is sent after this many seconds (turns in flight finish); 0 is off.
+    stop_sending_s: float = 0.0
     timeout: int = 120
     min_success_rate: float = 0.75
     reset_prefix_cache: bool = False  # POST the engine's prefix-cache reset after warmup

@@ -585,6 +585,47 @@ class Sessions(unittest.TestCase):
         self.assertIn("Recycled replay: 5 sessions in a cycle, 4 agents for 0.08 s", out)
         self.assertIsNone(plays["plays_by_stratum"])
 
+    def test_an_agent_pool_takes_sessions_in_file_order_and_sends_nothing_past_its_deadline(self):
+        class Stamping(TimedDriver):
+            """Keeps each send's session, turn and run-clock offset."""
+
+            def __init__(self, last_turn):
+                super().__init__(last_turn)
+                self.sends: list = []
+                self.t0 = time.perf_counter()
+
+            async def send(self, request, **kw):
+                self.sends.append((request.session_id, request.turn, time.perf_counter() - self.t0))
+                return await super().send(request, **kw)
+
+        # 6 sessions of 4 turns, 5 ms a turn, 2 agents and a 32 ms deadline: about 7 turns per agent go out.
+        driver = Stamping(last_turn=3)
+        summary, out = run(recorded_trace(6, 4), driver, ModeCfg(concurrency=2, warmup=0, stop_sending_s=0.032))
+        firsts = [sid for sid, turn, _ in driver.sends if turn == 0]
+        self.assertEqual(firsts, sorted(firsts))  # sessions are taken in file order, not shuffled
+        self.assertEqual(firsts[:2], [0, 1])  # both agents start at once
+        self.assertLess(driver.sends[1][2] - driver.sends[0][2], 0.005)
+        # Nothing is sent after the deadline; the first send is at the run's start.
+        self.assertLess(max(t for _, _, t in driver.sends) - driver.sends[0][2], 0.032 + 0.004)
+        self.assertLess(len(driver.sends), 24)
+        workload = summary.sections["workload"]
+        self.assertTrue(workload["match"], workload)
+        self.assertEqual((workload["n"], workload["turns_past_deadline"]), (len(driver.sends), 24 - len(driver.sends)))
+        self.assertNotIn("turns_not_sent", workload)
+        self.assertEqual(summary.core.failed_requests, 0)
+        self.assertIn("Agent pool: 6 sessions in file order, 2 agents starting at once", out)
+
+    def test_an_agent_pool_ends_a_session_at_a_failed_turn_and_moves_on(self):
+        driver = FakeDriver(fail=lambda r: (r.session_id, r.turn) == (0, 0))
+        summary, _ = run(
+            recorded_trace(3, 2), driver, ModeCfg(concurrency=1, warmup=0, stop_sending_s=60, min_success_rate=0.0)
+        )
+        self.assertEqual(
+            [(r.session_id, r.turn_index) for r in summary.rows if r.success], [(1, 0), (2, 0), (1, 1), (2, 1)]
+        )
+        self.assertEqual(summary.sections["workload"]["turns_not_sent"], [{"session": 0, "turn": 1}])
+        self.assertNotIn("turns_past_deadline", summary.sections["workload"])
+
     def test_agents_start_their_first_sessions_staggered_not_at_one_instant(self):
         # 8 agents start 10 ms apart; 256 would start 2.0 / 256 s apart, so all fit in 2 s.
         self.assertEqual(serve.first_start_stagger_s(8), 0.01)

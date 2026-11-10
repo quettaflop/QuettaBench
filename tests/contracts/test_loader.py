@@ -163,6 +163,13 @@ class LoaderRules(unittest.TestCase):
         # A profile without recorded lengths keeps the default.
         self.assertFalse(self.one(overrides=["workload.source=mooncake-trace"]).mode.exact_output_length)
 
+    def test_a_send_deadline_takes_closed_loop_sessions_played_once(self):
+        sessions = ["workload.kind=sessions", "mode.stop_sending_s=600"]
+        self.assertEqual(self.one(overrides=sessions).mode.stop_sending_s, 600)
+        for extra in (["mode.duration_s=60"], ["workload.pacing=interleaved"], []):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ConfigError, "mode.stop_sending_s runs closed-loop"):
+                self.load(overrides=(sessions if extra else sessions[1:]) + extra)
+
     def test_an_output_pin_without_exact_output_length_is_refused(self):
         with self.assertRaisesRegex(ConfigError, "set mode.exact_output_length=true"):
             self.load(overrides=["mode.output_pin=min_tokens"])

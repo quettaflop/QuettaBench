@@ -793,6 +793,13 @@ def turns_not_sent(planned, executed, pairs) -> list:
     return [k for k in planned if k not in executed and k[0] in failed_at and k[1] > failed_at[k[0]]]
 
 
+def turns_past_deadline(planned, executed, not_sent) -> list:
+    """Under mode.stop_sending_s, the planned keys left unsent by the deadline: every unsent key a failed turn did
+    not leave unsent."""
+    failed = set(not_sent)
+    return [k for k in planned if k not in executed and k not in failed]
+
+
 def key_row(key) -> dict:
     """Row fields naming a plan key, for the identity report."""
     return {"session": key[0], "turn": key[1]} if isinstance(key, tuple) else {"request": key}
@@ -806,11 +813,12 @@ def digests_hash(digests) -> str:
     return h.hexdigest()[:16]
 
 
-def identity(plan, executed, planned, not_sent=()) -> dict:
+def identity(plan, executed, planned, not_sent=(), past_deadline=()) -> dict:
     """Checks every request as it was sent (executed: its digest at dispatch) against the plan frozen before the
-    run. Turns a failed turn left unsent (not_sent) are listed, not mismatches; a request that differs, was not
-    planned or was never sent fails the check, and the first one is named. plan_hash is the hash runs compare on."""
-    skipped = set(not_sent)
+    run. Turns a failed turn left unsent (not_sent) are listed and turns mode.stop_sending_s left unsent
+    (past_deadline) counted, not mismatches; a request that differs, was not planned or was never sent fails the
+    check, and the first one is named. plan_hash is the hash runs compare on."""
+    skipped = set(not_sent) | set(past_deadline)
     mismatch = None
     for key, digest in executed.items():
         want = plan.digest(key)
@@ -832,6 +840,8 @@ def identity(plan, executed, planned, not_sent=()) -> dict:
         out["first_mismatch"] = mismatch
     if not_sent:
         out["turns_not_sent"] = [key_row(k) for k in not_sent]
+    if past_deadline:
+        out["turns_past_deadline"] = len(past_deadline)
     return out
 
 
@@ -889,6 +899,7 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
         planned_turns = None
     planned = plan.planned_keys(measured.executed)
     not_sent = turns_not_sent(planned, measured.executed, pairs) if multi else []
+    past_deadline = turns_past_deadline(planned, measured.executed, not_sent) if mode.stop_sending_s else []
     writer.fill_rows("planned_digest", planned_digests(plan, pairs, multi))
 
     core = aggregate(
@@ -934,7 +945,7 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     enforce(success_rate_gate(core, mode.min_success_rate, len(not_sent)), writer, summary)
     enforce(usage_gate(core, mode.allow_missing_usage), writer, summary)
 
-    ident = summary.sections["workload"] = identity(plan, measured.executed, planned, not_sent)
+    ident = summary.sections["workload"] = identity(plan, measured.executed, planned, not_sent, past_deadline)
     if plays:
         stratum_of = getattr(trace, "stratum_of", None)
         summary.sections["plays"] = {
@@ -1302,6 +1313,8 @@ class SessionDispatcher:
         self.start = time.perf_counter()
         if self.mode.duration_s > 0:
             await self._recycled()
+        elif self.mode.stop_sending_s > 0:
+            await self._pool()
         elif self.open_loop:
             await self._open()
         elif self.pacing.pacing == "per-session":
@@ -1406,11 +1419,14 @@ class SessionDispatcher:
                 f"recorded={'on' if p.use_recorded_waits else 'off'}"
             )
 
-    async def _turns(self, turns, index_of, arrive_at_s=None):
-        """One agent playing a session: its turns in order, each after the recorded wait; a failed turn ends the play."""
+    async def _turns(self, turns, index_of, arrive_at_s=None, stop_at_s=None):
+        """One agent playing a session: its turns in order, each after the recorded wait; a failed turn ends the play,
+        and so does stop_at_s, after which no turn is sent."""
         last = len(turns) - 1
         result = None
         for request in turns:
+            if stop_at_s is not None and time.perf_counter() - self.start > stop_at_s:
+                break
             result = await self._dispatch(request, index_of(request), arrive_at_s if request.turn == 0 else None)
             self._record(request, result)
             if not result.success:
@@ -1484,6 +1500,39 @@ class SessionDispatcher:
                 self.free_agents.append(agent)
 
         await asyncio.gather(*[session(s, k) for k, s in enumerate(self.sessions)])
+        results = [r for v in self.by_turn.values() for r in v]
+        if results and not any(r is not None and r.success for r in results):
+            raise RunAborted(f"ABORT: All {len(results)} requests failed. First error: {first_error(results)}")
+
+    async def _pool(self):
+        """The recorded Kimi swarm client's schedule: C agents start at once, each takes the next session in file
+        order and plays its turns back to back, and none sends a turn after mode.stop_sending_s; the turns in flight
+        then finish. A failed turn ends its session and the agent takes the next one."""
+        if self.open_loop or self.pacing.pacing != "per-session":
+            raise ConfigError("mode.stop_sending_s needs closed-loop, per-session pacing")
+        stop_at, queue = self.mode.stop_sending_s, iter(self.sessions)
+        index = {(r.session_id, r.turn): i for i, r in enumerate(r for s in self.sessions for r in s)}
+        print(
+            f"  Agent pool: {len(self.sessions)} sessions in file order, {self.mode.concurrency} agents starting at "
+            f"once; an agent plays a session's turns back to back, and no turn is sent after {stop_at:g} s"
+        )
+        self._print_waits()
+
+        def elapsed():
+            return time.perf_counter() - self.start
+
+        async def agent(a):
+            while elapsed() <= stop_at:
+                turns = next(queue, None)
+                if turns is None:
+                    return
+                sid, admitted = turns[0].session_id, elapsed()
+                await self._turns(turns, lambda r: index[(r.session_id, r.turn)], stop_at_s=stop_at)
+                if sid in self.last_done:
+                    self.session_times[sid] = (admitted, admitted, self.last_done[sid])
+                    self.agent_of[sid] = a
+
+        await asyncio.gather(*(agent(a) for a in range(self.mode.concurrency)))
         results = [r for v in self.by_turn.values() for r in v]
         if results and not any(r is not None and r.success for r in results):
             raise RunAborted(f"ABORT: All {len(results)} requests failed. First error: {first_error(results)}")

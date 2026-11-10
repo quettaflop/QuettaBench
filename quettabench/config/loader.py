@@ -62,6 +62,7 @@ RANGES = {
     "mode.min_success_rate": (0.0, 1.0),
     "workload.tool_wait_ms": (0.0, None),
     "workload.human_wait_ms": (0.0, None),
+    "mode.stop_sending_s": (0.0, None),
 }
 
 
@@ -346,6 +347,16 @@ def _validate(values, origins, allow_unverified, where):
                 f"{where}: mode.timeout={values['mode.timeout']} s cannot cover {source}'s {osl}-token turns at "
                 f"{SLOWEST_TOKEN_S * 1000:g} ms a token ({osl * SLOWEST_TOKEN_S:.0f} s); a cut turn ends its session"
             )
+    if values["mode.stop_sending_s"] and (
+        values["workload.kind"] != "sessions"
+        or values["mode.load"] != "closed"
+        or values["workload.pacing"] != "per-session"
+        or values["mode.duration_s"]
+    ):
+        raise ConfigError(
+            f"{where}: mode.stop_sending_s runs closed-loop, per-session sessions played once; "
+            "it takes workload.kind=sessions, mode.load=closed, workload.pacing=per-session and no mode.duration_s"
+        )
     if values["mode.output_pin"] != "ignore_eos" and not values["mode.exact_output_length"]:
         raise ConfigError(
             f"{where}: mode.output_pin={values['mode.output_pin']} says how mode.exact_output_length pins a reply; "
