@@ -163,6 +163,12 @@ class LoaderRules(unittest.TestCase):
         # A profile without recorded lengths keeps the default.
         self.assertFalse(self.one(overrides=["workload.source=mooncake-trace"]).mode.exact_output_length)
 
+    def test_an_output_pin_without_exact_output_length_is_refused(self):
+        with self.assertRaisesRegex(ConfigError, "set mode.exact_output_length=true"):
+            self.load(overrides=["mode.output_pin=min_tokens"])
+        cfg = self.one(overrides=["mode.output_pin=min_tokens", "mode.exact_output_length=true"])
+        self.assertEqual(cfg.mode.output_pin, "min_tokens")
+
     def test_chunk_usage_is_refused_on_an_engine_that_does_not_take_it(self):
         with self.assertRaisesRegex(ConfigError, "engine.name=quettaserve does not take it"):
             self.load(overrides=["mode.chunk_usage=true", "engine.name=quettaserve"])

@@ -29,6 +29,7 @@ CHOICES = {
     "mode.serve_profile": (None, "stress-test", "single-turn", "multi-turn"),
     "mode.load": ("closed", "open"),
     "mode.return_outputs": ("none", "text", "logits"),
+    "mode.output_pin": ("ignore_eos", "min_tokens"),
     "hardware.backend": ("auto", "cuda", "rocm", "neuron", "tpu", "cpu"),
     "hardware.link_profile": ("auto", "pcie", "nvlink"),
     "hardware.launcher": ("local", "docker", "attach"),
@@ -141,6 +142,10 @@ class ModeCfg:
     temperature: float = 0.0
     sampling_seed: int | None = None
     exact_output_length: bool = False
+    # How exact_output_length pins a reply's length: ignore_eos sends ignore_eos with min_tokens and fails a short
+    # reply; min_tokens sends min_tokens = max_tokens alone and counts a short reply, as the recorded Kimi swarm
+    # client did.
+    output_pin: str = "ignore_eos"
     # Recycled replay: the agents draw the sample in a cycle for this long, each play salted; 0 plays each once.
     duration_s: float = 0.0
     timeout: int = 120

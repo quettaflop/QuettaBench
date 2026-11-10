@@ -346,6 +346,11 @@ def _validate(values, origins, allow_unverified, where):
                 f"{where}: mode.timeout={values['mode.timeout']} s cannot cover {source}'s {osl}-token turns at "
                 f"{SLOWEST_TOKEN_S * 1000:g} ms a token ({osl * SLOWEST_TOKEN_S:.0f} s); a cut turn ends its session"
             )
+    if values["mode.output_pin"] != "ignore_eos" and not values["mode.exact_output_length"]:
+        raise ConfigError(
+            f"{where}: mode.output_pin={values['mode.output_pin']} says how mode.exact_output_length pins a reply; "
+            "set mode.exact_output_length=true"
+        )
     if values["mode.chunk_usage"] and values["engine.name"] != "vllm":
         raise ConfigError(
             f"{where}: mode.chunk_usage asks vLLM for continuous_usage_stats; "

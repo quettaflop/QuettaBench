@@ -856,6 +856,20 @@ class Sessions(unittest.TestCase):
         self.assertEqual(summary.sections["workload"]["turns_not_sent"], [{"session": 1, "turn": 2}])
         self.assertNotIn("WORKLOAD_MISMATCH", out)
 
+    def test_a_min_tokens_pin_sends_no_ignore_eos_and_keeps_a_short_reply(self):
+        # The swarm client pinned lengths with min_tokens = max_tokens alone and counted a short reply; its session
+        # went on.
+        driver = FakeDriver(short={(1, 1): 1})
+        mode = ModeCfg(concurrency=2, warmup=0, exact_output_length=True, output_pin="min_tokens")
+        summary, out = run(session_trace(), driver, mode)
+        self.assertEqual({(s["ignore_eos"], s["min_tokens"]) for _, _, s in driver.sent}, {(False, 2)})
+        self.assertEqual((summary.core.failed_requests, summary.sections["short_outputs"]), (0, 1))
+        self.assertNotIn("turns_not_sent", summary.sections["workload"])
+        self.assertIn("Outputs not at the planned length (kept under output_pin=min_tokens): 1", out)
+        default = FakeDriver()
+        run(session_trace(), default, ModeCfg(concurrency=2, warmup=0, exact_output_length=True))
+        self.assertEqual({(s["ignore_eos"], s["min_tokens"]) for _, _, s in default.sent}, {(True, 2)})
+
     def test_replies_feed_later_turns(self):
         driver = FakeDriver()
         summary, _ = run(session_trace(), driver, ModeCfg(concurrency=2, warmup=0))

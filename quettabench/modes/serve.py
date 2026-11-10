@@ -110,7 +110,7 @@ def trace_name(trace) -> str:
 def sampling(mode, request) -> dict:
     """Sampling params for the driver; min_tokens enforces exact output length."""
     out = {
-        "ignore_eos": mode.ignore_eos or mode.exact_output_length,
+        "ignore_eos": mode.ignore_eos or (mode.exact_output_length and mode.output_pin == "ignore_eos"),
         "temperature": mode.temperature,
         "seed": mode.sampling_seed,
         "min_tokens": (request.max_tokens or 0) if mode.exact_output_length else 0,
@@ -162,7 +162,10 @@ def enforce_usage(mode, result):
 
 
 def enforce_output_length(mode, request, result):
-    """exact_output_length: a reply shorter than planned is a failed request, not a faster one."""
+    """exact_output_length: a reply shorter than planned is a failed request, not a faster one; under output_pin
+    min_tokens it is kept and counted, as the client that pinned lengths that way counted it."""
+    if mode.output_pin == "min_tokens":
+        return
     if mode.exact_output_length and result.success and result.output_tokens != request.max_tokens:
         result.success = False
         result.error = f"{result.output_tokens} output tokens, {request.max_tokens} planned"
@@ -924,6 +927,10 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     else:
         print_summary(core)
         enforce(transient_gate(len(trace.requests()), mode.concurrency), writer, summary)
+    if mode.exact_output_length and mode.output_pin == "min_tokens":
+        short = sum(1 for r in results if r is not None and r.success and r.output_tokens != r.max_tokens_requested)
+        summary.sections["short_outputs"] = short
+        print(f"Outputs not at the planned length (kept under output_pin=min_tokens): {short}")
     enforce(success_rate_gate(core, mode.min_success_rate, len(not_sent)), writer, summary)
     enforce(usage_gate(core, mode.allow_missing_usage), writer, summary)
 
