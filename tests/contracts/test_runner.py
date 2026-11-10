@@ -2,12 +2,14 @@
 
 import contextlib
 import functools
+import http.server
 import io
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -33,6 +35,7 @@ def setUpModule():
 
 RUNS = sorted((REPO / "configs" / "runs").glob("*.yaml"))
 REFUSED = {"qwen": "attention=hybrid needs kv_bytes_per_token"}
+ADAPTER = {"dsv41_kimi_swarm_qs": "quettaserve"}
 
 
 def qbench(*argv):
@@ -55,6 +58,91 @@ def scratch_configs(name, run):
         yield path, Path(td)
 
 
+@contextlib.contextmanager
+def fake_quettaserve_api():
+    """QuettaServe's api as the swarm run sees it: health on /internal/health, no /v1/models, DSpark counters on
+    /metrics that grow on every scrape, and chat streams with a role chunk first and a finish chunk last."""
+    bodies, scrapes = [], [0]
+
+    class Api(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/metrics":
+                scrapes[0] += 1
+                k = scrapes[0]
+                return self.reply(
+                    "".join(
+                        f"quettaserve:spec_decode_num_{name}_total {k * v}\n"
+                        for name, v in (("drafts", 10), ("draft_tokens", 50), ("accepted_tokens", 30))
+                    ).encode()
+                )
+            self.send_response(200 if self.path == "/internal/health" else 404)
+            self.end_headers()
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            bodies.append(body)
+            n = body["max_tokens"]
+            chunks = [{"choices": [{"delta": {"role": "assistant", "content": ""}}]}]
+            chunks += [{"choices": [{"delta": {"content": "t"}}]} for _ in range(n)]
+            chunks += [{"choices": [{"delta": {}, "finish_reason": "length"}]}]
+            chunks += [{"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": n}}]
+            self.reply(("".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n").encode())
+
+        def reply(self, data):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server.server_port, bodies
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class KimiSwarmRun(unittest.TestCase):
+    def test_the_qs_yaml_replays_the_swarm_as_its_client_did(self):
+        swarm = helpers.kimi_swarm_fixture()
+        with tempfile.TemporaryDirectory() as td, fake_quettaserve_api() as (port, bodies):
+            trace = Path(td) / "swarm.json"
+            trace.write_text(json.dumps(swarm))
+            out, exit_msg = qbench(
+                "run",
+                str(REPO / "configs" / "runs" / "dsv41_kimi_swarm_qs.yaml"),
+                "--allow-unverified",
+                "--results-dir",
+                td,
+                *("--set", f"engine.port={port}", "--set", f"workload.file_path={trace}"),
+                *("--set", "workload.system_tag=ours-c2", "--set", "mode.concurrency=2"),
+            )
+            run_dir = Path(td) / "dsv41_kimi_swarm_qs"
+            run_json = json.loads((run_dir / "run.json").read_text())
+            rows = [json.loads(line) for line in (run_dir / "requests.jsonl").read_text().splitlines()]
+        self.assertIsNone(exit_msg, out)
+        expected = [
+            helpers.kimi_body(a, r, helpers.SWARM_MODEL, "ours-c2", helpers.SWARM_KWARGS)
+            for a, rs in helpers.kimi_jobs(swarm, 100)
+            for r in rs
+        ]
+        key = functools.partial(json.dumps, sort_keys=True)
+        self.assertEqual(sorted(map(key, bodies)), sorted(map(key, expected)))
+        summary = run_json["summary"]
+        self.assertEqual(summary["swarm"]["whole_run"]["requests"], len(expected))
+        self.assertEqual([(w["lo_s"], w["hi_s"]) for w in summary["swarm"]["windows"]], [(60, 300), (60, 600)])
+        self.assertEqual(summary["spec_decode"]["accept_rate"], 0.6)
+        self.assertEqual(summary["trace"]["manifest"]["comparable"], False)  # the fixture is not the pinned file
+        self.assertEqual(run_json["provenance"]["server_started_by"], "attached")
+        # Each reply is timed between its content chunks: the role and finish chunks are qbench's events only.
+        first = rows[0]
+        self.assertEqual((first["chunk_chars"][0], first["chunk_chars"][-1]), (0, 0))
+        self.assertIn("Swarm window [60, 300] s:", out)
+
+
 class DryRun(unittest.TestCase):
     def test_every_run_yaml(self):
         for path in RUNS:
@@ -70,7 +158,7 @@ class DryRun(unittest.TestCase):
                 lines = out.splitlines()
                 self.assertEqual(lines[0], f"== {path.stem}")
                 self.assertIn("engine.model = '/w'  (cli)", lines)
-                self.assertIn("spec.adapter = 'vllm'", lines)
+                self.assertIn(f"spec.adapter = '{ADAPTER.get(path.stem, 'vllm')}'", lines)
 
     def test_matrix_is_one_run_per_point(self):
         run = {

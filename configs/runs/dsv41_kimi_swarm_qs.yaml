@@ -1,0 +1,34 @@
+# DeepSeek-V4.1-Flash on QuettaServe's api, TP8 on gpu07, on the recorded Kimi swarm, sent as QuettaServe's
+# helper/kimi_replay_swarm.py sent it under helper/swarm_ab.sh: 32 agents in file order, chat mode, outputs pinned to
+# the recorded lengths with min_tokens alone, no turn sent after 600 s, sections.swarm in [60, 300] and [60, 600] s.
+# Attached: the api is started by hand as swarm_ab.sh starts it (--max-context-length 262144, --tensor-parallel 8,
+# --http-addr 127.0.0.1:<engine.port>); qbench starts and stops nothing. The trace is private: workload.file_path is
+# gpu07's copy (scratch4), and configs/workloads.yaml pins its sha256. Name each run apart with
+# --set workload.system_tag=<arm>-c32 (the client's --tag) and --set run_name=<arm>-c32.
+model: deepseek_v41_flash
+engine:
+  name: quettaserve
+  max_model_len: 262144
+  port: 3712
+  extra:
+    served_model_name: deepseek-v4.1-flash
+workload:
+  kind: sessions
+  source: kimi-swarm-dsv41-chat
+  file_path: /mnt/scratch4/clau/qf-bench/muse-k8s/swarm-89c00289.json
+mode:
+  mode: serve
+  load: closed
+  concurrency: 32
+  warmup: 0
+  # An int, as the client sent it: a float would send 0.0.
+  temperature: 0
+  exact_output_length: true
+  output_pin: min_tokens
+  stop_sending_s: 600
+  # The client's per-request timeout; it never gave up on a run, so neither does qbench.
+  timeout: 7200
+  min_success_rate: 0.0
+hardware:
+  launcher: attach
+  link_profile: pcie

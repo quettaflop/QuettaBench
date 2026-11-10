@@ -166,3 +166,73 @@ def bench_config(run_name):
         hardware=HardwareCfg(),
         run_name=run_name,
     )
+
+
+# The recorded Kimi swarm client (QuettaServe helper/kimi_replay_swarm.py) as swarm_ab.sh runs it.
+SWARM_MODEL = "deepseek-v4.1-flash"
+SWARM_KWARGS = '{"thinking": false}'
+
+
+def kimi_swarm_fixture():
+    """A recorded swarm in kimi_trace.py's shape: the main agent (never replayed), agents with and without a system
+    prompt, tools named by hash (one an empty list), multipart user and tool content, reasoning_content, tool calls,
+    an errored request and one with no output."""
+    shell = {"type": "function", "function": {"name": "Shell", "description": "run", "parameters": {"type": "object"}}}
+    tools = {"h1": [shell], "h2": []}
+    call = {"id": "c1", "type": "function", "function": {"name": "Shell", "arguments": '{"cmd": "cat a.py"}'}}
+    msgs = [
+        {"role": "user", "content": [{"type": "text", "text": "fix the bug"}, {"type": "text", "text": "in a.py"}]},
+        {"role": "assistant", "content": "", "reasoning_content": "look first", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "print(1)"}]},
+        {"role": "assistant", "content": "done", "reasoning_content": "it prints"},
+        {"role": "user", "content": "thanks"},
+    ]
+
+    def req(n, out, tools="h1", finish="tool_use"):
+        return {"n": n, "t": 0, "tools": tools, "effort": "high", "in": 100 * n, "out": out, "finish": finish}
+
+    def agent(name, system, requests, messages=msgs):
+        return {"agent": name, "t0": 0, "system": system, "tools": tools, "messages": messages, "requests": requests}
+
+    return {
+        "session": "fixture",
+        "agents": [
+            agent(
+                "agent-0", "you are kimi", [req(1, 7), req(3, 5), req(3, 4, finish="error"), req(5, 0), req(5, 9, "h2")]
+            ),
+            agent("main", "orchestrator", [req(1, 2)]),
+            agent("agent-1", "", [req(1, 3, tools=""), req(3, 6)], msgs[:3]),
+            agent("agent-2", "you are kimi", [req(1, 2), req(2, 3), req(4, 4)]),
+        ],
+    }
+
+
+def kimi_body(a, r, model, tag, template_kwargs):
+    """The body QuettaServe helper/kimi_replay_swarm.py send() posts, as swarm_ab.sh runs it (--template-kwargs,
+    --tag, no --omit-tools); copied line for line."""
+    system = f"[{tag}] {a['system']}" if tag and a.get("system") else a.get("system")
+    msgs = ([{"role": "system", "content": system}] if system else []) + a["messages"][: r["n"]]
+    body = {
+        "model": model,
+        "messages": msgs,
+        "max_tokens": r["out"],
+        "min_tokens": r["out"],
+        "temperature": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    body["chat_template_kwargs"] = json.loads(template_kwargs)
+    tools = a["tools"].get(r.get("tools") or "", None)
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "none"
+    return body
+
+
+def kimi_jobs(swarm, per_agent):
+    """The client's jobs: every agent but main, its first per_agent requests that did not error and had output."""
+    return [
+        (a, [r for r in a["requests"][:per_agent] if r.get("finish") != "error" and r["out"] > 0])
+        for a in swarm["agents"]
+        if a["agent"] != "main"
+    ]

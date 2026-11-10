@@ -57,6 +57,7 @@ from quettabench.workloads.sessions import (
     session_arrival_ms,
     turn_wait_metadata,
 )
+from tests.contracts import helpers
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -836,7 +837,7 @@ def write_fixtures(root):
         path = Path(root) / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    (Path(root) / KIMI_FIXTURE).write_text(json.dumps(kimi_swarm_fixture()))
+    (Path(root) / KIMI_FIXTURE).write_text(json.dumps(helpers.kimi_swarm_fixture()))
 
 
 class FakeTokenizer:
@@ -1366,73 +1367,6 @@ class DataManifest(unittest.TestCase):
 
 
 KIMI_FIXTURE = "kimi_swarm.json"
-SWARM_MODEL = "deepseek-v4.1-flash"
-SWARM_KWARGS = '{"thinking": false}'
-
-
-def kimi_swarm_fixture():
-    """A recorded swarm in kimi_trace.py's shape: the main agent (never replayed), agents with and without a system
-    prompt, tools named by hash (one an empty list), multipart user and tool content, reasoning_content, tool calls,
-    an errored request and one with no output."""
-    shell = {"type": "function", "function": {"name": "Shell", "description": "run", "parameters": {"type": "object"}}}
-    tools = {"h1": [shell], "h2": []}
-    call = {"id": "c1", "type": "function", "function": {"name": "Shell", "arguments": '{"cmd": "cat a.py"}'}}
-    msgs = [
-        {"role": "user", "content": [{"type": "text", "text": "fix the bug"}, {"type": "text", "text": "in a.py"}]},
-        {"role": "assistant", "content": "", "reasoning_content": "look first", "tool_calls": [call]},
-        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "print(1)"}]},
-        {"role": "assistant", "content": "done", "reasoning_content": "it prints"},
-        {"role": "user", "content": "thanks"},
-    ]
-
-    def req(n, out, tools="h1", finish="tool_use"):
-        return {"n": n, "t": 0, "tools": tools, "effort": "high", "in": 100 * n, "out": out, "finish": finish}
-
-    def agent(name, system, requests, messages=msgs):
-        return {"agent": name, "t0": 0, "system": system, "tools": tools, "messages": messages, "requests": requests}
-
-    return {
-        "session": "fixture",
-        "agents": [
-            agent(
-                "agent-0", "you are kimi", [req(1, 7), req(3, 5), req(3, 4, finish="error"), req(5, 0), req(5, 9, "h2")]
-            ),
-            agent("main", "orchestrator", [req(1, 2)]),
-            agent("agent-1", "", [req(1, 3, tools=""), req(3, 6)], msgs[:3]),
-            agent("agent-2", "you are kimi", [req(1, 2), req(2, 3), req(4, 4)]),
-        ],
-    }
-
-
-def kimi_body(a, r, model, tag, template_kwargs):
-    """The body QuettaServe helper/kimi_replay_swarm.py send() posts, as swarm_ab.sh runs it (--template-kwargs,
-    --tag, no --omit-tools); copied line for line."""
-    system = f"[{tag}] {a['system']}" if tag and a.get("system") else a.get("system")
-    msgs = ([{"role": "system", "content": system}] if system else []) + a["messages"][: r["n"]]
-    body = {
-        "model": model,
-        "messages": msgs,
-        "max_tokens": r["out"],
-        "min_tokens": r["out"],
-        "temperature": 0,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-    body["chat_template_kwargs"] = json.loads(template_kwargs)
-    tools = a["tools"].get(r.get("tools") or "", None)
-    if tools:
-        body["tools"] = tools
-        body["tool_choice"] = "none"
-    return body
-
-
-def kimi_jobs(swarm, per_agent):
-    """The client's jobs: every agent but main, its first per_agent requests that did not error and had output."""
-    return [
-        (a, [r for r in a["requests"][:per_agent] if r.get("finish") != "error" and r["out"] > 0])
-        for a in swarm["agents"]
-        if a["agent"] != "main"
-    ]
 
 
 class _CaptureSession:
@@ -1468,7 +1402,7 @@ class _CaptureResp:
 def swarm_bodies(trace, temperature=0):
     """What qbench posts for every turn of the trace, under the swarm run's mode."""
     mode = ModeCfg(exact_output_length=True, output_pin="min_tokens", temperature=temperature)
-    driver = HttpDriver("chat", url="http://stub/v1/chat/completions", model=SWARM_MODEL)
+    driver = HttpDriver("chat", url="http://stub/v1/chat/completions", model=helpers.SWARM_MODEL)
     driver._http = _CaptureSession()
 
     async def go():
@@ -1488,7 +1422,11 @@ def swarm_trace(path, tag="", per_agent=100):
 
 def same_bodies(case, trace, swarm, tag, per_agent=100, every=1):
     """Each turn's body is the client's, byte for byte once keys are sorted, in the client's order of requests."""
-    expected = [kimi_body(a, r, SWARM_MODEL, tag, SWARM_KWARGS) for a, rs in kimi_jobs(swarm, per_agent) for r in rs]
+    expected = [
+        helpers.kimi_body(a, r, helpers.SWARM_MODEL, tag, helpers.SWARM_KWARGS)
+        for a, rs in helpers.kimi_jobs(swarm, per_agent)
+        for r in rs
+    ]
     got = swarm_bodies(trace)
     case.assertEqual(len(got), len(expected))
     # Turns go out session by session in the trace's order, as the client's jobs did.
@@ -1504,7 +1442,7 @@ class KimiSwarm(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.path = Path(self.td.name) / KIMI_FIXTURE
-        self.path.write_text(json.dumps(kimi_swarm_fixture()))
+        self.path.write_text(json.dumps(helpers.kimi_swarm_fixture()))
 
     def tearDown(self):
         self.td.cleanup()
@@ -1520,7 +1458,7 @@ class KimiSwarm(unittest.TestCase):
         self.assertEqual([len(s) for s in swarm_trace(self.path, per_agent=3).sessions()], [2, 2, 3])
 
     def test_every_request_sends_the_swarm_clients_body(self):
-        swarm = kimi_swarm_fixture()
+        swarm = helpers.kimi_swarm_fixture()
         for tag in ("", "ours-dspark-c32"):
             with self.subTest(tag=tag):
                 same_bodies(self, swarm_trace(self.path, tag), swarm, tag)
@@ -1546,7 +1484,9 @@ class KimiSwarm(unittest.TestCase):
         self.assertEqual((trace.manifest["listed"], trace.manifest["comparable"]), (True, True))
         self.assertEqual(trace.source_meta()["path"], str(self.path))
         tools = [r for r in trace.requests() if r.tools]
-        self.assertEqual({(r.tool_choice, json.dumps(r.chat_template_kwargs)) for r in tools}, {("none", SWARM_KWARGS)})
+        self.assertEqual(
+            {(r.tool_choice, json.dumps(r.chat_template_kwargs)) for r in tools}, {("none", helpers.SWARM_KWARGS)}
+        )
         self.assertIsNone(next(r for r in trace.requests() if not r.tools).tool_choice)
 
     @unittest.skipUnless(os.environ.get("QBENCH_KIMI_SWARM_TRACE"), "set QBENCH_KIMI_SWARM_TRACE to the private trace")

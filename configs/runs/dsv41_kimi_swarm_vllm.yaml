@@ -1,0 +1,33 @@
+# DeepSeek-V4.1-Flash on our vLLM fork, TP8 + EP on gpu07, on the recorded Kimi swarm: the same workload and client
+# behaviour as dsv41_kimi_swarm_qs.yaml. Attached: the server is started by hand in the qf-dsv41-pd container as
+# QuettaServe's helper/swarm_ab.sh starts its fork arms (fork_best.sh env, --served-model-name deepseek-v4.1-flash,
+# --port <engine.port>, --max-model-len 262144, --enable-expert-parallel for fork-ep, DSpark via
+# --speculative-config for -dspark); qbench starts and stops nothing. sections.spec_decode reads the fork's
+# vllm:spec_decode counters.
+model: deepseek_v41_flash
+engine:
+  model: /models/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170
+  max_model_len: 262144
+  prefix_caching: true
+  port: 18100
+  extra:
+    vllm:
+      served_model_name: deepseek-v4.1-flash
+workload:
+  kind: sessions
+  source: kimi-swarm-dsv41-chat
+  file_path: /mnt/scratch4/clau/qf-bench/muse-k8s/swarm-89c00289.json
+mode:
+  mode: serve
+  load: closed
+  concurrency: 32
+  warmup: 0
+  temperature: 0
+  exact_output_length: true
+  output_pin: min_tokens
+  stop_sending_s: 600
+  timeout: 7200
+  min_success_rate: 0.0
+hardware:
+  launcher: attach
+  link_profile: pcie
