@@ -72,6 +72,22 @@ def prompt_size(body, chat):
     return len(prompt), max(1, math.ceil(len(prompt) / 4))
 
 
+# The version and prefix-cache reset paths each engine mounts (SGLang 0.5.22 has no /version).
+ROUTES = {"vllm": ("/version", "/reset_prefix_cache"), "sglang": ("/server_info", "/flush_cache")}
+METRIC_NAMES = {
+    "vllm": {
+        "prompt_tokens": "vllm:prompt_tokens_total",
+        "generation_tokens": "vllm:generation_tokens_total",
+        "running": "vllm:num_requests_running",
+    },
+    "sglang": {
+        "prompt_tokens": "sglang:prompt_tokens_total",
+        "generation_tokens": "sglang:generation_tokens_total",
+        "running": "sglang:num_running_reqs",
+    },
+}
+
+
 class FakeServer:
     """The handlers plus per-request timing and the chunk log."""
 
@@ -107,14 +123,14 @@ class FakeServer:
         return web.Response(text="")
 
     async def metrics(self, request):
-        c = self.counters
-        lines = [
-            f'vllm:prompt_tokens_total{{model_name="{self.model}"}} {float(c["prompt_tokens"])}',
-            f'vllm:generation_tokens_total{{model_name="{self.model}"}} {float(c["generation_tokens"])}',
-            f'vllm:request_success_total{{model_name="{self.model}"}} {float(c["success"])}',
-            f'vllm:num_requests_running{{model_name="{self.model}"}} {float(c["running"])}',
-            f'vllm:num_requests_waiting{{model_name="{self.model}"}} 0.0',
-        ]
+        c, names = self.counters, METRIC_NAMES[self.args.engine]
+        label = f'{{model_name="{self.model}"}}'
+        lines = [f"{names[key]}{label} {float(c[key])}" for key in ("prompt_tokens", "generation_tokens", "running")]
+        if self.args.engine == "vllm":
+            lines += [
+                f"vllm:request_success_total{label} {float(c['success'])}",
+                f"vllm:num_requests_waiting{label} 0.0",
+            ]
         return web.Response(text="\n".join(lines) + "\n")
 
     async def complete(self, request):
@@ -289,10 +305,11 @@ def build_app(args):
     server = FakeServer(args)
     app = web.Application(client_max_size=1 << 30)
     app.router.add_get("/health", server.health)
-    app.router.add_get("/version", server.version)
+    version_path, reset_path = ROUTES[args.engine]
+    app.router.add_get(version_path, server.version)
     app.router.add_get("/v1/models", server.models)
     app.router.add_get("/metrics", server.metrics)
-    app.router.add_route("*", "/reset_prefix_cache", server.reset)
+    app.router.add_route("*", reset_path, server.reset)
     app.router.add_post("/v1/chat/completions", server.complete)
     app.router.add_post("/v1/completions", server.complete)
     app.cleanup_ctx.append(server.flusher)
@@ -304,6 +321,7 @@ def parse_args(argv=None):
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=18999)
     p.add_argument("--model", default="Qwen/Qwen3.8-Flash-Next", help="the one name /v1/models serves")
+    p.add_argument("--engine", choices=sorted(ROUTES), default="vllm", help="whose version, reset and metric names")
     p.add_argument("--max-model-len", type=int, default=1_000_000)
     p.add_argument("--ttft-a", type=float, default=0.05, help="TTFT intercept, seconds")
     p.add_argument("--ttft-b", type=float, default=0.0, help="TTFT seconds per prompt char")

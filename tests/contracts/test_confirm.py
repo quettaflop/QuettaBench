@@ -16,7 +16,7 @@ from quettabench.engines.base import LaunchSpec
 from quettabench.modes.serve import first_start_stagger_s
 from tests.contracts import helpers
 from tests.contracts.test_workloads import write_fixtures
-from tools.confirm import confirm
+from tools.confirm import confirm, fake_server
 
 ROOT = Path(__file__).resolve().parents[2]
 # Replies stream at 20 microseconds a token so a session of the fixture's longest turns takes well under a second.
@@ -239,3 +239,14 @@ class EveryPhase(unittest.TestCase):
         self.assertEqual((failed_gates(report["smoke"]["gates"]), report["smoke"]["warnings"]), ([], []))
         self.assertGreater(report["sizing"]["opens_s"], 0.0)
         self.assertGreaterEqual(report["sizing"]["duration_s_advised"], 600)
+
+
+class FakeServerEngines(unittest.TestCase):
+    def test_each_engine_flavour_mounts_its_own_version_and_reset_routes(self):
+        for engine, (version, reset) in fake_server.ROUTES.items():
+            with self.subTest(engine):
+                args = fake_server.parse_args(["--engine", engine])
+                paths = {r.resource.canonical for r in fake_server.build_app(args).router.routes()}
+                self.assertTrue({version, reset} <= paths)
+                other = {p for e, routes in fake_server.ROUTES.items() if e != engine for p in routes}
+                self.assertFalse(other & paths)
