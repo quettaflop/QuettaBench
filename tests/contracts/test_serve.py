@@ -313,7 +313,7 @@ class Sessions(unittest.TestCase):
         # The fake driver's 1 ms TTFT would be withheld by the lag rules, which have their own tests.
         with (
             tempfile.TemporaryDirectory() as td,
-            mock.patch.object(serve, "LATENCY_BIAS_LIMIT", 1.0),
+            mock.patch.object(serve, "LATENCY_BIAS_LIMIT", 1e9),
             mock.patch.object(serve, "LOOP_LAG_LIMIT_MS", 1e9),
         ):
             summary, out = run(session_trace(12, 3), TimedDriver(), ModeCfg(concurrency=3, warmup=0), results_dir=td)
