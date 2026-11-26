@@ -101,6 +101,7 @@ class ServerArgv(unittest.TestCase):
                 "--no-enable-prefix-caching",
                 "--enable-chunked-prefill",
                 "--trust-remote-code",
+                "--enable-prompt-tokens-details",
             ],
         )
         self.assertEqual(spec.env, {"VLLM_SERVER_DEV_MODE": "1", "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS": "1"})

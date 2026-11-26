@@ -469,7 +469,7 @@ class DockerDryRun(unittest.TestCase):
                 "--tensor-parallel-size 1 --dtype float16 --max-model-len "
                 "9216 --gpu-memory-utilization 0.9 "
                 "--no-enable-prefix-caching --enable-chunked-prefill "
-                "--trust-remote-code"
+                "--trust-remote-code --enable-prompt-tokens-details"
             )
         )
 

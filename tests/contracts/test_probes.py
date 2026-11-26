@@ -312,6 +312,7 @@ class LaunchVllm(unittest.TestCase):
         tail = [
             "--enable-chunked-prefill",
             "--trust-remote-code",
+            "--enable-prompt-tokens-details",
             "--served-model-name",
             "llama",
             "--host",

@@ -23,7 +23,8 @@ from quettabench.workloads.grid import GridTrace
 from quettabench.workloads.sessions import SessionTrace
 
 SERVER_CMD = "serve"
-SERVER_FLAGS = ("--enable-chunked-prefill", "--trust-remote-code")
+# --enable-prompt-tokens-details puts cached_tokens in each usage block, as SGLang's --enable-cache-report does.
+SERVER_FLAGS = ("--enable-chunked-prefill", "--trust-remote-code", "--enable-prompt-tokens-details")
 SERVER_ENV = {
     "VLLM_SERVER_DEV_MODE": "1",  # mounts /reset_prefix_cache
     "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS": "1",  # sizes KV after graph capture
@@ -93,6 +94,10 @@ TABLE_FLAGS = frozenset(
         "max_num_batched_tokens",
         "max_cudagraph_capture_size",
         "revision",
+        # SERVER_FLAGS, which every launch carries
+        "enable_chunked_prefill",
+        "trust_remote_code",
+        "enable_prompt_tokens_details",
     }
 )
 

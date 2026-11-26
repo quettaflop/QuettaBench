@@ -307,6 +307,7 @@ class DockerArgv(unittest.TestCase):
                 "--no-enable-prefix-caching",
                 "--enable-chunked-prefill",
                 "--trust-remote-code",
+                "--enable-prompt-tokens-details",
             ],
         )
 

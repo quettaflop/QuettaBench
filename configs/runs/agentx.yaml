@@ -1,7 +1,7 @@
 # InferenceX AgentX on DeepSeek V4.1 Flash: the Claude Code corpus with its subagents, 30 minutes of recycled plays
 # per point; engine.max_model_len picks the corpus (agentx-1m here). The engine block is InferenceX's vLLM TP8 config
-# as the 2026-10-19 report's g4.sh ran it, plus --enable-prompt-tokens-details for the per-request cache hit; the
-# capture size goes with the lane as InferenceX's agentic.yaml sets it. A fresh server per point, as InferenceX runs.
+# as the 2026-10-19 report's g4.sh ran it (the adapter adds --enable-prompt-tokens-details for the per-request cache
+# hit); the capture size goes with the lane as InferenceX's agentic.yaml sets it. A fresh server per point, as InferenceX runs.
 model: deepseek_v41_flash
 engine:
   model: deepseek-ai/DeepSeek-V4.1-Flash
@@ -24,7 +24,6 @@ engine:
       speculative_config: '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
       safetensors_load_strategy: prefetch
       disable_uvicorn_access_log: true
-      enable_prompt_tokens_details: true
   env:
     VLLM_USE_RUST_FRONTEND: 1
     VLLM_ENGINE_READY_TIMEOUT_S: 7200
