@@ -64,6 +64,28 @@ FIELDS = {
     "serving_style": aggregated_only,
 }
 
+# Every flag the table and translate can set, whether or not this run's value emits one: engine.extra may not set
+# them (law 5). quantization belongs to engine.quant, which SGLang reads from the checkpoint.
+TABLE_FLAGS = frozenset(
+    {
+        "model_path",
+        "port",
+        "host",
+        "tp_size",
+        "pp_size",
+        "ep_size",
+        "dtype",
+        "kv_cache_dtype",
+        "quantization",
+        "context_length",
+        "mem_fraction_static",
+        "disable_radix_cache",
+        "disable_cuda_graph",
+        "cuda_graph_backend_decode",
+        "cuda_graph_backend_prefill",
+    }
+)
+
 
 class SglangAdapter(EngineAdapter):
     name = "sglang"
@@ -99,7 +121,7 @@ class SglangAdapter(EngineAdapter):
             argv += ["--host", "0.0.0.0"]
         argv += SERVER_FLAGS
         taken = {a[2:].replace("-", "_") for a in argv if a.startswith("--")}
-        extra_argv, _ = extra_fragments("sglang", extra, taken)
+        extra_argv, _ = extra_fragments("sglang", extra, taken | TABLE_FLAGS)
         py = cfg.hardware.provision.get("py") or "python3"
         server = [py, "-m", SERVER_MODULE, *argv, *extra_argv]
         if engine.instrumentation == "nsys":

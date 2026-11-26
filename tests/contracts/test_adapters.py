@@ -206,6 +206,14 @@ class Extra(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(base.UnsupportedField):
                 engine_spec_for("llama", sets=[f"engine.extra.vllm={value}"])
 
+    def test_a_flag_the_field_table_owns_is_refused_even_when_this_run_emits_none(self):
+        for engine, key in (("vllm", "kv_cache_dtype"), ("sglang", "quantization"), ("vllm", "enable_expert_parallel")):
+            with self.subTest(engine=engine, key=key), self.assertRaises(base.UnsupportedField):
+                (cfg,) = loader.load(
+                    RUNS / "llama.yaml", [*PINNED, f"engine.name={engine}", f"engine.extra.{engine}.{key}=fp8"], env={}
+                )
+                base.get(engine).translate(cfg)
+
 
 class GridDriver(unittest.TestCase):
     """mode.return_outputs picks how a grid run reaches vLLM."""

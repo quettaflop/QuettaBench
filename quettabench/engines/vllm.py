@@ -62,6 +62,26 @@ FIELDS = {
     "serving_style": (lambda v: [], aggregated_only),
 }
 
+# Every flag the table can set, whether or not this run's value emits one: engine.extra may not set them (law 5),
+# so an xval cannot give one engine fp8 KV or a quantization through its extra block.
+TABLE_FLAGS = frozenset(
+    {
+        "model",
+        "port",
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "enable_expert_parallel",
+        "dtype",
+        "kv_cache_dtype",
+        "quantization",
+        "max_model_len",
+        "gpu_memory_utilization",
+        "enable_prefix_caching",
+        "no_enable_prefix_caching",
+        "enforce_eager",
+    }
+)
+
 
 class VllmAdapter(EngineAdapter):
     name = "vllm"
@@ -86,7 +106,7 @@ class VllmAdapter(EngineAdapter):
             argv += to_argv(value)
             kwargs.update(to_kwargs(value))
         extra = engine.extra.get("vllm", {})
-        extra_argv, extra_kwargs = extra_fragments("vllm", extra, kwargs)
+        extra_argv, extra_kwargs = extra_fragments("vllm", extra, set(kwargs) | TABLE_FLAGS)
         kwargs.update(extra_kwargs)
         env = {**SERVER_ENV, **{str(k): str(v) for k, v in engine.env.items()}}
         if extra.get("api_key") is not None:
