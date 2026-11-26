@@ -71,6 +71,9 @@ class Point:
         ref = self.configs[0]
         if ref.mode.grid and ref.engine.name != "vllm":
             raise ConfigError(f"xval {self.name}: a grid point pairs cells against vLLM's; put vllm first in --engines")
+        if not ref.mode.grid and not ref.mode.pin_sampling:
+            # Each engine applies the model's generation_config to what a request leaves out, by its own rules.
+            raise ConfigError(f"xval {self.name}: a serve point needs mode.pin_sampling=true")
         for cfg in self.configs[1:]:
             diff = compare.setup_diff(ref.to_dict(), cfg.to_dict())
             if diff:

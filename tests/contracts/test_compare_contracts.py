@@ -1472,6 +1472,7 @@ class EffectiveSetup(unittest.TestCase):
 
 XVAL_SETS = [
     "hardware.launcher=attach",
+    "mode.pin_sampling=true",
     "mode.concurrency+engine.graph_max_batch=[[8, 64]]",
 ]
 
@@ -1486,6 +1487,11 @@ class Xval(unittest.TestCase):
         for item in ("sglang:mode.concurrency=4", "engine.name=vllm", "trtllm:engine.port=1"):
             with self.subTest(item), self.assertRaises(ConfigError):
                 xval.EngineSets.parse([item], ["vllm", "sglang"])
+
+    def test_a_serve_point_without_pinned_sampling_is_refused(self):
+        sets = xval.EngineSets.parse([s for s in XVAL_SETS if "pin_sampling" not in s], ["vllm", "sglang"])
+        with self.assertRaisesRegex(ConfigError, "needs mode.pin_sampling=true"):
+            xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
 
     def test_each_matrix_point_runs_once_per_engine_under_one_point_name(self):
         sets = xval.EngineSets.parse(XVAL_SETS, ["vllm", "sglang"])

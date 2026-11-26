@@ -118,6 +118,8 @@ def sampling(mode, request) -> dict:
         "seed": mode.sampling_seed,
         "min_tokens": (request.max_tokens or 0) if mode.exact_output_length else 0,
     }
+    if mode.pin_sampling:
+        out["pin_sampling"] = True
     return {**out, "chunk_usage": True} if mode.chunk_usage else out
 
 

@@ -156,6 +156,9 @@ class ModeCfg:
     # Ask vLLM or SGLang for cumulative usage on every chunk (continuous_usage_stats), so window tokens use the server's
     # per-chunk counts; off, request bodies match vllm bench serve's and AIPerf's.
     chunk_usage: bool = False
+    # Send top_p 1, repetition, presence and frequency penalties neutral on every request, so an engine's defaults
+    # from the model's generation_config cannot sample differently from another's; off, bodies match vllm bench serve.
+    pin_sampling: bool = False
     trace_request_ids: bool = False  # stable request ids for engine tracing
     prefix_cache_block_size: int | None = 16  # block-aligned cache estimates (multi-turn)
     sla_ttft_ms: float | None = None

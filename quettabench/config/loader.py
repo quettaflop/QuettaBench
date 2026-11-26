@@ -399,6 +399,11 @@ def _validate(values, origins, allow_unverified, where):
             f"{where}: mode.chunk_usage asks the server for continuous_usage_stats; "
             f"engine.name={values['engine.name']} does not take it"
         )
+    if values["mode.pin_sampling"] and values["engine.name"] not in REQUEST_FIELD_ENGINES:
+        raise ConfigError(
+            f"{where}: mode.pin_sampling sets sampling fields in the request; "
+            f"engine.name={values['engine.name']} does not take it"
+        )
     if values["workload.salt"] == "cache_salt" and values["engine.name"] not in REQUEST_FIELD_ENGINES:
         raise ConfigError(
             f"{where}: workload.salt=cache_salt sends the cache_salt request field; "

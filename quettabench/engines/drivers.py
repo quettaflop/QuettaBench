@@ -50,6 +50,11 @@ def _headers(api_key, extra_headers, request_id):
     return headers
 
 
+# Neutral values of the sampling fields a model's generation_config may set, which both vLLM and SGLang apply as the
+# request defaults; temperature, seed and lengths are the run's own.
+PINNED_SAMPLING = {"top_p": 1.0, "repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}
+
+
 def _payload(
     model,
     prompt,
@@ -62,8 +67,9 @@ def _payload(
     tools=None,
     cache_salt=None,
     chunk_usage=False,
+    pin_sampling=False,
 ):
-    """Build the request body; with both options off it matches vllm bench serve's and AIPerf's."""
+    """Build the request body; with every option off it matches vllm bench serve's and AIPerf's."""
     payload = {
         "model": model,
         **prompt,
@@ -84,6 +90,8 @@ def _payload(
         payload["seed"] = seed
     if min_tokens > 0:
         payload["min_tokens"] = min_tokens
+    if pin_sampling:
+        payload.update(PINNED_SAMPLING)
     return payload
 
 
@@ -152,6 +160,7 @@ async def _stream_chat(
     tools: list | None = None,
     cache_salt: str | None = None,
     chunk_usage: bool = False,
+    pin_sampling: bool = False,
 ) -> RequestResult:
     """Every chunk with choices is a token event; each records its delta characters and, under chunk_usage, the
     server's cumulative completion_tokens."""
@@ -168,6 +177,7 @@ async def _stream_chat(
         tools,
         cache_salt,
         chunk_usage,
+        pin_sampling,
     )
 
     start_time = time.perf_counter()
@@ -333,6 +343,7 @@ async def _stream_completions(
     cache_salt: str | None = None,
     chunk_usage: bool = False,
     prompt_parts: list | None = None,
+    pin_sampling: bool = False,
 ) -> RequestResult:
     """prompt_parts is the prompt's JSON array in parts (BlockBodies.prompt_parts), sent as they are."""
     if tools:
@@ -361,6 +372,7 @@ async def _stream_completions(
         None,
         cache_salt,
         chunk_usage,
+        pin_sampling,
     )
     if prompt_parts:
         # json.dumps of a 100K-token id list takes 10 ms of a client loop that may stall 5 ms at most.
@@ -626,12 +638,15 @@ class HttpDriver(Driver):
         capture_text=False,
         chunk_usage=False,
         prompt_parts=None,
+        pin_sampling=False,
     ) -> RequestResult:
         """prompt_parts is a hash-block request's prompt as the session dispatcher's BlockBodies built it; without
         it the request's blocks are formatted here, every one of them."""
         extra: dict = {}
         if chunk_usage:
             extra["chunk_usage"] = True
+        if pin_sampling:
+            extra["pin_sampling"] = True
         if request.prompt_token_ids:
             extra["prompt_token_ids"] = request.prompt_token_ids
         elif request.block_ids is not None:

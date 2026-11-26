@@ -13,6 +13,7 @@ import types
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import aiohttp
@@ -20,6 +21,7 @@ import numpy as np
 
 from quettabench import cli, compare
 from quettabench.config import loader
+from quettabench.config.schema import ModeCfg
 from quettabench.engines import drivers, launcher, quettaserve, vllm as vllm_adapter
 from quettabench.engines.base import LaunchSpec
 from quettabench.engines.drivers import (
@@ -89,6 +91,22 @@ def send(endpoint, chunks, **kw):
         )
     )
     return result, session.posts[0][1]
+
+
+class PinnedSampling(unittest.TestCase):
+    def test_pinned_bodies_carry_neutral_sampling_on_both_endpoints_and_plain_ones_none(self):
+        for endpoint in ("chat", "completions"):
+            with self.subTest(endpoint):
+                _, pinned = send(endpoint, [], pin_sampling=True)
+                self.assertEqual({k: pinned[k] for k in drivers.PINNED_SAMPLING}, drivers.PINNED_SAMPLING)
+                self.assertEqual(pinned["temperature"], 0.0)
+                _, plain = send(endpoint, [])
+                self.assertFalse(set(drivers.PINNED_SAMPLING) & set(plain))
+
+    def test_serve_asks_for_it_only_when_the_mode_pins_sampling(self):
+        request = SimpleNamespace(max_tokens=5)
+        self.assertNotIn("pin_sampling", serve.sampling(ModeCfg(), request))
+        self.assertTrue(serve.sampling(ModeCfg(pin_sampling=True), request)["pin_sampling"])
 
 
 class TtftRules(unittest.TestCase):
