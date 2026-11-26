@@ -80,7 +80,7 @@ Every writer and every process starter, exactly:
 - `metrics/results.py` `RunWriter`: `run.json`, `requests.jsonl` and a probe run's `rows.jsonl`.
 - probes: their `run.json` and `rows.jsonl` (through `RunWriter`) in one dir under `results/` (default `results/probes/<gpu>/<probe>/<run-id>/`); the live-server probes their CSV and JSONL outputs there; `serving_decode_grid` also starts its request shards as `multiprocessing` processes, which write their results to a `shards-*` dir in that run dir, and `probes/_timing.py` (gemm, flash_attn, gdn and softmax `--ncu`) starts `ncu` with a `python -c` child per timed point, and `ncu --query-metrics` once per softmax `--ncu` run.
 - `justfile` `remote-probe` (`probes/base.py` `remote_probe`): starts `ssh` and `rsync`; on `REMOTE_HOST`, makes its own `mktemp -d /tmp/qbench-probes.XXXXXX`, writes the shipped package and `out/` there, runs the probe, and removes that dir once its run is pulled; locally, adds the pulled run under `results/probes/<gpu>/` and stamps its `run.json` `provenance.pulled` through `metrics/results.py` `stamp_pulled`.
-- `profiler.py`: `profile.json` (and the nsys export) in the run dir.
+- `profiler.py`: `profile.json`, and through `profiling/engine_side.py` the nsys export (`nsys.sqlite`) and the `timeline` source's `kernels.trace.json`, in the run dir.
 - `profiling/kv_transfer.py`: its `rows.jsonl` and `run.json` in its probe run dir (`results/probes/<gpu>/kv_transfer/<run-id>/`), run under its own torchrun ranks.
 - `profiling/client_side.py`: the frontend source's JSON at `--out`, when given, and the pd_proxy_overhead source's CSV at `--out`.
 - `workloads/tokenize.py`: the tokenized request jsonl at `--out`.

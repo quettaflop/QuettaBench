@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from quettabench import profiler
 from quettabench.metrics import results
 from quettabench.profiling import energy_cost_accuracy, engine_side
 from tests.contracts import helpers
@@ -181,6 +182,61 @@ class Kernels(unittest.TestCase):
             fake_nsys_export(Path(tmp) / "nsys.sqlite")
             with self.assertRaisesRegex(ValueError, "'decode' occurs 0 times"):
                 engine_side.kernel_summary(tmp, 1, window="decode")
+
+
+class KernelTimeline(unittest.TestCase):
+    def timeline(self, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_nsys_export(Path(tmp) / "nsys.sqlite")
+            out = engine_side.kernel_timeline(tmp, **kwargs)
+            doc = json.loads((Path(tmp) / out["file"]).read_text())
+        return out, doc["traceEvents"]
+
+    def test_window_kernels_and_memops_are_events_on_their_gpu_from_the_window_start(self):
+        out, events = self.timeline(window="prefill_decode")
+        spans = [e for e in events if e["ph"] == "X"]
+        self.assertEqual((out["kernels"], out["memops"], out["devices"]), (5, 1, [0]))
+        self.assertEqual(len(spans), 6)
+        first = min(spans, key=lambda e: e["ts"])
+        self.assertEqual((first["name"], first["ts"], first["dur"], first["pid"]), ("nvjet_gemm", 0.0, 0.2, 0))
+        memcpy = next(e for e in spans if e["cat"] == "memcpy")
+        self.assertEqual((memcpy["ts"], memcpy["dur"], memcpy["tid"]), (0.3, 0.05, 0))
+
+    def test_each_kernel_carries_the_family_the_kernels_table_gives_it(self):
+        out, events = self.timeline()
+        families = {e["name"]: e["args"]["family"] for e in events if e["ph"] == "X" and e["cat"] != "memcpy"}
+        self.assertEqual(
+            families,
+            {
+                "nvjet_gemm": "GEMM / GEMV (library)",
+                "one_shot_all_reduce": "collective (TP)",
+                "rms_norm_kernel": "act / norm (fused)",
+            },
+        )
+        self.assertEqual(out["kernels_per_family"]["GEMM / GEMV (library)"], 4)
+
+    def test_every_gpu_and_stream_is_named_for_the_viewer(self):
+        out, events = self.timeline()
+        names = {(e["name"], e["pid"], e.get("tid")): e["args"]["name"] for e in events if e["ph"] == "M"}
+        self.assertEqual(out["devices"], [0, 1])
+        self.assertEqual(names[("process_name", 1, None)], "GPU 1")
+        self.assertEqual(names[("thread_name", 0, 0)], "stream 0")
+
+    def test_a_capture_over_the_event_cap_is_refused_not_cut(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_nsys_export(Path(tmp) / "nsys.sqlite")
+            with self.assertRaisesRegex(ValueError, "8 events is over 7; name an NVTX range"):
+                engine_side.kernel_timeline(tmp, max_events=7)
+            self.assertFalse((Path(tmp) / engine_side.TIMELINE_FILE).exists())
+
+    def test_the_profiler_records_the_timeline_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_nsys_export(Path(tmp) / "nsys.sqlite")
+            profiler.profile(tmp, ["timeline"], kernel_window="prefill_decode")
+            doc = json.loads((Path(tmp) / "profile.json").read_text())
+        self.assertEqual(doc["timeline"]["file"], "kernels.trace.json")
+        self.assertEqual(doc["timeline"]["window"], "prefill_decode")
+        self.assertIn("timeline", doc["sources_run"])
 
 
 def softmax_trace(db):

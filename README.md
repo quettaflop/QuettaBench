@@ -100,6 +100,7 @@ just run configs/runs/llama-tp1-docker.yaml --set engine.model=/w/llama
 | `bench.log` | QuettaServe runs | the bench's stdout per cell |
 | `profile.json` | `qbench profile` | metrics, energy, cost, accuracy; never changes run.json |
 | `nsys.*`, `nsys-<ctx>x<bs>.*` | `engine.instrumentation=nsys` | the capture armed at launch (QuettaServe: one per bench cell) |
+| `kernels.trace.json` | `qbench profile --source timeline` | the nsys window as a Chrome trace: every kernel, memcpy and memset per GPU and CUDA stream |
 
 `qbench run` refuses a `results/<run>/` that already holds files; `--overwrite` empties it first: every file and subdirectory there belongs to the old run, so `profile.json` and the nsys export go with it. A run whose `run.json` says failed is replaced without `--overwrite`. Only a real dir directly under the results dir that holds `run.json`, `requests.jsonl` or `engine.json` is ever emptied; a symlink or a dir qbench did not make is refused. `run_name` (the yaml stem or `--set run_name=`) matches `[A-Za-z0-9][A-Za-z0-9._-]*` and is none of `probes`, `compare`, `baselines`; matrix suffixes are cut to that charset. `--reuse-server` runs consecutive matrix points that share an engine and hardware config against one server, started by the first point and stopped after the last; each point keeps its own run dir with a copy of `engine.json`, and every point must set `mode.reset_prefix_cache` so it measures from an empty prefix cache.
 
@@ -174,6 +175,8 @@ qbench compare results/truncated-vllm results/truncated-f32 --floor results/trun
 ```
 
 A floor run is trusted once it is deterministic: the same run compared twice gives argmax_agree equal to positions and delta max 0. `qbench profile --source kernels` gives per-kernel GPU time per decode step from an nsys-armed run, and `just moe-routing <model>` (`probes/moe.py --routing`) dumps one MoE block for an engine-side diff.
+
+`qbench profile --source timeline [--kernel-window <nvtx range>]` draws the same capture as a timeline: it writes `kernels.trace.json`, which https://ui.perfetto.dev opens (Open trace file). Each GPU is a process and each CUDA stream a track; each kernel is a bar named by its kernel, with its family (the `kernels` table's) as the category and its grid, block, registers and shared memory in its args, so gaps between kernels (launch overhead, host stalls) and the order of GEMM, attention and collective kernels within a step are visible. A capture over 1,000,000 events is refused rather than cut, since a timeline missing events reads as idle GPU time; name an NVTX range. A torch-armed run's `torch_trace.json` opens in the same viewer as it is.
 
 ### Model notes
 

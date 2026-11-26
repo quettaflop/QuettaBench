@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 
 from quettabench.engines import launcher
+from quettabench.metrics.results import write_atomic
 from quettabench.metrics.summary import counter_total, parse_prometheus, percentile
 
 # vLLM renamed gpu_prefix_cache_* to prefix_cache_*; the old names are still read.
@@ -130,11 +131,8 @@ def per_call(count, total_ns, durations_ns):
     }
 
 
-def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_us=20.0, nsys="nsys"):
-    """Exported once to <results_dir>/nsys.sqlite.
-
-    A family's share_pct is of the summed kernel time in the window, not of its wall span.
-    """
+def nsys_sqlite(results_dir, nsys="nsys"):
+    """The run's armed nsys trace as <results_dir>/nsys.sqlite, exported on first use."""
     results_dir = Path(results_dir)
     db = results_dir / "nsys.sqlite"
     if not db.exists():
@@ -146,24 +144,42 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
         part.unlink(missing_ok=True)
         subprocess.run([nsys, "export", "--type", "sqlite", "-o", str(part), str(rep)], check=True)
         part.replace(db)
-    with closing(sqlite3.connect(db)) as con:
+    return db
+
+
+def nvtx_range(con, name):
+    rows = [
+        r
+        for r in con.execute(
+            "SELECT e.start, e.end FROM NVTX_EVENTS e LEFT JOIN StringIds s ON s.id = e.textId "
+            "WHERE e.text = ? OR s.value = ?",
+            (name, name),
+        )
+        if r[1] is not None
+    ]
+    if len(rows) != 1:
+        raise ValueError(f"NVTX range {name!r} occurs {len(rows)} times; expected once")
+    return rows[0]
+
+
+def kernel_columns(con):
+    """The kernel table's columns and the one naming the kernel, which differs across nsys versions."""
+    cols = {r[1] for r in con.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
+    return cols, next(c for c in ("shortName", "demangledName", "nameId", "name") if c in cols)
+
+
+def kernel_family(name):
+    return next((f for pat, f in KERNEL_FAMILIES if re.search(pat, name, re.I)), "other")
+
+
+def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_us=20.0, nsys="nsys"):
+    """A family's share_pct is of the summed kernel time in the window, not of its wall span."""
+    with closing(sqlite3.connect(nsys_sqlite(results_dir, nsys))) as con:
 
         def nvtx(name):
-            rows = [
-                r
-                for r in con.execute(
-                    "SELECT e.start, e.end FROM NVTX_EVENTS e LEFT JOIN StringIds s ON s.id = e.textId "
-                    "WHERE e.text = ? OR s.value = ?",
-                    (name, name),
-                )
-                if r[1] is not None
-            ]
-            if len(rows) != 1:
-                raise ValueError(f"NVTX range {name!r} occurs {len(rows)} times; expected once")
-            return rows[0]
+            return nvtx_range(con, name)
 
-        cols = {r[1] for r in con.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
-        col = next(c for c in ("shortName", "demangledName", "nameId", "name") if c in cols)
+        _, col = kernel_columns(con)
 
         def tally(win):
             """win None means everything."""
@@ -207,7 +223,7 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
     families: dict[str, list[int]] = {}
     family_calls: dict[str, list[int]] = {}
     for name, (c, d) in kernels.items():
-        fam = next((f for pat, f in KERNEL_FAMILIES if re.search(pat, name, re.I)), "other")
+        fam = kernel_family(name)
         f = families.setdefault(fam, [0, 0])
         f[0], f[1] = f[0] + c, f[1] + d
         family_calls.setdefault(fam, []).extend(calls.get(name, ()))
@@ -284,3 +300,97 @@ def kv_transfer(run_dir):
     with path.open() as fh:
         rows = [json.loads(line) for line in fh if line.strip()]
     return {"rows_jsonl": str(path), "rows": [{**r["key"], **r["value"]} for r in rows if r["probe"] == "kv_transfer"]}
+
+
+# Perfetto loads a trace json of this many events in a few seconds; a whole-run capture holds far more.
+TIMELINE_MAX_EVENTS = 1_000_000
+TIMELINE_FILE = "kernels.trace.json"
+# CUPTI kernel columns copied into each event's args when the export has them.
+LAUNCH_COLUMNS = (
+    "gridX",
+    "gridY",
+    "gridZ",
+    "blockX",
+    "blockY",
+    "blockZ",
+    "registersPerThread",
+    "staticSharedMemory",
+    "dynamicSharedMemory",
+)
+
+
+def kernel_timeline(results_dir, window=None, nsys="nsys", max_events=TIMELINE_MAX_EVENTS):
+    """Every kernel, memcpy and memset of the window as a Chrome trace json, one process per GPU and one thread per
+    CUDA stream, each kernel tagged with its family, so ui.perfetto.dev shows where a step's time goes.
+
+    A capture over max_events is refused, not cut: a timeline missing events reads as idle GPU time.
+    """
+    results_dir = Path(results_dir)
+    with closing(sqlite3.connect(nsys_sqlite(results_dir, nsys))) as con:
+        cols, name_col = kernel_columns(con)
+        win = nvtx_range(con, window) if window else None
+        bound, args = (" WHERE k.start >= ? AND k.end <= ?", win) if win else ("", ())
+        stream = "k.streamId" if "streamId" in cols else "0"
+        launch = [c for c in LAUNCH_COLUMNS if c in cols]
+        rows = con.execute(
+            f"SELECT k.start, k.end, k.deviceId, {stream}, COALESCE(s.value, 'unknown')"
+            + "".join(f", k.{c}" for c in launch)
+            + f" FROM CUPTI_ACTIVITY_KIND_KERNEL k LEFT JOIN StringIds s ON s.id = k.{name_col}"
+            + bound,
+            args,
+        ).fetchall()
+        mem = []
+        for table, kind in (("CUPTI_ACTIVITY_KIND_MEMCPY", "memcpy"), ("CUPTI_ACTIVITY_KIND_MEMSET", "memset")):
+            table_cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+            if not table_cols:
+                continue
+            table_stream = "k.streamId" if "streamId" in table_cols else "0"
+            mem += [
+                (s, e, dev, st, kind)
+                for s, e, dev, st in con.execute(
+                    f"SELECT k.start, k.end, k.deviceId, {table_stream} FROM {table} k" + bound, args
+                )
+            ]
+    if not rows:
+        raise ValueError("no kernel rows in the trace; was it captured with -t cuda?")
+    if len(rows) + len(mem) > max_events:
+        raise ValueError(f"{len(rows) + len(mem)} events is over {max_events}; name an NVTX range with --kernel-window")
+    t0 = win[0] if win else min(min(r[0] for r in rows), min((m[0] for m in mem), default=rows[0][0]))
+    events = []
+    families: dict[str, int] = {}
+    for s, e, dev, st, name, *launch_values in rows:
+        fam = kernel_family(name)
+        families[fam] = families.get(fam, 0) + 1
+        events.append(
+            {
+                "name": name,
+                "cat": fam,
+                "ph": "X",
+                "ts": (s - t0) / 1e3,
+                "dur": (e - s) / 1e3,
+                "pid": dev,
+                "tid": st,
+                "args": {"family": fam, **dict(zip(launch, launch_values))},
+            }
+        )
+    for s, e, dev, st, kind in mem:
+        events.append(
+            {"name": kind, "cat": kind, "ph": "X", "ts": (s - t0) / 1e3, "dur": (e - s) / 1e3, "pid": dev, "tid": st}
+        )
+    devices = sorted({r[2] for r in rows} | {m[2] for m in mem})
+    streams = sorted({(r[2], r[3]) for r in rows} | {(m[2], m[3]) for m in mem})
+    events += [{"name": "process_name", "ph": "M", "pid": d, "args": {"name": f"GPU {d}"}} for d in devices]
+    events += [
+        {"name": "thread_name", "ph": "M", "pid": d, "tid": st, "args": {"name": f"stream {st}"}} for d, st in streams
+    ]
+    write_atomic(results_dir / TIMELINE_FILE, json.dumps({"traceEvents": events, "displayTimeUnit": "ns"}))
+    return {
+        "file": TIMELINE_FILE,
+        "window": window or "whole capture",
+        "kernels": len(rows),
+        "memops": len(mem),
+        "devices": devices,
+        "streams": len(streams),
+        "kernels_per_family": dict(sorted(families.items(), key=lambda kv: -kv[1])),
+        "open_with": "https://ui.perfetto.dev",
+    }
