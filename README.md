@@ -1,6 +1,6 @@
 # QuettaBench
 
-Measures LLM serving engines on production-shaped workloads, and compares the QuettaServe engine against vLLM per decode step. One command, `qbench`, with four subcommands: `run | profile | compare | export`, and `just provision` for box setup.
+Measures LLM serving engines on production-shaped workloads, and compares the QuettaServe engine against vLLM per decode step. One command, `qbench`, with five subcommands: `run | profile | compare | xval | export`, and `just provision` for box setup.
 
 ## Quickstart
 
@@ -15,6 +15,7 @@ just confirm configs/runs/llama.yaml --agents 256 --allow-unverified   # new box
 just run configs/runs/llama.yaml --set engine.model=/w/llama   # -> results/llama/
 just profile --run results/llama --source metrics --source energy
 just compare results/<ours> results/<theirs>       # compares two results dirs
+just xval configs/runs/agentx.yaml --engines vllm,sglang --set sglang:engine.image=<image>   # one yaml per engine, then one table
 just export --results results/llama --dest <export dir>   # the builders but kernel_tables
 just export --only kernel_tables --results results/probes --kernel-dest ../QuettaSim/data   # -> kernel_data/{graph,eager}/
 ```
@@ -112,6 +113,12 @@ Softmax is timed only where it is its own kernel. `just softmax <gpu>` (`probes/
 
 Both columns time the same quantity: steady-state decode ms per token at a resident batch, pipelined, synchronized only at the ends, at matched (context, batch, tp). The vLLM side is the slope of batch wall time over the step points (`configs/grids.yaml`), refit up to `mode.fit_attempts` times until r2 >= 0.999; the engine side is the bench's pipelined loop (K steps, one sync). `max_seq = ctx + timing_steps + max_seq_headroom` changes only the engine number; the vLLM side uses the model's `max_model_len`. A cell needing more than 80% of the KV tokens left after weights and a 5 GiB per-GPU reserve is skipped, as is one with ctx + max(step_points) + 2 > max_model_len.
 
+### Engines head to head (xval)
+
+`qbench xval <run.yaml> --engines vllm,sglang[,...]` runs the yaml once per engine, the first as the reference, then prints each matrix point's comparison and writes it to `<results-dir>/compare/xval-<point>.json`. Each engine's runs are `results/<run>-<engine>[-<matrix point>]/`. Every engine gets the same Config except what the engine owns (and an adapter refuses an `engine.extra` flag its field table owns, so `kv_cache_dtype` or a quantization cannot differ through it): `engine.image`, `engine.env`, `engine.port`, its own `engine.extra.<engine>` block and `hardware.provision`; an `<engine>:` prefix sets one of those for one engine (`--set sglang:engine.port=30000`), and any other prefixed path is refused. Every engine's launch is translated before the first one starts, so a setting one engine refuses stops the comparison before any GPU time. An engine run that fails is reported and the rest still run. `--dry-run` prints every Config and LaunchSpec; `--report-only` compares runs already on disk.
+
+A serve point is one serving table: the steady window of a session run, or serve's whole run for a single-turn run, each metric as how many times better than the reference (above 1 is better, whether the metric is a latency or a rate). A run's ratios are withheld, with the reason named, when it is not comparable on its own, its `plan_hash` differs, its shared setup differs, its GPU or weights revision differs, its server's startup log shows a different tensor, pipeline or data parallel size, prefix caching, chunked prefill or speculative decoding on or off (a server whose log qbench did not read, as an attached one, withholds: nothing about it is known), two runs of one engine differ in any way `qbench compare --servers` names, its latency rules differ, or its window workload mix differs past 5%. A run with no steady window has no numbers. A grid point pairs each engine's cells with the reference's, as `qbench compare` does. `qbench compare` on two serve run dirs prints the same serving table, the second dir as the reference.
+
 ### Withhold rules
 
 The table prints a ratio only for like with like. It is withheld when the method differs (criterion groups synchronize every iteration; force with `--allow-method-mismatch`), when quantization differs (`QUANT MISMATCH`), and when serving topology differs (`SERVING MISMATCH`). KV dtype mismatches are flagged `KV`, rows at `bs >= comm_bound_bs` `COMM` (the TP allreduce dominates and is node-specific), fits with r2 < 0.999 `LOW R2`, eager engine loops `EAGER`. Baselines older than 14 days warn, and NCCL settings that differ between the sides print `NCCL MISMATCH`.
@@ -175,13 +182,14 @@ llama is verified. deepseek, qwen, qwen3, glm53 and glm53flash are bring-up (`ve
 ## Layout
 
 ```
-quettabench/cli.py        qbench: run | profile | compare | export
+quettabench/cli.py        qbench: run | profile | compare | xval | export
 quettabench/runner.py     run: load, build the Trace, translate, launch, drive, serve, write
 quettabench/provision.py  box setup, --dry-run plan, MISSING: and stop
 quettabench/config/       schema (with topology rules), loader (yaml + --set + env), env_map
 quettabench/workloads/    traces: live (with the profiles registry), sessions, agentx, grid; arrival schedules
 quettabench/engines/      adapters (vllm, sglang, quettaserve), drivers (with the reference adapter), launcher
 quettabench/compare.py   pairs two runs' cells; serving table; withhold rules; agreement rows
+quettabench/xval.py      one yaml per engine through the runner, then compare's tables
 quettabench/modes/serve.py  the one measurement procedure: replay, sessions, grid cells
 quettabench/metrics/      percentiles, step fit, the results writer
 quettabench/profiling/    sources the profiler attaches with

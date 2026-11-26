@@ -4,7 +4,7 @@ What the repo is, where each thing lives, and the rules every commit keeps. Read
 
 ## What this repo is
 
-QuettaBench is a measurement harness. It has one command, `qbench`, with four subcommands: `run | profile | compare | export`; `just provision` sets the box up. It has one measurement procedure, `quettabench/modes/serve.py`. Three structs flow one way, `Config -> LaunchSpec -> RequestResult`, and nothing flows back. Every measurement lands in one results layer, `results/<run>/`, and leaves the repo by `quettabench/export/quettasim.py`; the probe runs also leave by `just mirror-up` (below).
+QuettaBench is a measurement harness. It has one command, `qbench`, with five subcommands: `run | profile | compare | xval | export`; `just provision` sets the box up. It has one measurement procedure, `quettabench/modes/serve.py`. Three structs flow one way, `Config -> LaunchSpec -> RequestResult`, and nothing flows back. Every measurement lands in one results layer, `results/<run>/`, and leaves the repo by `quettabench/export/quettasim.py`; the probe runs also leave by `just mirror-up` (below).
 
 ## Layout
 
@@ -19,6 +19,7 @@ QuettaBench is a measurement harness. It has one command, `qbench`, with four su
 - Probes and profiler sources may send requests to an engine that launcher.py started, to measure engine-level behaviour; they never start an engine or a server and never write outside results/ (`serving_decode_grid`'s request shards are `multiprocessing` children of the probe, listed under "Who writes" below). Today that is the probes `serving_decode_grid` and `serving_stage_split`, and the profiling sources `frontend` and `pd_proxy_overhead` (`profiling/client_side.py`) and gsm8k (`energy_cost_accuracy.py`). Their `--out` paths are the caller's; nothing checks that they stay under results/. Those that take an endpoint instead (`serving_stage_split --no-launch`) may drive an operator-provided server that launcher.py did not start; the operator owns that server.
 - The docker launch backend is validated on one cuda host (the qbench image, 15-cell grid within 1.5% of a local install); its rocm, tpu and neuron device flags are tested against mocks only.
 - `quettabench/compare.py`: reads run files; its only write is the report json (default `results/compare/`). Two serve run dirs are also checked for server parity: every way their `server_observed` differs (argv without the port, the server env, vLLM version, weights revision, KV tokens, concurrency, speculative config, parallelism) is a `SERVER DIFF` line, and `qbench compare --servers a b` runs that check alone, exiting 1 on a difference. A ranking table names every difference or has none. Two serve run dirs also get a serving table (`ServingComparison`): one window per run (steady, or serve's whole run for single-turn runs), each metric as how many times better than the reference, a run's ratios withheld with the reason named when its plan, shared setup (`setup_diff`: every config path but `ENGINE_OWNED`), GPU, weights revision or startup-log setup (`EFFECTIVE_SETUP`; a log not read counts as a difference) differs, or two runs of one engine differ in `server_parity`. Two runs whose window workload mixes (`steady.workload_mix`: input, output and uncached prefill tokens, realized tool wait, session turns) differ by more than 5% in any p50 or mean have every ratio withheld, with the field named. Two serve runs whose sections state a different `percentile_method` or `tpot_rule`, or whose run.json `schema_version` differs, get a `RULE DIFF` line naming the field with both values and every ratio withheld unless `compare.allow_method_mismatch`.
+- `quettabench/xval.py`: `qbench xval`, one run yaml on several engines. It loads the yaml once per engine (an `<engine>:` `--set` prefix reaches only `ENGINE_OWNED` paths), refuses a point whose engines' shared setup differs, builds every engine's launch (docker argv included) and empties or refuses every run dir (`runner.prepare_runs`) before the first starts, runs each Config through `runner.run_configs`, and reads the runs through compare. It starts nothing itself.
 - `quettabench/export/quettasim.py`: the only measurement code that writes outside the repo; its builders are `tp_comm`, `roofline_utils`, `serving_decode_grid` and `kernel_tables`; `provision.py` sets the box up outside it (below).
 - `configs/`: `models/` holds per-model facts, once. `runs/` reference a model and never restate its facts. `grids.yaml` holds the grids and step points, `hardware/` the link profiles, `workloads.yaml` every workload profile by name.
 - `data/`: fetch scripts. Never imported by `quettabench/`, enforced by `tests/contracts/test_imports.py`. `fetch.py` downloads the AgentX corpus (`agentx_062126.jsonl`, `agentx_062126_256k.jsonl`) from Hugging Face and the rest from R2.
@@ -31,7 +32,7 @@ QuettaBench is a measurement harness. It has one command, `qbench`, with four su
 
 One line each; everything else follows section 2 "Target layout".
 
-- The xval door is named `compare`: the subcommand is `qbench compare`, its module `quettabench/compare.py`, its results dir `results/compare/` and its config section `compare`; the structure doc calls the concept `xval`. The structure doc also calls the subcommands "doors"; the code and docs say subcommands.
+- The structure doc's xval door is two subcommands: `qbench compare` (`quettabench/compare.py`, results dir `results/compare/`, config section `compare`) reads two results, and `qbench xval` (`quettabench/xval.py`) runs one yaml per engine through the runner and reads them with compare's rules. The structure doc also calls the subcommands "doors"; the code and docs say subcommands.
 - The justfile also carries the kernel probe recipes, `probe`, `remote-probe`, `serving-profile`, `profile-gpu`, `gpu-info`, `hooks`, `image`, `fetch`, `confirm` and the `mirror-*` R2 recipes, beyond section 2's nine, and has no `sweep`: `just run` runs every point of a `matrix:`.
 - The probe recipes (`just probe`, the kernel recipes, `remote-probe`) run `python -m quettabench.probes.<name>`, a second way in beside `qbench run` `mode: probe`: torchrun needs a module path per rank, a remote host gets only the probe package, and a live-server probe names its output file; both ways in record through `run_recorded` or `run_probe` into the same `run.json` and `rows.jsonl`.
 - `runner.py` is about 500 lines, not under 100: it also holds `build_trace(cfg)`, which picks the Trace a Config names, and runs probe-mode runs, matrix sweeps, the in-process env pins and the run dir rules.
@@ -84,6 +85,7 @@ Every writer and every process starter, exactly:
 - `profiling/client_side.py`: the frontend source's JSON at `--out`, when given, and the pd_proxy_overhead source's CSV at `--out`.
 - `workloads/tokenize.py`: the tokenized request jsonl at `--out`.
 - `compare.py`: its report json (default `results/compare/`).
+- `xval.py`: one report json per matrix point, `<results-dir>/compare/xval-<point>.json`; its runs are written by the runner as any run is.
 - `tools/confirm/confirm.py`: `results/confirm/confirm.json` and a log per phase under `--results-dir` (default `results/confirm/`); starts the fake server and the qbench runs as subprocesses.
 - `tools/confirm/fake_server.py`: its `--log` jsonl (and `<log>.w<k>` per extra worker); starts its `--workers` processes.
 - `export/quettasim.py`: the QuettaSim tables at `--dest`, and the kernel tables, built from the ok probe runs' `rows.jsonl`, under `--kernel-dest` (QuettaSim's data root), outside the repo.
@@ -93,7 +95,7 @@ Every writer and every process starter, exactly:
 
 ## Laws
 
-1. The runner launches (probes start a server only through the launcher), the profiler attaches, compare and export read.
+1. The runner launches (probes start a server only through the launcher), the profiler attaches, compare and export read; xval runs through the runner and reads through compare.
 2. Every measured run's requests go through `serve.py`; the probe and profiler exception above is the only other code that sends requests.
 3. One hash: workloads compute it, serve gates on it, compare joins on it.
 4. A number that is not comparable is withheld, not footnoted.

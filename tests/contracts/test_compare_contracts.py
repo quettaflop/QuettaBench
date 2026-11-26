@@ -19,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from quettabench import compare
+from quettabench import compare, xval
 from quettabench.config import loader
 from quettabench.config.schema import ConfigError, check_ep_legal
 from quettabench.engines import observe
@@ -1468,6 +1468,82 @@ class EffectiveSetup(unittest.TestCase):
             table = serving(td, serving_run(td, "v"), ours)
         self.assertEqual(len(table.withheld["sglang"]), 1)
         self.assertIn("server setup not observed in s", table.withheld["sglang"][0])
+
+
+XVAL_SETS = [
+    "hardware.launcher=attach",
+    "mode.concurrency+engine.extra.vllm.max_cudagraph_capture_size=[[8, 64]]",
+]
+
+
+class Xval(unittest.TestCase):
+    def test_an_engine_prefix_scopes_only_engine_owned_paths(self):
+        sets = xval.EngineSets.parse(
+            ["mode.warmup=1", "sglang:engine.image=s:1", "vllm:engine.port=9"], ["vllm", "sglang"]
+        )
+        self.assertEqual(sets.shared, ("mode.warmup=1",))
+        self.assertEqual(sets.scoped, {"vllm": ["engine.port=9"], "sglang": ["engine.image=s:1"]})
+        for item in ("sglang:mode.concurrency=4", "engine.name=vllm", "trtllm:engine.port=1"):
+            with self.subTest(item), self.assertRaises(ConfigError):
+                xval.EngineSets.parse([item], ["vllm", "sglang"])
+
+    def test_each_matrix_point_runs_once_per_engine_under_one_point_name(self):
+        sets = xval.EngineSets.parse(XVAL_SETS, ["vllm", "sglang"])
+        (point,) = xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
+        self.assertEqual(point.name, "agentx-concurrency8-max_cudagraph_capture_size64")
+        self.assertEqual(
+            [c.run_name for c in point.configs],
+            [f"agentx-{e}-concurrency8-max_cudagraph_capture_size64" for e in ("vllm", "sglang")],
+        )
+
+    def test_a_launch_one_engine_refuses_stops_xval_before_any_run(self):
+        argv = [REPO / "configs" / "runs" / "agentx.yaml", "--engines", "vllm,sglang", "--allow-unverified"]
+        argv += [a for s in XVAL_SETS for a in ("--set", s)] + ["--set", "engine.instrumentation=torch"]
+        with mock.patch.object(xval.runner, "run_configs") as runs, self.assertRaises(SystemExit) as stop:
+            xval.main([str(a) for a in argv])
+        runs.assert_not_called()
+        self.assertIn("instrumentation=torch", str(stop.exception.code))
+
+    def test_an_engine_that_fails_is_reported_and_the_next_engine_still_runs(self):
+        sets = xval.EngineSets.parse(XVAL_SETS, ["vllm", "sglang"])
+        points = xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
+        with mock.patch.object(
+            xval.runner, "run_configs", side_effect=[TimeoutError("server never healthy"), 0]
+        ) as runs:
+            failed = xval.run_each(points, "results", True)
+        self.assertEqual(runs.call_count, 2)
+        self.assertEqual(failed, [f"{points[0].configs[0].run_name}: TimeoutError: server never healthy"])
+
+    def test_a_dir_that_already_holds_a_run_stops_xval_before_any_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            serving_run(td, "agentx-sglang-concurrency8-max_cudagraph_capture_size64", "sglang")
+            argv = [REPO / "configs" / "runs" / "agentx.yaml", "--engines", "vllm,sglang", "--allow-unverified"]
+            argv += [a for s in XVAL_SETS for a in ("--set", s)] + ["--results-dir", td]
+            with mock.patch.object(xval.runner, "run_one") as runs, self.assertRaises(SystemExit) as stop:
+                xval.main([str(a) for a in argv])
+        runs.assert_not_called()
+        self.assertIn("already holds a run", str(stop.exception.code))
+
+    def test_report_only_writes_one_serving_report_per_point(self):
+        with tempfile.TemporaryDirectory() as td:
+            for engine in ("vllm", "sglang"):
+                serving_run(td, f"agentx-{engine}-concurrency8-max_cudagraph_capture_size64", engine)
+            argv = [REPO / "configs" / "runs" / "agentx.yaml", "--engines", "vllm,sglang", "--allow-unverified"]
+            argv += [a for s in XVAL_SETS for a in ("--set", s)] + ["--report-only", "--results-dir", td]
+            with (
+                contextlib.redirect_stdout(io.StringIO()) as out,
+                mock.patch.object(xval.runner, "run_configs") as runs,
+            ):
+                code = xval.main([str(a) for a in argv])
+            report = json.loads(
+                (Path(td) / "compare" / "xval-agentx-concurrency8-max_cudagraph_capture_size64.json").read_text()
+            )
+        runs.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertIn("SERVING window steady", out.getvalue())
+        self.assertEqual(report["engines"], ["vllm", "sglang"])
+        # The fixture's configs differ from the yaml's, but both runs share theirs, so nothing is withheld.
+        self.assertEqual(report["serving"]["withheld"], {"vllm": [], "sglang": []})
 
 
 if __name__ == "__main__":

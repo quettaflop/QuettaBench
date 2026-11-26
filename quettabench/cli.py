@@ -11,6 +11,7 @@ from quettabench.engines.base import UnsupportedField
 SUBCOMMANDS = {
     "profile": "quettabench.profiler",
     "compare": "quettabench.compare",
+    "xval": "quettabench.xval",
     "export": "quettabench.export.quettasim",
 }
 

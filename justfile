@@ -64,6 +64,10 @@ profile *args:
 compare *args:
     {{python_bin}} -m quettabench.cli compare {{args}}
 
+# One run yaml on several engines, then each engine against the first
+xval *args:
+    {{python_bin}} -m quettabench.cli xval {{args}}
+
 test:
     python3 -m pytest tests -q
 

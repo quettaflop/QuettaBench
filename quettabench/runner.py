@@ -494,14 +494,28 @@ def main(
     reuse_server=False,
 ):
     sets = [*overrides, *(["allow_unverified=true"] if allow_unverified else [])]
-    cfgs = loader.load(run_yaml, sets)
+    return run_configs(loader.load(run_yaml, sets), dry, results_dir, allow_unverified, overwrite, reuse_server)
+
+
+def prepare_runs(cfgs, results_dir="results", overwrite=False):
+    """The checks every run passes before the first one starts, and each run dir emptied or refused; xval calls it
+    over all its engines' Configs so a leftover dir stops it before any GPU time."""
     for cfg in cfgs:
         if cfg.mode.mode == "probe":
             check_probe(cfg)
-    if not dry:
-        refuse_mixed_in_process(cfgs)
+    refuse_mixed_in_process(cfgs)
+    for cfg in cfgs:
+        clear_run_dir(Path(results_dir) / cfg.run_name, overwrite, results_dir)
+
+
+def run_configs(cfgs, dry=False, results_dir="results", allow_unverified=False, overwrite=False, reuse_server=False):
+    """Run loaded Configs in order, each into results/<run_name>/; xval hands its engines' Configs here."""
+    if dry:
         for cfg in cfgs:
-            clear_run_dir(Path(results_dir) / cfg.run_name, overwrite, results_dir)
+            if cfg.mode.mode == "probe":
+                check_probe(cfg)
+    else:
+        prepare_runs(cfgs, results_dir, overwrite)
     exported: set[str] = set()
     if dry:
         for cfg in cfgs:

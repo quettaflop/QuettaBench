@@ -18,4 +18,5 @@ A `--set` naming a matrix axis replaces its choices, so `--set 'mode.concurrency
 A whole `engine.extra.<engine>` from a higher layer replaces the block.
 `engine.extra.vllm` and `engine.extra.sglang` scalars become server flags (`chunked_prefill_size: 4096` is `--chunked-prefill-size 4096`, `true` a bare switch, `false` nothing); a key the adapter's table already sets is refused.
 Unknown keys are refused.
+`qbench xval` takes the same `--set`, given to every engine; an `<engine>:` prefix (`--set sglang:engine.image=...`) sets a path for that engine only, and only a path the engine owns: `engine.image`, `engine.env`, `engine.port`, `engine.extra`, `hardware.provision`.
 `just dry-run` prints every value with its origin.
