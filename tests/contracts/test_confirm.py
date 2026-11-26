@@ -46,7 +46,7 @@ hardware:
   launcher: attach
 matrix:
   workload.source: [swebench-qwen-multiturn-medium]
-  mode.concurrency+engine.extra.vllm.max_cudagraph_capture_size:
+  mode.concurrency+engine.graph_max_batch:
   - [2, 64]
   - [4, 256]
 """
@@ -91,7 +91,7 @@ class MatrixPinning(unittest.TestCase):
                 confirm.first_point(path),
                 [
                     'workload.source=["swebench-qwen-multiturn-medium"]',
-                    "mode.concurrency+engine.extra.vllm.max_cudagraph_capture_size=[[2, 64]]",
+                    "mode.concurrency+engine.graph_max_batch=[[2, 64]]",
                 ],
             )
             path.write_text("engine:\n  model: m\n")

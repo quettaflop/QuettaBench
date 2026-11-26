@@ -6,14 +6,14 @@ How a run yaml's `matrix:` expands into runs, and how `--set` and the other laye
 
 A `matrix:` makes one run per point of its axes' product, all from one `just run`.
 An axis is a dotted path with a list of choices, as in `mode.concurrency: [8, 32]`.
-Paths joined by `+` are one axis that moves together: each choice lists one value per path, as in `mode.concurrency+engine.extra.vllm.max_num_seqs: [[8, 64], [32, 256]]`.
+Paths joined by `+` are one axis that moves together: each choice lists one value per path, as in `mode.concurrency+engine.max_running: [[8, 64], [32, 256]]`.
 Each point gets its own `results/<run>/`, named by the run name and the point's values.
 
 ## Overrides
 
 Precedence, highest first: `--set` > env > run yaml > model yaml > hardware yaml > schema defaults.
 Env reaches the config only through `config/env_map.py`, the only reader of `os.environ`.
-A `--set` naming a matrix axis replaces its choices, so `--set 'mode.concurrency+engine.extra.vllm.max_num_seqs=[[32, 256]]'` runs that point alone.
+A `--set` naming a matrix axis replaces its choices, so `--set 'mode.concurrency+engine.max_running=[[32, 256]]'` runs that point alone.
 `engine.extra.<engine>.<flag>` sets one flag in that engine's extra block and keeps the rest.
 A whole `engine.extra.<engine>` from a higher layer replaces the block.
 `engine.extra.vllm` and `engine.extra.sglang` scalars become server flags (`chunked_prefill_size: 4096` is `--chunked-prefill-size 4096`, `true` a bare switch, `false` nothing); a key the adapter's table already sets is refused.

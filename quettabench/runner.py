@@ -401,8 +401,7 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
         )
     else:
         writer.provenance.update(server_env_record(cfg, spec, backend))
-        revision = cfg.engine.extra.get("vllm", {}).get("revision")
-        weights, why = serve.weights_revision(cfg.engine.model, revision, cfg.hardware.hf_home)
+        weights, why = serve.weights_revision(cfg.engine.model, cfg.engine.revision, cfg.hardware.hf_home)
         writer.provenance.update(weights_revision=weights, weights_revision_why=why)
     # Build the trace first so a bad workload fails before a long load.
     trace = build_trace(cfg, allow_unverified=allow_unverified) if adapter.needs_server(cfg) else None

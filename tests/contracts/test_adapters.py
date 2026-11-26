@@ -135,7 +135,8 @@ class ServerArgv(unittest.TestCase):
                     "engine.kv_cache_dtype=fp8",
                     "engine.ep=true",
                     "engine.gpu_util=0.95",
-                    "engine.extra.vllm={max_num_seqs: 32, max_num_batched_tokens: 4096}",
+                    "engine.max_running=32",
+                    "engine.prefill_chunk_tokens=4096",
                 ],
             ).server_argv
         )
@@ -340,6 +341,48 @@ def flag_value(argv, name):
     return argv[argv.index(name) + 1]
 
 
+SHARED_LIMITS = (
+    "engine.max_running=48",
+    "engine.prefill_chunk_tokens=8192",
+    "engine.graph_max_batch=64",
+    "engine.revision=abc123",
+)
+
+
+class SharedSchedulerLimits(unittest.TestCase):
+    def test_each_engine_gets_one_setting_under_its_own_flag(self):
+        vllm_spec = engine_spec_for("llama", sets=list(SHARED_LIMITS))
+        sglang_argv = list(sglang_spec(*SHARED_LIMITS).server_argv)
+        flags = {
+            "vllm": ("--max-num-seqs", "--max-num-batched-tokens", "--max-cudagraph-capture-size", "--revision"),
+            "sglang": ("--max-running-requests", "--chunked-prefill-size", "--cuda-graph-max-bs-decode", "--revision"),
+        }
+        for engine, argv in (("vllm", list(vllm_spec.server_argv)), ("sglang", sglang_argv)):
+            got = [flag_value(argv, name) for name in flags[engine]]
+            self.assertEqual(got, ["48", "8192", "64", "abc123"], engine)
+        self.assertEqual(
+            {k: vllm_spec.engine_kwargs[k] for k in ("max_num_seqs", "max_num_batched_tokens", "revision")},
+            {"max_num_seqs": 48, "max_num_batched_tokens": 8192, "revision": "abc123"},
+        )
+
+    def test_unset_leaves_the_engine_default_and_no_flag(self):
+        for argv in (list(engine_spec_for("llama").server_argv), list(sglang_spec().server_argv)):
+            for name in ("--max-num-seqs", "--max-running-requests", "--cuda-graph-max-bs-decode", "--revision"):
+                self.assertNotIn(name, argv)
+
+    def test_extra_may_not_carry_them_either(self):
+        for engine, key in (("vllm", "max_num_seqs"), ("sglang", "cuda_graph_max_bs_decode"), ("sglang", "revision")):
+            with self.subTest(engine=engine, key=key), self.assertRaises(base.UnsupportedField):
+                (cfg,) = loader.load(
+                    RUNS / "llama.yaml", [*PINNED, f"engine.name={engine}", f"engine.extra.{engine}.{key}=8"], env={}
+                )
+                base.get(engine).translate(cfg)
+
+    def test_a_graph_size_with_graphs_off_is_refused(self):
+        with self.assertRaisesRegex(ConfigError, "graph_max_batch sizes CUDA graphs"):
+            loader.load(RUNS / "llama.yaml", [*PINNED, "engine.graph_max_batch=64", "engine.cudagraph=false"], env={})
+
+
 class SglangArgv(unittest.TestCase):
     def test_llama_is_the_sglang_launch_server_argv(self):
         spec = sglang_spec()
@@ -398,9 +441,11 @@ class SglangArgv(unittest.TestCase):
 
     def test_extra_scalars_are_flags_after_the_table_and_may_not_restate_it(self):
         spec = sglang_spec(
-            "engine.extra.sglang={chunked_prefill_size: 4096, enable_hierarchical_cache: true, x: false}"
+            "engine.extra.sglang={schedule_conservativeness: 0.8, enable_hierarchical_cache: true, x: false}"
         )
-        self.assertEqual(list(spec.server_argv[-3:]), ["--chunked-prefill-size", "4096", "--enable-hierarchical-cache"])
+        self.assertEqual(
+            list(spec.server_argv[-3:]), ["--schedule-conservativeness", "0.8", "--enable-hierarchical-cache"]
+        )
         self.assertNotIn("--x", spec.server_argv)
         for value in ("{tp_size: 2}", "{mem_fraction_static: 0.5}", "{enable_metrics: true}", "{bs: [1, 2]}"):
             with self.subTest(value=value), self.assertRaises(base.UnsupportedField):

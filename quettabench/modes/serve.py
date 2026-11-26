@@ -1027,7 +1027,7 @@ WEIGHT_FILES = ("config.json", "model.safetensors.index.json")
 def weights_revision(model, revision=None, cache_dir=None) -> tuple[str | None, str | None]:
     """The weights a server loading model resolves to now, and why when that cannot be told. A local dir is a sha256
     over WEIGHT_FILES; a Hugging Face id is the snapshot cached under cache_dir (hardware.hf_home) for revision
-    (extra.vllm.revision), refs/main without one, which another tool's download can move."""
+    (engine.revision), refs/main without one, which another tool's download can move."""
     if os.path.isdir(model):
         files = [f for f in WEIGHT_FILES if os.path.isfile(os.path.join(model, f))]
         if not files:

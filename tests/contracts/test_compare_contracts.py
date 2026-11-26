@@ -1472,7 +1472,7 @@ class EffectiveSetup(unittest.TestCase):
 
 XVAL_SETS = [
     "hardware.launcher=attach",
-    "mode.concurrency+engine.extra.vllm.max_cudagraph_capture_size=[[8, 64]]",
+    "mode.concurrency+engine.graph_max_batch=[[8, 64]]",
 ]
 
 
@@ -1490,10 +1490,10 @@ class Xval(unittest.TestCase):
     def test_each_matrix_point_runs_once_per_engine_under_one_point_name(self):
         sets = xval.EngineSets.parse(XVAL_SETS, ["vllm", "sglang"])
         (point,) = xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
-        self.assertEqual(point.name, "agentx-concurrency8-max_cudagraph_capture_size64")
+        self.assertEqual(point.name, "agentx-concurrency8-graph_max_batch64")
         self.assertEqual(
             [c.run_name for c in point.configs],
-            [f"agentx-{e}-concurrency8-max_cudagraph_capture_size64" for e in ("vllm", "sglang")],
+            [f"agentx-{e}-concurrency8-graph_max_batch64" for e in ("vllm", "sglang")],
         )
 
     def test_a_launch_one_engine_refuses_stops_xval_before_any_run(self):
@@ -1516,7 +1516,7 @@ class Xval(unittest.TestCase):
 
     def test_a_dir_that_already_holds_a_run_stops_xval_before_any_run(self):
         with tempfile.TemporaryDirectory() as td:
-            serving_run(td, "agentx-sglang-concurrency8-max_cudagraph_capture_size64", "sglang")
+            serving_run(td, "agentx-sglang-concurrency8-graph_max_batch64", "sglang")
             argv = [REPO / "configs" / "runs" / "agentx.yaml", "--engines", "vllm,sglang", "--allow-unverified"]
             argv += [a for s in XVAL_SETS for a in ("--set", s)] + ["--results-dir", td]
             with mock.patch.object(xval.runner, "run_one") as runs, self.assertRaises(SystemExit) as stop:
@@ -1527,7 +1527,7 @@ class Xval(unittest.TestCase):
     def test_report_only_writes_one_serving_report_per_point(self):
         with tempfile.TemporaryDirectory() as td:
             for engine in ("vllm", "sglang"):
-                serving_run(td, f"agentx-{engine}-concurrency8-max_cudagraph_capture_size64", engine)
+                serving_run(td, f"agentx-{engine}-concurrency8-graph_max_batch64", engine)
             argv = [REPO / "configs" / "runs" / "agentx.yaml", "--engines", "vllm,sglang", "--allow-unverified"]
             argv += [a for s in XVAL_SETS for a in ("--set", s)] + ["--report-only", "--results-dir", td]
             with (
@@ -1535,9 +1535,7 @@ class Xval(unittest.TestCase):
                 mock.patch.object(xval.runner, "run_configs") as runs,
             ):
                 code = xval.main([str(a) for a in argv])
-            report = json.loads(
-                (Path(td) / "compare" / "xval-agentx-concurrency8-max_cudagraph_capture_size64.json").read_text()
-            )
+            report = json.loads((Path(td) / "compare" / "xval-agentx-concurrency8-graph_max_batch64.json").read_text())
         runs.assert_not_called()
         self.assertEqual(code, 0)
         self.assertIn("SERVING window steady", out.getvalue())

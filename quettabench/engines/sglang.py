@@ -62,6 +62,10 @@ FIELDS = {
     "prefix_caching": switch_off("--disable-radix-cache"),
     "cudagraph": cuda_graphs,
     "serving_style": aggregated_only,
+    "max_running": unless(None, "--max-running-requests"),
+    "prefill_chunk_tokens": unless(None, "--chunked-prefill-size"),
+    "graph_max_batch": unless(None, "--cuda-graph-max-bs-decode"),  # 0.5.23 splits --cuda-graph-max-bs by phase
+    "revision": unless(None, "--revision"),
 }
 
 # Every flag the table and translate can set, whether or not this run's value emits one: engine.extra may not set
@@ -83,6 +87,10 @@ TABLE_FLAGS = frozenset(
         "disable_cuda_graph",
         "cuda_graph_backend_decode",
         "cuda_graph_backend_prefill",
+        "max_running_requests",
+        "chunked_prefill_size",
+        "cuda_graph_max_bs_decode",
+        "revision",
     }
 )
 

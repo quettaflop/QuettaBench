@@ -60,6 +60,16 @@ FIELDS = {
         lambda v: {} if v else {"compilation_config": {"cudagraph_mode": "NONE"}},
     ),
     "serving_style": (lambda v: [], aggregated_only),
+    "max_running": (unless(None, "--max-num-seqs"), kw_when("max_num_seqs", lambda v: v is not None)),
+    "prefill_chunk_tokens": (
+        unless(None, "--max-num-batched-tokens"),
+        kw_when("max_num_batched_tokens", lambda v: v is not None),
+    ),
+    "graph_max_batch": (
+        unless(None, "--max-cudagraph-capture-size"),
+        kw_when("max_cudagraph_capture_size", lambda v: v is not None),
+    ),
+    "revision": (unless(None, "--revision"), kw_when("revision", lambda v: v is not None)),
 }
 
 # Every flag the table can set, whether or not this run's value emits one: engine.extra may not set them (law 5),
@@ -79,6 +89,10 @@ TABLE_FLAGS = frozenset(
         "enable_prefix_caching",
         "no_enable_prefix_caching",
         "enforce_eager",
+        "max_num_seqs",
+        "max_num_batched_tokens",
+        "max_cudagraph_capture_size",
+        "revision",
     }
 )
 

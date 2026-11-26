@@ -88,6 +88,12 @@ class EngineCfg:
     prefix_caching: bool = False
     serving_style: str = "aggregated"
     cudagraph: bool = True  # false: --enforce-eager
+    # Scheduler limits every serving engine has under its own flag name; None leaves the engine's default, which the
+    # startup log records. An xval sets them once, so both engines get the same value.
+    max_running: int | None = None  # requests decoded at once
+    prefill_chunk_tokens: int | None = None  # prefill tokens one scheduler step takes
+    graph_max_batch: int | None = None  # largest batch a CUDA graph is captured for
+    revision: str | None = None  # the weights' Hugging Face revision; run.json's weights_revision resolves it
     port: int = 8000
     instrumentation: str = "none"  # armed at launch: none | nsys | torch
     image: str | None = None  # the server's docker image; required by hardware.launcher=docker

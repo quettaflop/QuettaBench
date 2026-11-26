@@ -273,11 +273,11 @@ def launch_server(model, port, gpu_mem, max_model_len, api_key, run_dir, tp, max
         gpu_util=gpu_mem,
         max_model_len=max_model_len,
         prefix_caching=False,
+        max_running=max_num_seqs,
+        prefill_chunk_tokens=max_num_batched_tokens,
         vllm_flags={
             "served_model_name": "llama",
             "host": "127.0.0.1",
-            "max_num_seqs": max_num_seqs,
-            "max_num_batched_tokens": max_num_batched_tokens,
             "api_key": api_key,
             "no_enable_log_requests": True,
         },

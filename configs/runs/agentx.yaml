@@ -45,7 +45,7 @@ mode:
 hardware:
   ready_timeout_s: 10800  # the prefetch load took 75 minutes on H200
 matrix:
-  mode.concurrency+engine.extra.vllm.max_cudagraph_capture_size:
+  mode.concurrency+engine.graph_max_batch:
   - [8, 64]
   - [32, 256]
   - [128, 1024]

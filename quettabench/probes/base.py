@@ -180,6 +180,8 @@ def launch_vllm(
     prefix_caching: bool,
     tp: int = 1,
     gpu_util: float = 0.9,
+    max_running: int | None = None,
+    prefill_chunk_tokens: int | None = None,
     vllm_flags: dict | None = None,
     timeout_s: int = 1800,
 ):
@@ -195,6 +197,8 @@ def launch_vllm(
         gpu_util=gpu_util,
         max_model_len=max_model_len,
         prefix_caching=prefix_caching,
+        max_running=max_running,
+        prefill_chunk_tokens=prefill_chunk_tokens,
         extra={"vllm": dict(vllm_flags or {})},
     )
     hardware = _RUN_CFG.hardware if _RUN_CFG else HardwareCfg()

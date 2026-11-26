@@ -55,12 +55,17 @@ REQUEST_FIELD_ENGINES = ("vllm", "sglang")
 SLOWEST_TOKEN_S = 0.2
 # The AgentX corpora, largest context first: workload.source=agentx takes the first the served context holds.
 AGENTX_PROFILES = ("agentx-1m", "agentx-256k")
+# Ranged paths whose None means the engine's own default.
+UNSET_OK = ("engine.max_running", "engine.prefill_chunk_tokens", "engine.graph_max_batch")
 # At most 200 chars (clear_run_dir's sibling name must fit in 255), no trailing '.'.
 RUN_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9_-])?")
 RESERVED_RUN_NAMES = ("probes", "compare", "baselines")
 # None is no bound.
 RANGES = {
     "mode.concurrency": (1, None),
+    "engine.max_running": (1, None),
+    "engine.prefill_chunk_tokens": (1, None),
+    "engine.graph_max_batch": (1, None),
     "workload.num_requests": (1, None),
     "mode.warmup": (0, None),
     "mode.discard_first": (0, None),
@@ -276,6 +281,8 @@ def _validate(values, origins, allow_unverified, where):
         if values[path] not in allowed:
             raise ConfigError(f"{where}: unknown {path.rsplit('.', 1)[-1]} {values[path]!r}; use {_one_of(allowed)}")
     for path, (low, high) in RANGES.items():
+        if values[path] is None and path in UNSET_OK:
+            continue
         if isinstance(values[path], bool) or not isinstance(values[path], (int, float)):
             raise ConfigError(f"{where}: {path} must be a number, got {values[path]!r}")
         if (low is not None and values[path] < low) or (high is not None and values[path] > high):
@@ -293,6 +300,8 @@ def _validate(values, origins, allow_unverified, where):
     backend = values["hardware.backend"]
     if backend == "tpu" and values["engine.dtype"] in ("float16", "half"):
         raise ConfigError(f"{where}: TPU has no fp16; set engine.dtype=bfloat16")
+    if values["engine.graph_max_batch"] is not None and not values["engine.cudagraph"]:
+        raise ConfigError(f"{where}: engine.graph_max_batch sizes CUDA graphs, which engine.cudagraph=false turns off")
     if backend in OTHER_ACCELERATORS and values["engine.instrumentation"] == "nsys":
         raise ConfigError(f"{where}: nsys traces CUDA; hardware.backend={backend} has none")
     if values["engine.name"] == "quettaserve" and backend in OTHER_ACCELERATORS:
