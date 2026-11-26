@@ -14,7 +14,8 @@ from quettabench.metrics.results import redact, redact_argv
 # The startup log's settings are in its first lines; a long run's log can run to gigabytes.
 LOG_HEAD_BYTES = 4 << 20
 
-# vLLM startup log lines (0.31): one value each, the first match.
+# vLLM startup log lines (0.31, 0.34): one value each, the first match. max_num_seqs is in the non-default args line
+# only when set; the scheduler states the prefill token budget whenever chunked prefill is on.
 VLLM_LOG_SETTINGS: dict[str, tuple[str, Callable]] = {
     "tensor_parallel_size": (r"tensor_parallel_size=(\d+)", int),
     "pipeline_parallel_size": (r"pipeline_parallel_size=(\d+)", int),
@@ -27,6 +28,8 @@ VLLM_LOG_SETTINGS: dict[str, tuple[str, Callable]] = {
         r"""['"]cudagraph_capture_sizes['"]: \[([\d, ]*)\]""",
         lambda v: [int(x) for x in v.split(",") if x.strip()],
     ),
+    "max_running": (r"(?:'max_num_seqs': |max_num_seqs=)(\d+)", int),
+    "prefill_chunk_tokens": (r"(?:'max_num_batched_tokens': |max_num_batched_tokens=)(\d+)", int),
 }
 # SGLang 0.5.22 logs its resolved ServerArgs as a dict (`server_args={'tp_size': 4, ...}`) and the target model's
 # decode graph sizes as `Capture target decode CUDA graph end. bs=[...]` (`target verify` under spec decoding).
@@ -43,6 +46,10 @@ SGLANG_LOG_SETTINGS: dict[str, tuple[str, Callable]] = {
         r"Capture target (?:decode|verify) CUDA graph end\. bs=\[([\d, ]*)\]",
         lambda v: [int(x) for x in v.split(",") if x.strip()],
     ),
+    # The scheduler's resolved limits (`max_total_num_tokens=..., chunked_prefill_size=..., max_running_requests=...`),
+    # not server_args, where None means a default the scheduler fills in later.
+    "max_running": (r"\bmax_running_requests=(\d+)", int),
+    "prefill_chunk_tokens": (r"\bchunked_prefill_size=(-?\d+)", int),
 }
 LOG_SETTINGS = {"vllm": VLLM_LOG_SETTINGS, "sglang": SGLANG_LOG_SETTINGS}
 # Lines a server prints once per engine (per data-parallel rank): every match, in order. SGLang prints no maximum

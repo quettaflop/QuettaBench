@@ -691,6 +691,8 @@ class ServerObserved(unittest.TestCase):
                 "cudagraph_capture_sizes": [64, 32, 16, 8],
                 "kv_cache_tokens": [1234567],
                 "max_concurrency": [{"tokens_per_request": 1048576, "x": 1.18}],
+                "max_running": None,  # max_num_seqs only in the non-default args line, when set
+                "prefill_chunk_tokens": None,
             },
         )
         self.assertIn("no server log", missing["why"])
@@ -716,6 +718,8 @@ class ServerObserved(unittest.TestCase):
                 "cudagraph_capture_sizes": [1, 2, 4, 8],
                 "kv_cache_tokens": [1234567, 1234560],
                 "max_concurrency": None,  # SGLang prints no such line
+                "max_running": 64,
+                "prefill_chunk_tokens": 8192,
             },
         )
         self.assertFalse(unchunked["chunked_prefill"])

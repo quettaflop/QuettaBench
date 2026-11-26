@@ -1033,7 +1033,7 @@ class NotComparableGate(unittest.TestCase):
 
 def observed_run(port=8000, version="0.31.0", env=None, kv=1234567, spec="None", weights="dba1be0"):
     log = dict.fromkeys(compare.SERVER_LOG_KEYS, 1)
-    log.update(kv_cache_tokens=[kv], speculative_config=spec)
+    log.update(kv_cache_tokens=[kv], speculative_config=spec, cudagraph_capture_sizes=[1, 8])
     process = {"argv": ["vllm", "serve", "m", "--port", str(port), "--tp", "8"], "env": env or {"VLLM_X": "1"}}
     seen = {"version": version, "models": ["m"], "process": process, "log": log}
     return {"provenance": {"server_observed": seen, "weights_revision": weights}, "summary": {}}
@@ -1444,7 +1444,8 @@ class EffectiveSetup(unittest.TestCase):
     VLLM = (
         "Initializing a V1 LLM engine (v0.31.0) with config: model='m', speculative_config=None, "
         "tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1, enable_prefix_caching=True, "
-        "chunked_prefill_enabled=True\nGPU KV cache size: 1,234,567 tokens\n"
+        "chunked_prefill_enabled=True\nChunked prefill is enabled with max_num_batched_tokens=8192.\n"
+        "GPU KV cache size: 1,234,567 tokens\n"
     )
     SGLANG = (
         "server_args={'model_path': 'm', 'tp_size': 8, 'pp_size': 1, 'dp_size': 1, 'ep_size': 1, "
@@ -1468,6 +1469,38 @@ class EffectiveSetup(unittest.TestCase):
             with self.subTest(reason), tempfile.TemporaryDirectory() as td:
                 table = serving(td, logged_run(td, "v", "vllm", self.VLLM), logged_run(td, "s", "sglang", sglang_log))
                 self.assertEqual(table.withheld["sglang"], [reason])
+
+    def test_scheduler_limits_and_kv_pools_must_match_across_engines(self):
+        vllm = "non-default args: {'max_num_seqs': 64, 'max_num_batched_tokens': 8192}\n" + self.VLLM
+        vllm += "'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 32, 64]\n"
+        sglang = self.SGLANG.replace("chunked_prefill_size=8192", "chunked_prefill_size=8192, max_running_requests=64")
+        sglang += "Capture target decode CUDA graph end. bs=[1, 2, 4, 8, 16, 32, 64]\n"
+        cases = {
+            (): [],
+            (("max_running_requests=64", "max_running_requests=48"),): ["server ran max_running 64 vs 48"],
+            (("bs=[1, 2, 4, 8, 16, 32, 64]", "bs=[1, 2, 4, 8, 16, 32]"),): ["server ran graph_max_batch 64 vs 32"],
+            (("max_total_num_tokens=1200000", "max_total_num_tokens=1100000"),): [
+                "server KV pool 1234567 vs 1100000 tokens, over 5% apart: size one engine's with its extra "
+                "(vLLM kv_cache_memory_bytes, SGLang max_total_tokens)"
+            ],
+        }
+        for edits, reasons in cases.items():
+            log = sglang
+            for old, new in edits:
+                log = log.replace(old, new)
+            with self.subTest(edits), tempfile.TemporaryDirectory() as td:
+                table = serving(td, logged_run(td, "v", "vllm", vllm), logged_run(td, "s", "sglang", log))
+                self.assertEqual(table.withheld["sglang"], reasons)
+
+    def test_a_runtime_env_variable_set_on_one_engine_withholds_but_an_install_path_does_not(self):
+        with tempfile.TemporaryDirectory() as td:
+            ours = logged_run(td, "s", "sglang", self.SGLANG)
+            doc = json.loads((ours / "run.json").read_text())
+            doc["config"]["engine"]["env"] = {"CUDA_HOME": "/x/cu13", "NCCL_ALGO": "ring", "TMPDIR": "/t"}
+            (ours / "run.json").write_text(json.dumps(doc))
+            table = serving(td, logged_run(td, "v", "vllm", self.VLLM), ours)
+        self.assertEqual(table.withheld["sglang"], ["engine.env NCCL_ALGO None vs 'ring'"])
+        self.assertIn("env {'CUDA_HOME': '/x/cu13'", table.render())
 
     def test_a_server_whose_log_was_not_read_withholds_an_engine_comparison(self):
         with tempfile.TemporaryDirectory() as td:

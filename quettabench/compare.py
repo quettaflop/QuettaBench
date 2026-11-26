@@ -303,6 +303,8 @@ SERVER_LOG_KEYS = (
     "cudagraph_capture_sizes",
     "kv_cache_tokens",
     "max_concurrency",
+    "max_running",
+    "prefill_chunk_tokens",
 )
 
 
@@ -877,7 +879,26 @@ EFFECTIVE_SETUP = (
     "prefix_caching",
     "chunked_prefill",
     "speculative_config",
+    # The scheduler limits as the server resolved them (engine.max_running, prefill_chunk_tokens, graph_max_batch
+    # set them, else each engine's default): unread counts as a difference, so pin them for an engine comparison.
+    "max_running",
+    "prefill_chunk_tokens",
+    "graph_max_batch",
 )
+# engine.env is engine-owned (an install path or cache dir differs by engine), but these change how any engine runs
+# its kernels and collectives, so two engines' runs must set them alike.
+RUNTIME_ENV_PREFIXES = ("NCCL_", "TORCH_", "PYTORCH_", "NVIDIA_TF32")
+RUNTIME_ENV = ("CUDA_DEVICE_MAX_CONNECTIONS", "CUDA_LAUNCH_BLOCKING", "CUDA_MODULE_LOADING", "OMP_NUM_THREADS")
+
+
+def runtime_env(config) -> dict:
+    env = ((config or {}).get("engine") or {}).get("env") or {}
+    return {k: str(v) for k, v in env.items() if k in RUNTIME_ENV or k.startswith(RUNTIME_ENV_PREFIXES)}
+
+
+# Two engines' KV pools, in tokens, within this share of each other: under KV pressure the larger pool preempts less,
+# which ranks memory accounting (gpu_util means a different fraction to each engine), not serving.
+KV_TOLERANCE = MIX_TOLERANCE
 
 
 def owned_by_engine(path):
@@ -992,14 +1013,28 @@ class ServeRun:
             return None
         out = {k: log.get(k) for k in EFFECTIVE_SETUP}
         out["speculative_config"] = "off" if out["speculative_config"] in (None, "None", "null", "") else "on"
+        sizes = log.get("cudagraph_capture_sizes")
+        out["graph_max_batch"] = max(sizes) if sizes else None
         return out
+
+    @property
+    def kv_tokens(self) -> int | None:
+        """The KV pool every engine (data parallel rank) reported, summed."""
+        pools = self.startup_log.get("kv_cache_tokens")
+        return sum(pools) if pools else None
 
     def facts(self) -> str:
         """The engine side of the run, shown beside the table: these differ between engines on purpose."""
         setup = self.effective_setup or {}
         version = self.provenance.get("engine_version") or "?"
         kv = self.startup_log.get("kv_cache_tokens") or "?"
-        return f"{self.engine} {version}  KV tokens {kv}  spec {setup.get('speculative_config', '?')}"
+        engine = (self.run.get("config") or {}).get("engine") or {}
+        own = {
+            k: v for k, v in (("env", engine.get("env")), ("extra", (engine.get("extra") or {}).get(self.engine))) if v
+        }
+        return f"{self.engine} {version}  KV tokens {kv}  spec {setup.get('speculative_config', '?')}" + "".join(
+            f"  {k} {v}" for k, v in own.items()
+        )
 
     def withheld_against(self, baseline, allow_method_mismatch=False) -> list[str]:
         """Why this run's ratios against the baseline run are withheld: the gates pair() applies to serve runs, plus
@@ -1030,7 +1065,22 @@ class ServeRun:
         if mine is None or theirs is None:
             unseen = [r.path.name for r in (baseline, self) if r.effective_setup is None]
             return [f"server setup not observed in {', '.join(unseen)} (no startup log, as for an attached server)"]
-        return [f"server ran {k} {theirs[k]!r} vs {mine[k]!r}" for k in EFFECTIVE_SETUP if theirs[k] != mine[k]]
+        why = [f"server ran {k} {theirs[k]!r} vs {mine[k]!r}" for k in EFFECTIVE_SETUP if theirs[k] != mine[k]]
+        env = runtime_env(baseline.run.get("config")), runtime_env(self.run.get("config"))
+        why += [
+            f"engine.env {k} {env[0].get(k)!r} vs {env[1].get(k)!r}"
+            for k in sorted(set(env[0]) | set(env[1]))
+            if env[0].get(k) != env[1].get(k)
+        ]
+        kv = baseline.kv_tokens, self.kv_tokens
+        if None in kv:
+            why.append(f"server KV pool {kv[0]!r} vs {kv[1]!r} tokens: not read from a startup log")
+        elif abs(kv[0] - kv[1]) > KV_TOLERANCE * max(kv):
+            why.append(
+                f"server KV pool {kv[0]} vs {kv[1]} tokens, over {KV_TOLERANCE:.0%} apart: size one engine's with its "
+                "extra (vLLM kv_cache_memory_bytes, SGLang max_total_tokens)"
+            )
+        return why
 
 
 @dataclass
