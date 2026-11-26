@@ -181,7 +181,7 @@ quettabench/provision.py  box setup, --dry-run plan, MISSING: and stop
 quettabench/config/       schema (with topology rules), loader (yaml + --set + env), env_map
 quettabench/workloads/    traces: live (with the profiles registry), sessions, agentx, grid; arrival schedules
 quettabench/engines/      adapters (vllm, sglang, quettaserve), drivers (with the reference adapter), launcher
-quettabench/compare.py   pairs two runs' cells; withhold rules; agreement rows
+quettabench/compare.py   pairs two runs' cells; serving table; withhold rules; agreement rows
 quettabench/modes/serve.py  the one measurement procedure: replay, sessions, grid cells
 quettabench/metrics/      percentiles, step fit, the results writer
 quettabench/profiling/    sources the profiler attaches with

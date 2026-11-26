@@ -22,6 +22,7 @@ from unittest import mock
 from quettabench import compare
 from quettabench.config import loader
 from quettabench.config.schema import ConfigError, check_ep_legal
+from quettabench.engines import observe
 from quettabench.engines.drivers import BenchDriver
 from quettabench.metrics.results import RUN_SCHEMA_VERSION, RunWriter
 from quettabench.metrics.step_fit import fit_run
@@ -1331,6 +1332,142 @@ class RunDir(unittest.TestCase):
                 theirs = compare.read_run(hand_written(Path(td) / "hand" / "qs", FIXTURES / log))
                 self.assertEqual(ours, theirs)
                 self.assertTrue(ours.rows)
+
+
+def serving_run(root, name, engine="vllm", plan="p1", ttft=100.0, tok_s=1000.0, spec="None", concurrency=8, valid=True):
+    """A serve run dir with a steady window, as serve writes one."""
+    steady = {
+        "valid": True,
+        "percentile_method": "nearest",
+        "ttft_ms": {"50": ttft, "90": 2 * ttft, "99": 3 * ttft},
+        "tpot_ms": {"50": 20.0, "90": 30.0, "99": 40.0},
+        "chunk_gap_ms": {"50": 20.0, "99": 50.0},
+        "interactivity_p90_tok_s": 33.3,
+        "output_token_throughput": tok_s,
+        "request_throughput": 2.0,
+        "sessions_per_hour": 100.0,
+        "workload_mix": MIX,
+    }
+    doc = observed_run(spec=spec)
+    doc["provenance"].update(
+        engine=engine, engine_version="1.0", gpu="RTX PRO 6000", finished="2026-11-19T00:00:00+00:00"
+    )
+    doc.update(
+        schema_version=RUN_SCHEMA_VERSION,
+        config={
+            "engine": {"name": engine, "tp": 8, "port": 8000, "extra": {engine: {"x": 1}}},
+            "mode": {"mode": "serve", "concurrency": concurrency},
+        },
+        summary={
+            "percentile_method": "linear",
+            "serve": {"percentile_method": "nearest", "tpot_rule": TPOT_RULE},
+            "steady": steady if valid else {"valid": False, "reason": "8 sessions for 4 agents"},
+            "workload": {"plan_hash": plan},
+        },
+        run_status={"status": "ok", "reason": None},
+    )
+    (Path(root) / name).mkdir(parents=True)
+    (Path(root) / name / "run.json").write_text(json.dumps(doc))
+    return Path(root) / name
+
+
+def serving(root, *dirs):
+    return compare.ServingComparison.of([compare.ServeRun.read(d) for d in dirs])
+
+
+class ServingTable(unittest.TestCase):
+    def test_setup_diff_names_shared_paths_and_skips_what_an_engine_owns(self):
+        a = {"engine": {"name": "vllm", "tp": 8, "image": "v", "extra": {"vllm": {"x": 1}}}, "run_name": "a"}
+        b = {"engine": {"name": "sglang", "tp": 4, "image": "s", "extra": {"sglang": {"y": 2}}}, "run_name": "b"}
+        self.assertEqual(compare.setup_diff(a, b), ["engine.tp: 8 vs 4"])
+
+    def test_each_ratio_is_how_many_times_better_than_the_first_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            table = serving(td, serving_run(td, "v"), serving_run(td, "s", "sglang", ttft=80.0, tok_s=1200.0))
+        rows = {r["metric"]: r for r in table.rows}
+        self.assertEqual(table.window, "steady")
+        self.assertEqual(table.withheld, {"vllm": [], "sglang": []})
+        self.assertAlmostEqual(rows["TTFT p50 ms"]["vs_first"][0], 1.25)
+        self.assertAlmostEqual(rows["output tok/s"]["vs_first"][0], 1.2)
+        self.assertIn("ratios: times better than vllm", table.render())
+
+    def test_another_plan_setup_or_spec_decoding_withholds_that_runs_ratios(self):
+        cases = {
+            "plan p1 vs p2: not the same requests": {"plan": "p2"},
+            "setup mode.concurrency: 8 vs 16": {"concurrency": 16},
+            "server ran speculative_config 'off' vs 'on'": {"spec": "MTP"},
+        }
+        for reason, kw in cases.items():
+            with self.subTest(reason), tempfile.TemporaryDirectory() as td:
+                table = serving(td, serving_run(td, "v"), serving_run(td, "s", "sglang", **kw))
+                self.assertIn(reason, table.withheld["sglang"])
+                self.assertTrue(all(r["vs_first"] == [None] for r in table.rows))
+                self.assertIn(f"WITHHELD sglang: {reason}", table.render())
+
+    def test_a_run_without_a_steady_window_has_no_numbers(self):
+        with tempfile.TemporaryDirectory() as td:
+            table = serving(td, serving_run(td, "v"), serving_run(td, "s", "sglang", valid=False))
+        self.assertEqual(table.invalid, {"sglang": "8 sessions for 4 agents"})
+        self.assertTrue(all(r["values"][1] is None and r["vs_first"] == [None] for r in table.rows))
+
+    def test_compare_prints_the_serving_table_for_two_serve_run_dirs(self):
+        with tempfile.TemporaryDirectory() as td:
+            ours, theirs = serving_run(td, "s", "sglang", ttft=50.0), serving_run(td, "v")
+            text = run([ours, theirs, "--json", Path(td) / "r.json"])
+            report = json.loads((Path(td) / "r.json").read_text())
+        self.assertIn("SERVING window steady", text)
+        self.assertEqual([r["label"] for r in report["serving"]["runs"]], ["vllm", "sglang"])
+
+
+def logged_run(root, name, engine, log_text):
+    """A serve run whose startup log observe.log_settings read, as a launched server's is."""
+    log = Path(root) / f"{name}.log"
+    log.write_text(log_text)
+    d = serving_run(root, name, engine)
+    doc = json.loads((d / "run.json").read_text())
+    doc["provenance"]["server_observed"]["log"] = observe.log_settings(log, engine)
+    (d / "run.json").write_text(json.dumps(doc))
+    return d
+
+
+class EffectiveSetup(unittest.TestCase):
+    VLLM = (
+        "Initializing a V1 LLM engine (v0.31.0) with config: model='m', speculative_config=None, "
+        "tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1, enable_prefix_caching=True, "
+        "chunked_prefill_enabled=True\nGPU KV cache size: 1,234,567 tokens\n"
+    )
+    SGLANG = (
+        "server_args={'model_path': 'm', 'tp_size': 8, 'pp_size': 1, 'dp_size': 1, 'ep_size': 1, "
+        "'chunked_prefill_size': 8192, 'disable_radix_cache': False, 'speculative_algorithm': None}\n"
+        "max_total_num_tokens=1200000, chunked_prefill_size=8192\n"
+    )
+
+    def test_vllm_and_sglang_logs_of_one_setup_read_alike(self):
+        with tempfile.TemporaryDirectory() as td:
+            table = serving(td, logged_run(td, "v", "vllm", self.VLLM), logged_run(td, "s", "sglang", self.SGLANG))
+        self.assertEqual(table.withheld, {"vllm": [], "sglang": []})
+
+    def test_data_parallel_or_spec_decoding_on_one_engine_withholds(self):
+        cases = {
+            "server ran data_parallel_size 1 vs 2": self.SGLANG.replace("'dp_size': 1", "'dp_size': 2"),
+            "server ran speculative_config 'off' vs 'on'": self.SGLANG.replace(
+                "'speculative_algorithm': None", "'speculative_algorithm': 'EAGLE'"
+            ),
+        }
+        for reason, sglang_log in cases.items():
+            with self.subTest(reason), tempfile.TemporaryDirectory() as td:
+                table = serving(td, logged_run(td, "v", "vllm", self.VLLM), logged_run(td, "s", "sglang", sglang_log))
+                self.assertEqual(table.withheld["sglang"], [reason])
+
+    def test_a_server_whose_log_was_not_read_withholds_an_engine_comparison(self):
+        with tempfile.TemporaryDirectory() as td:
+            ours = serving_run(td, "s", "sglang")
+            doc = json.loads((ours / "run.json").read_text())
+            doc["provenance"]["server_observed"]["log"] = {"why": "no server log: qbench did not start the server"}
+            (ours / "run.json").write_text(json.dumps(doc))
+            table = serving(td, serving_run(td, "v"), ours)
+        self.assertEqual(len(table.withheld["sglang"]), 1)
+        self.assertIn("server setup not observed in s", table.withheld["sglang"][0])
 
 
 if __name__ == "__main__":

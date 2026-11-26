@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml
 
 from quettabench.config import env_map
-from quettabench.config.schema import serving_style_compatible
+from quettabench.config.schema import flatten, serving_style_compatible
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIGS = REPO / "configs"
@@ -390,6 +390,13 @@ def rule_diff(a, b) -> list[str]:
     return [f"{k}: {a[k]!r} vs {b[k]!r}" for k in sorted(set(a) & set(b)) if None not in (a[k], b[k]) and a[k] != b[k]]
 
 
+def served_workload(summary) -> str | None:
+    """The hash serve runs join on: plan_hash, shared by every run of one plan; a run.json without one falls back to
+    expected."""
+    served = summary.get("workload") or {}
+    return served.get("plan_hash") or served.get("expected")
+
+
 def read_run(results_dir):
     """Cells take group, kv and method from the BenchDriver rows."""
     d = Path(results_dir)
@@ -421,9 +428,7 @@ def read_run(results_dir):
             rows.append(_fitted_row(step, kv, row_mode))
     notes = bench_log_points(d / "bench.log")[2] if (d / "bench.log").exists() else []
 
-    # A serve run's plan_hash is the one runs share; a run.json without one falls back to expected.
-    served = summary.get("workload") or {}
-    workload = (grid.get("trace") or {}).get("workload_hash") or served.get("plan_hash") or served.get("expected")
+    workload = (grid.get("trace") or {}).get("workload_hash") or served_workload(summary)
     return Side(
         rows,
         header(
@@ -856,6 +861,271 @@ def render(report):
     return "".join(line + "\n" for line in lines)
 
 
+# Config paths an engine owns: how it is installed, reached and tuned. Everything else is the setup two engines must
+# share before their serving numbers rank; extra holds one block per engine, each adapter reads only its own, and the
+# adapters refuse an extra flag their field table owns.
+ENGINE_OWNED = ("engine.name", "engine.image", "engine.env", "engine.extra", "engine.port", "hardware.provision")
+# Config keys that name or describe a run rather than set it up.
+RUN_IDENTITY = ("origins", "run_name", "provenance")
+# Startup-log facts (SERVER_LOG_KEYS) two engines must have run alike: an engine default or an extra flag can set
+# them past the config, and each changes what a token costs. Expert parallel is left out: the adapters' tables own it
+# and vLLM 0.31 does not log it.
+EFFECTIVE_SETUP = (
+    "tensor_parallel_size",
+    "pipeline_parallel_size",
+    "data_parallel_size",
+    "prefix_caching",
+    "chunked_prefill",
+    "speculative_config",
+)
+
+
+def owned_by_engine(path):
+    return any(path == p or path.startswith(p + ".") for p in ENGINE_OWNED)
+
+
+def setup_of(config) -> dict:
+    """The shared setup of a run's config dict (run.json's, or Config.to_dict()), one dotted path per value."""
+    return {p: v for p, v in flatten(config, skip=RUN_IDENTITY) if not owned_by_engine(p)}
+
+
+def setup_diff(a, b) -> list[str]:
+    """Name every setup path two configs set differently; a path one of them lacks counts."""
+    sa, sb = setup_of(a), setup_of(b)
+    return [f"{p}: {sa.get(p)!r} vs {sb.get(p)!r}" for p in sorted(set(sa) | set(sb)) if sa.get(p) != sb.get(p)]
+
+
+@dataclass(frozen=True)
+class Metric:
+    label: str
+    key: tuple  # path inside the window section
+    higher_is_better: bool
+
+    def read(self, section):
+        value = section
+        for k in self.key:
+            value = value.get(k) if isinstance(value, dict) else None
+        return value
+
+    def advantage(self, value, baseline):
+        """How many times better value is than baseline: above 1 is better, whichever way the metric points."""
+        if value is None or baseline is None or value <= 0 or baseline <= 0:
+            return None
+        return value / baseline if self.higher_is_better else baseline / value
+
+
+def _percentiles(label, key, names):
+    return tuple(Metric(f"{label} p{n.lstrip('p')} ms", (key, n), False) for n in names)
+
+
+# A session run's numbers come from its steady window, a single-turn run's from serve's whole run (law 4 and the
+# window rule in AGENTS.md). Percentile keys differ: steady writes 50, serve p50.
+WINDOW_METRICS = {
+    "steady": (
+        *_percentiles("TTFT", "ttft_ms", ("50", "90", "99")),
+        *_percentiles("TPOT", "tpot_ms", ("50", "90", "99")),
+        *_percentiles("chunk gap", "chunk_gap_ms", ("50", "99")),
+        Metric("interactivity p90 tok/s", ("interactivity_p90_tok_s",), True),
+        Metric("output tok/s", ("output_token_throughput",), True),
+        Metric("requests/s", ("request_throughput",), True),
+        Metric("sessions/h", ("sessions_per_hour",), True),
+    ),
+    "serve": (
+        *_percentiles("TTFT", "ttft_ms", ("p50", "p90", "p99")),
+        *_percentiles("TPOT", "tpot_ms", ("p50", "p90", "p99")),
+        Metric("output tok/s", ("tok_s",), True),
+        Metric("requests/s", ("req_s",), True),
+    ),
+}
+
+
+@dataclass(frozen=True)
+class ServeRun:
+    """One serve run dir as the serving table reads it."""
+
+    path: Path
+    run: dict
+
+    @classmethod
+    def read(cls, path):
+        return cls(Path(path), json.loads((Path(path) / "run.json").read_text()))
+
+    @property
+    def is_serve(self) -> bool:
+        mode = (self.run.get("config") or {}).get("mode") or {}
+        return mode.get("mode", "serve") == "serve" and not (self.summary.get("grid") or self.run.get("steps"))
+
+    @property
+    def summary(self) -> dict:
+        return self.run.get("summary") or {}
+
+    @property
+    def provenance(self) -> dict:
+        return self.run.get("provenance") or {}
+
+    @property
+    def engine(self) -> str:
+        return self.provenance.get("engine") or "?"
+
+    @property
+    def window(self) -> str | None:
+        return next((name for name in WINDOW_METRICS if name in self.summary), None)
+
+    @property
+    def startup_log(self) -> dict:
+        """observe.log_settings' record; {"why": ...} when qbench read no log, as for an attached server."""
+        return (self.provenance.get("server_observed") or {}).get("log") or {"why": "server not observed"}
+
+    @property
+    def effective_setup(self) -> dict | None:
+        """What the server's startup log says it ran, speculative decoding as on or off (each engine names its own
+        method); None when no log was read, so nothing about the server is known."""
+        log = self.startup_log
+        if "why" in log:
+            return None
+        out = {k: log.get(k) for k in EFFECTIVE_SETUP}
+        out["speculative_config"] = "off" if out["speculative_config"] in (None, "None", "null", "") else "on"
+        return out
+
+    def facts(self) -> str:
+        """The engine side of the run, shown beside the table: these differ between engines on purpose."""
+        setup = self.effective_setup or {}
+        version = self.provenance.get("engine_version") or "?"
+        kv = self.startup_log.get("kv_cache_tokens") or "?"
+        return f"{self.engine} {version}  KV tokens {kv}  spec {setup.get('speculative_config', '?')}"
+
+    def withheld_against(self, baseline, allow_method_mismatch=False) -> list[str]:
+        """Why this run's ratios against the baseline run are withheld: the gates pair() applies to serve runs, plus
+        the setup an engine comparison must share. The baseline is checked for comparability as well."""
+        why = [f"not comparable: {r}" for r in [not_comparable(self.run)] if r]
+        if self is baseline:
+            return why
+        plans = served_workload(baseline.summary), served_workload(self.summary)
+        if all(plans) and plans[0] != plans[1]:
+            why.append(f"plan {plans[0]} vs {plans[1]}: not the same requests")
+        why += [f"setup {d}" for d in setup_diff(baseline.run.get("config") or {}, self.run.get("config") or {})]
+        for key in ("gpu", "weights_revision"):
+            if baseline.provenance.get(key) != self.provenance.get(key):
+                why.append(f"{key} {baseline.provenance.get(key)!r} vs {self.provenance.get(key)!r}")
+        if self.engine == baseline.engine:
+            why += [f"server {d}" for d in server_parity(baseline.run, self.run)]
+        else:
+            why += self.effective_diff(baseline)
+        if not allow_method_mismatch:
+            why += [f"rule {d}" for d in rule_diff(latency_rules(baseline.run), latency_rules(self.run))]
+        steady = baseline.summary.get("steady") or {}, self.summary.get("steady") or {}
+        why += [f"mix {d}" for d in mix_diff(steady[0].get("workload_mix"), steady[1].get("workload_mix"))]
+        return why
+
+    def effective_diff(self, baseline) -> list[str]:
+        """Two engines' startup setups; one that was not read is a difference, as in server_parity."""
+        mine, theirs = self.effective_setup, baseline.effective_setup
+        if mine is None or theirs is None:
+            unseen = [r.path.name for r in (baseline, self) if r.effective_setup is None]
+            return [f"server setup not observed in {', '.join(unseen)} (no startup log, as for an attached server)"]
+        return [f"server ran {k} {theirs[k]!r} vs {mine[k]!r}" for k in EFFECTIVE_SETUP if theirs[k] != mine[k]]
+
+
+@dataclass
+class ServingComparison:
+    """Serve runs of one plan side by side, each run's metrics as a ratio against the first run's."""
+
+    runs: list
+    labels: list
+    window: str | None
+    withheld: dict  # label -> reasons its ratios are withheld
+    invalid: dict  # label -> why its window has no numbers
+    rows: list
+
+    @classmethod
+    def of(cls, runs, allow_method_mismatch=False):
+        labels = run_labels(runs)
+        windows = {run.window for run in runs}
+        window = windows.pop() if len(windows) == 1 else None
+        withheld = {label: run.withheld_against(runs[0], allow_method_mismatch) for label, run in zip(labels, runs)}
+        if window is None:
+            reason = f"window: {', '.join(f'{lb} {r.window}' for lb, r in zip(labels, runs))}"
+            withheld = {label: [*why, reason] for label, why in withheld.items()}
+        invalid = {
+            label: section.get("reason") or "window not valid"
+            for label, run in zip(labels, runs)
+            if window and not (section := run.summary.get(window) or {}).get("valid", True)
+        }
+        rows = []
+        for metric in WINDOW_METRICS.get(window or "", ()):
+            values = [None if lb in invalid else metric.read(run.summary[window]) for lb, run in zip(labels, runs)]
+            ratios = [
+                None if withheld[lb] or withheld[labels[0]] else metric.advantage(v, values[0])
+                for lb, v in zip(labels[1:], values[1:])
+            ]
+            rows.append({"metric": metric.label, "values": values, "vs_first": ratios})
+        return cls(runs, labels, window, withheld, invalid, rows)
+
+    @property
+    def complete(self) -> bool:
+        """Every run has numbers and every ratio stands."""
+        return not self.invalid and not any(self.withheld.values())
+
+    def render(self) -> str:
+        plan = served_workload(self.runs[0].summary)
+        lines = [f"SERVING window {self.window or '--'}  plan {plan}  ratios: times better than {self.labels[0]}"]
+        lines += [f"RUN {label:<12} {run.path.name}  {run.facts()}" for label, run in zip(self.labels, self.runs)]
+        lines += [f"WITHHELD {label}: {why}" for label, reasons in self.withheld.items() for why in reasons]
+        lines += [f"NO WINDOW {label}: {why}" for label, why in self.invalid.items()]
+        if self.rows:
+            width = max(12, *(len(lb) + 2 for lb in self.labels))
+            head = f"{'metric':<24}" + "".join(f"{lb:>{width}}" for lb in self.labels)
+            head += "".join(f"{lb + ' x':>{width + 2}}" for lb in self.labels[1:])
+            lines += ["", head]
+            for row in self.rows:
+                cells = "".join(f"{'--' if v is None else f'{v:.2f}':>{width}}" for v in row["values"])
+                cells += "".join(f"{'--' if r is None else f'{r:.2f}x':>{width + 2}}" for r in row["vs_first"])
+                lines.append(f"{row['metric']:<24}{cells}")
+        return "".join(line + "\n" for line in lines)
+
+    def to_json(self) -> dict:
+        return {
+            "window": self.window,
+            "runs": [{"label": lb, "dir": str(r.path), "engine": r.engine} for lb, r in zip(self.labels, self.runs)],
+            "withheld": self.withheld,
+            "invalid": self.invalid,
+            "rows": self.rows,
+        }
+
+
+def run_labels(runs) -> list[str]:
+    """The engine names when they differ, else the run dir names, else the full paths: one label per run."""
+    for labels in ([r.engine for r in runs], [r.path.name for r in runs], [str(r.path) for r in runs]):
+        if len(set(labels)) == len(labels):
+            return labels
+    return [f"{i}:{r.path}" for i, r in enumerate(runs)]
+
+
+def serving_of(paths, allow_method_mismatch=False) -> ServingComparison | None:
+    """The serving table of serve run dirs, the first as the reference; None when any path is not one."""
+    if not all((Path(p) / "run.json").is_file() for p in paths):
+        return None
+    runs = [ServeRun.read(p) for p in paths]
+    return ServingComparison.of(runs, allow_method_mismatch) if all(r.is_serve for r in runs) else None
+
+
+def pair_paths(ours, theirs, values, allow=False, floors=()):
+    """The cell pairing of two inputs (run dirs, baselines or bench logs), with server parity and agreement rows when
+    both are run dirs; xval pairs each engine's grid run with the reference's here."""
+    report = pair(read_side(ours, values), read_side(theirs, values), allow, now=time.time())
+    if Path(ours).is_dir() and Path(theirs).is_dir():
+        # Serve runs only: a grid's bench is its own engine, with no server to observe.
+        files = [Path(p) / "run.json" for p in (ours, theirs)]
+        runs = [json.loads(f.read_text()) for f in files if f.is_file()]
+        if len(runs) == 2 and not any((r.get("summary") or {}).get("grid") for r in runs):
+            report.server_diff = server_parity(*runs)
+        ours_rows, theirs_rows = read_rows(ours), read_rows(theirs)
+        report.agreement = compare_runs(ours_rows, theirs_rows)
+        if floors:
+            report.agreement.append(band(ours_rows, theirs_rows, [read_rows(f) for f in floors]))
+    return report
+
+
 def read_side(path, values):
     path = Path(path)
     if path.is_dir():
@@ -906,30 +1176,20 @@ def main(argv=None):
         ap.error("--floor compares logits runs: ours, theirs and every floor must be run dirs")
 
     values = env_map.read_env(only=ENV)
-    ours = read_side(args.ours, values)
-    if not ours.rows and not Path(args.ours).is_dir():
-        print("".join(n + "\n" for n in ours.notes), end="")
-        sys.exit(f"no engine rows parsed from {args.ours}")
-    theirs = read_side(args.theirs, values)
     allow = args.allow_method_mismatch or values.get("compare.allow_method_mismatch", False)
-    report = pair(ours, theirs, allow, now=time.time())
-    if Path(args.ours).is_dir() and Path(args.theirs).is_dir():
-        # Serve runs only: a grid's bench is its own engine, with no server to observe.
-        files = [Path(p) / "run.json" for p in (args.ours, args.theirs)]
-        runs = [json.loads(f.read_text()) for f in files if f.is_file()]
-        if len(runs) == 2 and not any((r.get("summary") or {}).get("grid") for r in runs):
-            report.server_diff = server_parity(*runs)
-        ours_rows, theirs_rows = read_rows(args.ours), read_rows(args.theirs)
-        report.agreement = compare_runs(ours_rows, theirs_rows)
-        if args.floor:
-            report.agreement.append(band(ours_rows, theirs_rows, [read_rows(f) for f in args.floor]))
-    print(render(report), end="")
+    report = pair_paths(args.ours, args.theirs, values, allow, args.floor)
+    if not report.ours.rows and not Path(args.ours).is_dir():
+        print("".join(n + "\n" for n in report.ours.notes), end="")
+        sys.exit(f"no engine rows parsed from {args.ours}")
+    serving = serving_of([args.theirs, args.ours], allow)
+    print(render(report) + (serving.render() if serving else ""), end="")
 
     a, b = (Path(p).name if Path(p).is_dir() else Path(p).stem for p in (args.ours, args.theirs))
     out = args.json or COMPARE_DIR / f"{a}_vs_{b}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report_json(report), indent=2) + "\n")
-    if not report.rows and not report.agreement:
+    doc = report_json(report) | ({"serving": serving.to_json()} if serving else {})
+    out.write_text(json.dumps(doc, indent=2) + "\n")
+    if not report.rows and not report.agreement and not serving:
         sys.exit("no overlapping (ctx, bs, tp) points")
     if any(r["kind"] in ("logit_summary", "band") and r["verdict"] == "FAIL" for r in report.agreement):
         sys.exit(1)
