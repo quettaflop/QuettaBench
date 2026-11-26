@@ -1391,6 +1391,16 @@ class ServingTable(unittest.TestCase):
         self.assertAlmostEqual(rows["output tok/s"]["vs_first"][0], 1.2)
         self.assertIn("ratios: times better than vllm", table.render())
 
+    def test_chunk_gap_ranks_runs_of_one_engine_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            across = serving(td, serving_run(td, "v"), serving_run(td, "s", "sglang"))
+            within = serving(td, serving_run(td, "v2"), serving_run(td, "v3", ttft=80.0))
+        gap = {r["metric"]: r for r in across.rows}["chunk gap p50 ms"]
+        self.assertEqual((gap["values"], gap["vs_first"]), ([20.0, 20.0], [None]))
+        self.assertIn(f"NOTE {compare.CHUNK_GAP_ACROSS_ENGINES}", across.render())
+        self.assertEqual({r["metric"]: r for r in within.rows}["chunk gap p50 ms"]["vs_first"], [1.0])
+        self.assertNotIn("NOTE", within.render())
+
     def test_another_plan_setup_or_spec_decoding_withholds_that_runs_ratios(self):
         cases = {
             "plan p1 vs p2: not the same requests": {"plan": "p2"},

@@ -900,6 +900,8 @@ class Metric:
     label: str
     key: tuple  # path inside the window section
     higher_is_better: bool
+    # Ranked only between runs of one engine: across engines it measures something other than the label says.
+    within_engine: bool = False
 
     def read(self, section):
         value = section
@@ -914,8 +916,13 @@ class Metric:
         return value / baseline if self.higher_is_better else baseline / value
 
 
-def _percentiles(label, key, names):
-    return tuple(Metric(f"{label} p{n.lstrip('p')} ms", (key, n), False) for n in names)
+def _percentiles(label, key, names, within_engine=False):
+    return tuple(Metric(f"{label} p{n.lstrip('p')} ms", (key, n), False, within_engine) for n in names)
+
+
+# A chunk is as many tokens as the engine puts in one stream event (SGLang's stream_interval, vLLM's coalescing, a
+# speculative step's accepted run), so two engines' gaps differ by how they stream as much as by how fast they decode.
+CHUNK_GAP_ACROSS_ENGINES = "chunk gap ratios rank runs of one engine only: chunk size is each engine's streaming choice"
 
 
 # A session run's numbers come from its steady window, a single-turn run's from serve's whole run (law 4 and the
@@ -924,7 +931,7 @@ WINDOW_METRICS = {
     "steady": (
         *_percentiles("TTFT", "ttft_ms", ("50", "90", "99")),
         *_percentiles("TPOT", "tpot_ms", ("50", "90", "99")),
-        *_percentiles("chunk gap", "chunk_gap_ms", ("50", "99")),
+        *_percentiles("chunk gap", "chunk_gap_ms", ("50", "99"), within_engine=True),
         Metric("interactivity p90 tok/s", ("interactivity_p90_tok_s",), True),
         Metric("output tok/s", ("output_token_throughput",), True),
         Metric("requests/s", ("request_throughput",), True),
@@ -1054,11 +1061,17 @@ class ServingComparison:
         rows = []
         for metric in WINDOW_METRICS.get(window or "", ()):
             values = [None if lb in invalid else metric.read(run.summary[window]) for lb, run in zip(labels, runs)]
+            across = metric.within_engine and any(run.engine != runs[0].engine for run in runs[1:])
             ratios = [
-                None if withheld[lb] or withheld[labels[0]] else metric.advantage(v, values[0])
-                for lb, v in zip(labels[1:], values[1:])
+                None
+                if withheld[lb] or withheld[labels[0]] or (metric.within_engine and run.engine != runs[0].engine)
+                else metric.advantage(v, values[0])
+                for lb, v, run in zip(labels[1:], values[1:], runs[1:])
             ]
-            rows.append({"metric": metric.label, "values": values, "vs_first": ratios})
+            rows.append(
+                {"metric": metric.label, "values": values, "vs_first": ratios}
+                | ({"note": CHUNK_GAP_ACROSS_ENGINES} if across else {})
+            )
         return cls(runs, labels, window, withheld, invalid, rows)
 
     @property
@@ -1081,6 +1094,7 @@ class ServingComparison:
                 cells = "".join(f"{'--' if v is None else f'{v:.2f}':>{width}}" for v in row["values"])
                 cells += "".join(f"{'--' if r is None else f'{r:.2f}x':>{width + 2}}" for r in row["vs_first"])
                 lines.append(f"{row['metric']:<24}{cells}")
+            lines += [f"NOTE {note}" for note in dict.fromkeys(r["note"] for r in self.rows if "note" in r)]
         return "".join(line + "\n" for line in lines)
 
     def to_json(self) -> dict:
