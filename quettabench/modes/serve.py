@@ -2,11 +2,13 @@
 
 import asyncio
 import collections
+import ctypes
 import dataclasses
 import gc
 import hashlib
 import itertools
 import json
+import math
 import os
 import secrets
 import sys
@@ -292,6 +294,38 @@ def loop_lag_ms(samples) -> dict | None:
     return {"50": at(0.5), "99": at(0.99), "max": spans[-1][0] * 1000, "mean": mean}
 
 
+class _Timespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+
+class _Itimerspec(ctypes.Structure):
+    _fields_ = [("it_interval", _Timespec), ("it_value", _Timespec)]
+
+
+TFD_TIMER_ABSTIME = 1
+
+
+def periodic_timerfd(first_due: float, interval_s: float) -> int | None:
+    """A non-blocking CLOCK_MONOTONIC timerfd, readable at first_due and every interval_s after; None off Linux.
+    perf_counter reads CLOCK_MONOTONIC on Linux, so first_due is a perf_counter time."""
+    if sys.platform != "linux":
+        return None
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.timerfd_create(time.CLOCK_MONOTONIC, os.O_NONBLOCK | os.O_CLOEXEC)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "timerfd_create failed")
+
+    def spec(s):
+        return _Timespec(int(s), round((s - int(s)) * 1e9))
+
+    timer = _Itimerspec(spec(interval_s), spec(first_due))
+    if libc.timerfd_settime(fd, TFD_TIMER_ABSTIME, ctypes.byref(timer), None) < 0:
+        err = ctypes.get_errno()
+        os.close(fd)
+        raise OSError(err, "timerfd_settime failed")
+    return fd
+
+
 class ClientHealth:
     """Watch the client's event loop and gc during a run, so latency the client caused can be withheld: start()
     before the pass, stop() after, section() for run.json, stall_s() for a request's share of the stalls."""
@@ -305,7 +339,8 @@ class ClientHealth:
         self._gc_start: float | None = None
         self._task: asyncio.Task | None = None
         self._freezer: asyncio.Task | None = None
-        self._asleep_since: float | None = None
+        self._fd: int | None = None
+        self._due = math.inf  # the first tick not yet read; none while the sampler is stopped
 
     def _gc(self, phase, info):
         if phase == "start":
@@ -317,15 +352,31 @@ class ClientHealth:
                 self.stalls.append((self._gc_start, end))
             self._gc_start = None
 
-    async def _sample(self):
+    def _record(self, now, lag):
+        self.samples.append((now, lag))
+        if lag * 1000 > LOOP_LAG_LIMIT_MS:
+            self.stalls.append((now - lag, now))
+
+    def _read_ticks(self, fd: int):
+        """A tick is late by as long as a stream chunk arriving at its due time would wait: both wake the loop as
+        a readable file descriptor. Ticks missed in a stall are read at once, the stall timed from the first."""
+        now = time.perf_counter()
+        try:
+            ticks = int.from_bytes(os.read(fd, 8), sys.byteorder)
+        except BlockingIOError:
+            return
+        lag = max(0.0, now - self._due)
+        self._due += ticks * LOOP_LAG_INTERVAL_S
+        self._record(now, lag)
+
+    async def _sleep_ticks(self):
+        """Without a timerfd the selector is kqueue or select, which do not round a timeout up to a millisecond as
+        epoll does, so a sleep's overshoot is the loop's lateness."""
         while True:
-            t = self._asleep_since = time.perf_counter()
+            self._due = time.perf_counter() + LOOP_LAG_INTERVAL_S
             await asyncio.sleep(LOOP_LAG_INTERVAL_S)
             now = time.perf_counter()
-            lag = now - t - LOOP_LAG_INTERVAL_S
-            self.samples.append((now, lag))
-            if lag * 1000 > LOOP_LAG_LIMIT_MS:
-                self.stalls.append((now - lag, now))
+            self._record(now, now - self._due)
 
     def freeze_survivors(self):
         """Moves every object gc tracks to the permanent generation; run() thaws them after the run."""
@@ -341,10 +392,9 @@ class ClientHealth:
         """Seconds of [a, b] (perf_counter) the client spent stalled, a stall the sampler has not yet woken from
         included; overlapping stalls count once."""
         spans = []
-        if self._asleep_since is not None:
-            due, now = self._asleep_since + LOOP_LAG_INTERVAL_S, time.perf_counter()
-            if (now - due) * 1000 > LOOP_LAG_LIMIT_MS:
-                spans.append((due, now))
+        due, now = self._due, time.perf_counter()
+        if (now - due) * 1000 > LOOP_LAG_LIMIT_MS:
+            spans.append((due, now))
         for start, end in reversed(self.stalls):
             if end <= a:
                 break
@@ -359,11 +409,21 @@ class ClientHealth:
     def start(self):
         gc.callbacks.append(self._gc)
         loop = asyncio.get_running_loop()
-        self._task = loop.create_task(self._sample())
+        self._due = time.perf_counter() + LOOP_LAG_INTERVAL_S
+        self._fd = periodic_timerfd(self._due, LOOP_LAG_INTERVAL_S)
+        if self._fd is None:
+            self._task = loop.create_task(self._sleep_ticks())
+        else:
+            loop.add_reader(self._fd, self._read_ticks, self._fd)
         self._freezer = loop.create_task(self._freeze_every_interval())
 
     async def stop(self):
         gc.callbacks.remove(self._gc)
+        if self._fd is not None:
+            asyncio.get_running_loop().remove_reader(self._fd)
+            os.close(self._fd)
+            self._fd = None
+        self._due = math.inf
         for task in (self._task, self._freezer):
             if task is not None:
                 task.cancel()

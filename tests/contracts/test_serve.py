@@ -10,6 +10,8 @@ import http.client
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -386,15 +388,47 @@ class Sessions(unittest.TestCase):
         self.assertEqual(c["gc_freezes"], 0)  # a quarter second is under the freeze interval
         self.assertIn("event loop late by", serve.client_line(c))
 
+    def test_a_loop_woken_by_cheap_stream_events_reads_no_lag(self):
+        # Another process writes a byte about every 1.4 ms, as a server streams chunks at about 700 per second, and
+        # the loop's reader does almost nothing. A sleep sampler read about 0.5 ms here: epoll rounds each timeout
+        # it re-arms up to a whole millisecond. A chunk read waits for none of that.
+        writer = "import os, time\nwhile True:\n    os.write(1, b'x')\n    time.sleep(0.0014)\n"
+
+        r, w = os.pipe()
+        proc = subprocess.Popen([sys.executable, "-c", writer], stdout=w)
+        os.close(w)
+        self.addCleanup(os.close, r)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+
+        async def go():
+            loop = asyncio.get_running_loop()
+            loop.add_reader(r, os.read, r, 4096)
+            health = serve.ClientHealth()
+            health.start()
+            await asyncio.sleep(2.0)
+            await health.stop()
+            loop.remove_reader(r)
+            return health.section()
+
+        c = asyncio.run(go())
+        self.assertGreater(c["loop_lag_samples"], 150)
+        self.assertLess(c["loop_lag_ms"]["mean"], 0.25)
+
+    @unittest.skipUnless(sys.platform == "linux", "the timerfd is Linux only")
+    def test_the_timerfd_and_perf_counter_read_one_clock(self):
+        # periodic_timerfd takes a perf_counter time as a CLOCK_MONOTONIC one.
+        self.assertAlmostEqual(time.perf_counter(), time.clock_gettime(time.CLOCK_MONOTONIC), delta=1e-3)
+
     def test_stall_s_is_the_union_of_the_stalls_over_a_span(self):
         health = serve.ClientHealth()
         health.stalls = [(1.0, 1.1), (1.05, 1.2), (3.0, 3.01)]  # a loop stall with a gc pause inside it, then one
         self.assertAlmostEqual(health.stall_s(1.08, 1.5), 0.12)  # 1.08 to 1.2, counted once
         self.assertAlmostEqual(health.stall_s(2.0, 3.005), 0.005)
         self.assertEqual(health.stall_s(0.0, 0.5), 0.0)
-        # A stall the sampler has not woken from yet: asleep 0.1 s on a 10 ms timer.
+        # A stall the sampler has not woken from yet: its first unread tick was due 90 ms ago.
         now = time.perf_counter()
-        health._asleep_since = now - 0.1
+        health._due = now - 0.09
         self.assertGreater(health.stall_s(now - 0.2, now + 1), 0.08)
 
     def test_each_row_records_the_client_stall_over_its_span(self):
