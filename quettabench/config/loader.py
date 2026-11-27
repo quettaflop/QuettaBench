@@ -56,7 +56,7 @@ SLOWEST_TOKEN_S = 0.2
 # The AgentX corpora, largest context first: workload.source=agentx takes the first the served context holds.
 AGENTX_PROFILES = ("agentx-1m", "agentx-256k")
 # Ranged paths whose None means the engine's own default.
-UNSET_OK = ("engine.max_running", "engine.prefill_chunk_tokens", "engine.graph_max_batch")
+UNSET_OK = ("engine.max_running", "engine.prefill_chunk_tokens", "engine.graph_max_batch", "engine.nsys_start_s")
 # At most 200 chars (clear_run_dir's sibling name must fit in 255), no trailing '.'.
 RUN_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9_-])?")
 RESERVED_RUN_NAMES = ("probes", "compare", "baselines")
@@ -66,6 +66,8 @@ RANGES = {
     "engine.max_running": (1, None),
     "engine.prefill_chunk_tokens": (1, None),
     "engine.graph_max_batch": (1, None),
+    "engine.nsys_start_s": (0, None),
+    "engine.nsys_length_s": (1, None),
     "workload.num_requests": (1, None),
     "mode.warmup": (0, None),
     "mode.discard_first": (0, None),
@@ -73,6 +75,21 @@ RANGES = {
     "workload.tool_wait_ms": (0.0, None),
     "workload.human_wait_ms": (0.0, None),
 }
+
+
+def _nsys_window(values, where):
+    """A capture window is timed on a serve run's clock and started by qbench on a server it launched itself."""
+    if values["engine.nsys_start_s"] is None:
+        return
+    if values["engine.instrumentation"] != "nsys":
+        raise ConfigError(f"{where}: engine.nsys_start_s times an nsys capture; set engine.instrumentation=nsys")
+    if values["hardware.launcher"] != "local":
+        raise ConfigError(
+            f"{where}: engine.nsys_start_s needs hardware.launcher=local; qbench cannot start or stop the capture of a "
+            f"server under {values['hardware.launcher']}"
+        )
+    if values["mode.grid"]:
+        raise ConfigError(f"{where}: engine.nsys_start_s is seconds into a serve run; a grid run has no such clock")
 
 
 def _read_yaml(path):
@@ -304,6 +321,7 @@ def _validate(values, origins, allow_unverified, where):
         raise ConfigError(f"{where}: engine.graph_max_batch sizes CUDA graphs, which engine.cudagraph=false turns off")
     if backend in OTHER_ACCELERATORS and values["engine.instrumentation"] == "nsys":
         raise ConfigError(f"{where}: nsys traces CUDA; hardware.backend={backend} has none")
+    _nsys_window(values, where)
     if values["engine.name"] == "quettaserve" and backend in OTHER_ACCELERATORS:
         raise ConfigError(f"{where}: engine.name=quettaserve runs on CUDA only; hardware.backend={backend}")
     if values["engine.name"] == "sglang" and backend in ("tpu", "neuron"):

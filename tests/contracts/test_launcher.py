@@ -229,6 +229,97 @@ class NsysReport(unittest.TestCase):
             wait.assert_called_once_with(f"{td}/nsys", Path(td) / "server.log")
 
 
+class Timers:
+    """threading.Timer stand-in: fire() runs what a delay would have, cancelled ones never run."""
+
+    def __init__(self):
+        self.made = []
+
+    def __call__(self, delay, fn):
+        timer = mock.Mock(delay=delay, fn=fn, cancelled=False)
+        timer.cancel.side_effect = lambda: setattr(timer, "cancelled", True)
+        self.made.append(timer)
+        return timer
+
+    def fire(self, i):
+        if not self.made[i].cancelled:
+            self.made[i].fn()
+
+
+class NsysWindowTimer(unittest.TestCase):
+    def window(self, td, writes_report=True, start_rc=0):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv[1:])
+            if argv[1] == "stop" and writes_report:
+                Path(td, "nsys.nsys-rep").write_bytes(b"rep")
+            return mock.Mock(returncode=start_rc if argv[1] == "start" else 0)
+
+        timers = Timers()
+        w = launcher.NsysWindow("qbench-s", f"{td}/nsys", 1800, 60, Path(td, "nsys-window.log"), run=run, timer=timers)
+        return w, timers, calls
+
+    def test_the_window_starts_and_stops_the_session_at_its_seconds(self):
+        with tempfile.TemporaryDirectory() as td:
+            w, timers, calls = self.window(td)
+            w.begin()
+            self.assertEqual([t.delay for t in timers.made], [1800])
+            timers.fire(0)
+            self.assertEqual([t.delay for t in timers.made], [1800, 60])
+            timers.fire(1)
+            record = w.end()
+        self.assertEqual(
+            calls,
+            [
+                ["start", "--session=qbench-s", "-o", f"{td}/nsys", "--force-overwrite=true"],
+                ["stop", "--session=qbench-s"],
+            ],
+        )
+        self.assertTrue(record["captured"])
+        self.assertNotIn("error", record)
+
+    def test_a_run_that_ends_before_the_window_captures_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            w, timers, calls = self.window(td)
+            w.begin()
+            record = w.end()
+            timers.fire(0)
+        self.assertEqual(calls, [])
+        self.assertFalse(record["captured"])
+        self.assertNotIn("started_s", record)
+
+    def test_a_run_that_ends_inside_the_window_stops_the_capture_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            w, timers, calls = self.window(td)
+            w.begin()
+            timers.fire(0)
+            record = w.end()
+            timers.fire(1)
+        self.assertTrue(timers.made[1].cancelled)
+        self.assertEqual([c[0] for c in calls], ["start", "stop"])
+        self.assertTrue(record["captured"])
+
+    def test_a_failed_start_is_recorded_and_never_stopped(self):
+        with tempfile.TemporaryDirectory() as td:
+            w, timers, calls = self.window(td, start_rc=1)
+            w.begin()
+            timers.fire(0)
+            record = w.end()
+        self.assertEqual(len(timers.made), 1)
+        self.assertEqual([c[0] for c in calls], ["start"])
+        self.assertEqual(record["error"], "nsys start failed; see nsys-window.log")
+
+    def test_a_stop_that_leaves_no_report_is_not_a_capture(self):
+        with tempfile.TemporaryDirectory() as td:
+            w, timers, calls = self.window(td, writes_report=False)
+            w.begin()
+            timers.fire(0)
+            record = w.end()
+        self.assertFalse(record["captured"])
+        self.assertIn("wrote no report", record["error"])
+
+
 class Attach(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())

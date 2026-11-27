@@ -1,5 +1,6 @@
 """The boundary: an adapter turns one Config into one LaunchSpec."""
 
+import hashlib
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
@@ -12,10 +13,24 @@ from quettabench.config.schema import NOT_ASKED, EngineCfg
 # a vLLM or SGLang decode step runs: on the H200 capture, graph launches held 930 ms of a 1 s window and the kernels
 # outside them 54 ms. Node tracing lists each kernel, at a launch overhead the profiled run pays alone.
 NSYS = ("nsys", "profile", "-t", "cuda,nvtx", "--cuda-graph-trace=node", "-o", "{out}", "--force-overwrite=true")
+# With engine.nsys_start_s the server runs under `nsys launch`, which records nothing until qbench sends `nsys start`
+# to the session (launcher.NsysWindow).
+NSYS_LAUNCH = ("nsys", "launch", "-t", "cuda,nvtx", "--cuda-graph-trace=node", "--session-new={session}")
+
+
+def nsys_report(cfg, run_dir, name="nsys"):
+    return Path(run_dir if run_dir is not None else Path("results", cfg.run_name)).resolve() / name
+
+
+def nsys_session(report):
+    """One session per report path, so two servers on one host never share one."""
+    return "qbench-" + hashlib.sha256(str(report).encode()).hexdigest()[:12]
 
 
 def nsys_argv(cfg, run_dir, name="nsys"):
-    out = Path(run_dir if run_dir is not None else Path("results", cfg.run_name)).resolve() / name
+    out = nsys_report(cfg, run_dir, name)
+    if cfg.engine.nsys_start_s is not None:
+        return [a.format(session=nsys_session(out)) for a in NSYS_LAUNCH]
     return [a.format(out=out) for a in NSYS]
 
 

@@ -4,9 +4,11 @@ import glob
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -97,6 +99,79 @@ def wait_for_report(report, log, timeout_s=NSYS_REPORT_WAIT_S, poll_s=1.0, write
                 f.write(f"qbench: nsys still writing {report} after {timeout_s} s; the report may be partial\n")
             return
         time.sleep(poll_s)
+
+
+class NsysWindow:
+    """Records an nsys-launched server's kernels for length_s seconds, start_s seconds after begin().
+
+    `nsys start` and `nsys stop` go to the server's session; nsys writes the report during `nsys stop`. `nsys start`
+    took 4 s to return on the H200, so the length counts from its return. end() stops a capture the run outlived, and
+    returns what happened for run.json: a run shorter than start_s has no capture.
+    """
+
+    def __init__(self, session, report, start_s, length_s, log, path=None, run=subprocess.run, timer=threading.Timer):
+        self.session, self.report, self.log = session, str(report), Path(log)
+        self.start_s, self.length_s = start_s, length_s
+        self.nsys = shutil.which("nsys", path=path) or "nsys"
+        self._run, self._timer = run, timer
+        self._lock = threading.Lock()
+        self._timers = []
+        self._t0 = time.monotonic()
+        self._ended = False
+        self.record = {"session": session, "start_s": start_s, "length_s": length_s, "captured": False}
+
+    def begin(self):
+        self._t0 = time.monotonic()
+        self.record["began_at"] = datetime.now(timezone.utc).isoformat()
+        self._after(self.start_s, self._start)
+
+    def _after(self, delay, step):
+        t = self._timer(delay, step)
+        t.daemon = True
+        t.start()
+        self._timers.append(t)
+
+    def end(self):
+        for t in self._timers:
+            t.cancel()
+        with self._lock:
+            self._ended = True
+            self._stop_locked()
+        return self.record
+
+    def _start(self):
+        with self._lock:
+            if self._ended or "started_s" in self.record:
+                return
+            ok = self._nsys("start", f"--session={self.session}", "-o", self.report, "--force-overwrite=true")
+            self.record["started_s"] = self._elapsed()
+            if not ok:
+                self.record["error"] = "nsys start failed; see nsys-window.log"
+                return
+            self._after(self.length_s, self._stop)
+
+    def _stop(self):
+        with self._lock:
+            self._stop_locked()
+
+    def _stop_locked(self):
+        if "started_s" not in self.record or "stopped_s" in self.record or "error" in self.record:
+            return
+        ok = self._nsys("stop", f"--session={self.session}")
+        self.record["stopped_s"] = self._elapsed()
+        self.record["captured"] = ok and Path(self.report + ".nsys-rep").exists()
+        if not self.record["captured"]:
+            self.record["error"] = "nsys stop wrote no report; see nsys-window.log"
+
+    def _nsys(self, *args):
+        with self.log.open("a") as f:
+            f.write(f"qbench: {self.nsys} {' '.join(args)}\n")
+            f.flush()
+            done = self._run([self.nsys, *args], stdout=f, stderr=subprocess.STDOUT, check=False)
+        return done.returncode == 0
+
+    def _elapsed(self):
+        return round(time.monotonic() - self._t0, 3)
 
 
 @dataclass

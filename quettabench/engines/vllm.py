@@ -104,7 +104,7 @@ TABLE_FLAGS = frozenset(
 
 class VllmAdapter(EngineAdapter):
     name = "vllm"
-    supports = frozenset(FIELDS) | {"extra", "instrumentation", "image", "env"}
+    supports = frozenset(FIELDS) | {"extra", "instrumentation", "nsys_start_s", "nsys_length_s", "image", "env"}
 
     def translate(self, cfg, run_dir=None):
         self.refuse_unsupported(cfg)

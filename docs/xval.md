@@ -97,7 +97,16 @@ for an hour.
 
 ## Look at the kernels
 
-Arm a capture with `--set engine.instrumentation=nsys`; nsys must be on the server's `PATH`. qbench passes nsys `--cuda-graph-trace=node`: by default nsys traces a CUDA graph as one unit, and both engines run every decode step from one, so a default capture holds almost none of the model's kernels and both sources refuse it. Then:
+Arm a capture with `--set engine.instrumentation=nsys`; nsys must be on the server's `PATH`. qbench passes nsys `--cuda-graph-trace=node`: by default nsys traces a CUDA graph as one unit, and both engines run every decode step from one, so a default capture holds almost none of the model's kernels and both sources refuse it.
+
+Node tracing a whole session replay writes tens of GB (a vLLM server at 4 agents wrote 7.7 GB of nsys temp data in
+7 minutes, and plays run on past `mode.duration_s`). Record a window instead: `--set engine.nsys_start_s=1800` (and
+`engine.nsys_length_s`, 60 by default) starts the server under `nsys launch`, which records nothing, and qbench sends
+the session `nsys start` 1800 s after the serve run begins and `nsys stop` 60 s after recording began (`nsys start`
+took 4 s to return on the H200). Pick a start inside the steady
+window of an earlier run. run.json's `provenance.nsys_window` says when it started and stopped and whether a report
+was written; a run that ends before the start has no capture. The window needs `hardware.launcher=local` and a serve
+run. Then:
 
 ```
 qbench profile --run results/<run> --source kernels --kernel-steps <decode steps in the window>

@@ -639,6 +639,30 @@ class FailureRecord(unittest.TestCase):
         self.assertEqual(doc["run_status"], {"status": "failed", "reason": "ValueError: bad shape"})
 
 
+class NsysWindowRun(unittest.TestCase):
+    def test_the_ended_window_is_written_into_a_finished_run_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            (out / "run.json").write_text(json.dumps({"provenance": {"finished": "t"}}))
+            window = mock.Mock()
+            window.end.return_value = {"captured": True, "started_s": 1800.2, "stopped_s": 1871.9}
+            writer = mock.Mock(provenance={})
+            runner.end_window(window, writer, out)
+            provenance = json.loads((out / "run.json").read_text())["provenance"]
+        self.assertEqual(provenance["nsys_window"], window.end.return_value)
+        self.assertEqual(provenance["finished"], "t")
+        self.assertEqual(writer.provenance["nsys_window"], window.end.return_value)
+
+    def test_a_window_on_a_server_another_run_started_is_refused(self):
+        sets = ["engine.model=<MODEL>", "allow_unverified=true", "hardware.backend=cpu", "hardware.link_profile=nvlink"]
+        sets += ["engine.instrumentation=nsys", "engine.nsys_start_s=10"]
+        (cfg,) = loader.load(REPO / "configs/runs/xval-llama-terminalbench.yaml", sets, env={})
+        shared = mock.Mock(spec=launcher.Handle)
+        with tempfile.TemporaryDirectory() as td, self.assertRaisesRegex(ConfigError, "needs a server of its own"):
+            runner.serve_one(cfg, Path(td), {}, mock.Mock(provenance={}), server=shared)
+        shared.stop.assert_not_called()
+
+
 class ProbeMode(unittest.TestCase):
     def setUp(self):
         patch = mock.patch.dict(os.environ, {}, clear=True)

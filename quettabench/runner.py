@@ -15,7 +15,7 @@ from pathlib import Path
 from quettabench.config import env_map, loader
 from quettabench.config.schema import OTHER_ACCELERATORS, ConfigError, device_count
 from quettabench.engines import base, launcher, observe
-from quettabench.metrics.results import RUN_MARKERS, RunWriter, redact, redact_argv
+from quettabench.metrics.results import RUN_MARKERS, RunWriter, redact, redact_argv, stamp_provenance
 from quettabench.modes import serve
 from quettabench.probes import base as probes_base
 from quettabench.workloads.agentx import AgentxSessionTrace
@@ -371,9 +371,36 @@ def reuse_groups(cfgs):
     return groups
 
 
+def nsys_window(cfg, spec, handle):
+    """The capture window of a server this run launched under `nsys launch`, or None."""
+    if cfg.engine.nsys_start_s is None or not isinstance(handle, launcher.Handle) or not handle.nsys_report:
+        return None
+    report = handle.nsys_report
+    return launcher.NsysWindow(
+        base.nsys_session(report),
+        report,
+        cfg.engine.nsys_start_s,
+        cfg.engine.nsys_length_s,
+        handle.results_dir / "nsys-window.log",
+        path=spec.env.get("PATH") or env_map.controlled_server_env().get("PATH"),
+    )
+
+
+def end_window(window, writer, out):
+    """Stopped before the server is: a capture still open when the server exits is lost."""
+    if window is None:
+        return
+    record = window.end()
+    writer.provenance["nsys_window"] = record
+    if (out / "run.json").exists():
+        stamp_provenance(out / "run.json", nsys_window=record)
+
+
 def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverified=False):
     """keep leaves the server up and returns its Handle; the caller stops it."""
     adapter = base.get(cfg.engine.name)
+    if cfg.engine.nsys_start_s is not None and isinstance(server, launcher.Handle):
+        raise ConfigError(f"{cfg.run_name}: engine.nsys_start_s needs a server of its own; this one is shared")
     spec = adapter.translate(cfg, out)
     attached = adapter.needs_server(cfg) and cfg.hardware.launcher == "attach"
     # An attached server already holds its GPUs, so none are picked for it.
@@ -423,6 +450,7 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
         handle = launcher.start(spec, out, backend=backend, cfg=cfg, gpus=gpus, timeout_s=cfg.hardware.ready_timeout_s)
     else:
         handle = launcher.NoServer(out)
+    window = nsys_window(cfg, spec, handle)
     try:
         # What the server got, as against what the yaml asked for.
         if isinstance(handle, launcher.Handle):
@@ -439,11 +467,16 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
         writer.bind(handle, driver)
         if trace is None:
             trace = build_trace(cfg, getattr(driver, "tokenizer", None), allow_unverified)
+        if window is not None:
+            writer.provenance["nsys_window"] = window.record
+            window.begin()
         serve.run(trace, driver, cfg.mode, writer, cfg.workload)
     except BaseException:
+        end_window(window, writer, out)
         if not shared:
             handle.stop()
         raise
+    end_window(window, writer, out)
     if not shared and not keep:
         handle.stop()
     return handle

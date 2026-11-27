@@ -161,12 +161,16 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def stamp_pulled(path):
+def stamp_provenance(path, **fields):
     doc = json.loads(Path(path).read_text())
     if not isinstance(doc, dict) or not isinstance(doc.setdefault("provenance", {}), dict):
         raise TypeError("run.json or its provenance is not an object")
-    doc["provenance"]["pulled"] = _now()
-    write_atomic(path, json.dumps(doc, indent=2) + "\n")
+    doc["provenance"].update(fields)
+    write_atomic(path, json.dumps(doc, indent=2, default=str) + "\n")
+
+
+def stamp_pulled(path):
+    stamp_provenance(path, pulled=_now())
 
 
 def bench_sha(repo=REPO):

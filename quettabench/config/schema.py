@@ -96,6 +96,10 @@ class EngineCfg:
     revision: str | None = None  # the weights' Hugging Face revision; run.json's weights_revision resolves it
     port: int = 8000
     instrumentation: str = "none"  # armed at launch: none | nsys | torch
+    # nsys only: record from this many seconds into the serve run for nsys_length_s, not the whole server. A node-traced
+    # capture of a whole session replay runs to tens of GB.
+    nsys_start_s: float | None = None
+    nsys_length_s: float = 60.0
     image: str | None = None  # the server's docker image; required by hardware.launcher=docker
     extra: Mapping[str, Any] = field(default_factory=dict)  # quettaserve bench block lives here
     # Extra server env, set on top of the shell's.

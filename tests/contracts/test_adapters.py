@@ -181,6 +181,16 @@ class ServerArgv(unittest.TestCase):
             self.assertEqual(out.with_suffix(".nsys-rep").name, engine_side.TRACE_FILES["nsys"][0])
             self.assertEqual(out.parent, Path(td, "r").resolve())
 
+    def test_a_capture_window_launches_the_server_under_an_idle_nsys_session(self):
+        sets = ["engine.instrumentation=nsys", "engine.nsys_start_s=1800", "run_name=r1"]
+        spec = engine_spec_for("xval-llama-terminalbench", sets=sets)
+        session = base.nsys_session(Path("results/r1/nsys").resolve())
+        self.assertEqual(
+            list(spec.server_argv[:6]),
+            ["nsys", "launch", "-t", "cuda,nvtx", "--cuda-graph-trace=node", f"--session-new={session}"],
+        )
+        self.assertNotEqual(session, base.nsys_session(Path("results/r2/nsys").resolve()))
+
     def test_torch_instrumentation_is_unsupported(self):
         with self.assertRaises(base.UnsupportedField):
             engine_spec_for("llama", sets=["engine.instrumentation=torch"])

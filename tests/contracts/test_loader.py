@@ -101,6 +101,19 @@ class LoaderRules(unittest.TestCase):
                 self.assertEqual(cfg.hardware.collective[key], caller)
                 self.assertEqual(cfg.origins[f"hardware.collective.{key}"], "env")
 
+    def test_a_capture_window_needs_an_nsys_capture_qbench_starts_on_a_serve_run(self):
+        cfg = self.one(overrides=["engine.instrumentation=nsys", "engine.nsys_start_s=1800"])
+        self.assertEqual((cfg.engine.nsys_start_s, cfg.engine.nsys_length_s), (1800, 60.0))
+        for sets, refusal in (
+            (["engine.nsys_start_s=1800"], "set engine.instrumentation=nsys"),
+            (["engine.instrumentation=nsys", "engine.nsys_start_s=-1"], r"nsys_start_s must be in \[0"),
+            (["engine.instrumentation=nsys", "engine.nsys_start_s=0", "engine.nsys_length_s=0"], "nsys_length_s"),
+            (["engine.instrumentation=nsys", "engine.nsys_start_s=0", "hardware.launcher=attach"], "launcher=local"),
+            (["engine.instrumentation=nsys", "engine.nsys_start_s=0", "mode.grid=toy"], "a grid run has no such clock"),
+        ):
+            with self.subTest(sets=sets), self.assertRaisesRegex(ConfigError, refusal):
+                self.one(overrides=sets)
+
     def test_link_profile_picks_the_hardware_yaml(self):
         cfg = self.one(env={"QBENCH_LINK_PROFILE": "nvlink"})
         self.assertEqual(cfg.hardware.collective, {"NCCL_ALGO": ""})
