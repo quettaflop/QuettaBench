@@ -72,6 +72,13 @@ class LocalLauncher(unittest.TestCase):
             **kw,
         )
 
+    def test_only_an_nsys_armed_launch_waits_for_its_report(self):
+        for instrumentation, report in (("nsys", str((self.dir / "run").resolve() / "nsys")), ("none", "")):
+            with self.subTest(instrumentation):
+                handle = self.start(instrumentation=instrumentation)
+                handle.stop()
+                self.assertEqual(handle.nsys_report, report)
+
     def test_engine_json_holds_no_engine_kwarg_or_argv_secret(self):
         handle = self.start(engine_kwargs={"api_key": "sk-live"})
         handle.stop(grace_s=5)
@@ -184,6 +191,42 @@ def fixed_name(case):
         patch = mock.patch.object(launcher.os, name, return_value=value)
         patch.start()
         case.addCleanup(patch.stop)
+
+
+class NsysReport(unittest.TestCase):
+    def test_stop_waits_until_nothing_writes_the_report(self):
+        calls = iter([[7], [7], []])
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "server.log"
+            log.write_text("")
+            launcher.wait_for_report("/r/nsys", log, poll_s=0.0, writers=lambda report: next(calls))
+            self.assertEqual(next(calls, "done"), "done")
+            self.assertEqual(log.read_text(), "")
+
+    def test_a_writer_past_the_deadline_is_logged_not_waited_on_forever(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "server.log"
+            launcher.wait_for_report("/r/nsys", log, timeout_s=0.0, poll_s=0.0, writers=lambda report: [7])
+            self.assertIn("nsys still writing /r/nsys after 0.0 s", log.read_text())
+
+    def test_the_writers_are_the_processes_naming_the_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            report = str(Path(td) / "nsys")
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", report])
+            try:
+                self.assertEqual(launcher.report_writers(report), [child.pid])
+            finally:
+                child.kill()
+                child.wait()
+            self.assertEqual(launcher.report_writers(report), [])
+
+    def test_a_launch_armed_with_nsys_stops_through_the_report_wait(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+            handle = launcher.Handle("vllm", "http://x", proc.pid, Path(td), proc, nsys_report=f"{td}/nsys")
+            with mock.patch.object(launcher, "wait_for_report") as wait:
+                handle.stop(grace_s=1)
+            wait.assert_called_once_with(f"{td}/nsys", Path(td) / "server.log")
 
 
 class Attach(unittest.TestCase):

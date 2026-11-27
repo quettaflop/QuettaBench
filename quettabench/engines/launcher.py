@@ -21,6 +21,9 @@ from quettabench.metrics.results import redact, secret
 REPO = Path(__file__).resolve().parents[2]
 SERVED_NAME_FLAG = "--served-model-name"
 FOREIGN_GRACE_S = 10
+# nsys hands a capture to an importer that writes the report after the server's process group is gone; a capture of a
+# long serve run takes minutes.
+NSYS_REPORT_WAIT_S = 1800
 
 # http_proxy would route local or cluster-private endpoints through a proxy that answers 403.
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -41,9 +44,11 @@ class Handle:
     container: str = ""
     container_id: str = ""
     backend: str = "cuda"
+    nsys_report: str = ""  # the -o path of an nsys capture armed at launch
 
     def stop(self, grace_s=30):
-        """SIGKILL what is left after grace_s; a container gets `docker stop` and removal."""
+        """SIGKILL what is left after grace_s; a container gets `docker stop` and removal. An nsys capture is waited
+        for until its report is written, so the profiler never reads half of one."""
         if self.container:
             subprocess.run(["docker", "stop", "-t", str(grace_s), self.container], capture_output=True, check=False)
             try:
@@ -60,6 +65,8 @@ class Handle:
                 time.sleep(0.1)
             self._signal_group(signal.SIGKILL)
         self.proc.wait()
+        if self.nsys_report:
+            wait_for_report(self.nsys_report, self.results_dir / "server.log")
 
     def _signal_group(self, sig):
         try:
@@ -67,6 +74,29 @@ class Handle:
         except ProcessLookupError:
             return False
         return True
+
+
+def report_writers(report) -> list[int]:
+    """Processes other than this one whose argv names the report: nsys and its importer."""
+    pids = []
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        pid = int(path.split("/")[2])
+        try:
+            if pid != os.getpid() and report.encode() in Path(path).read_bytes():
+                pids.append(pid)
+        except OSError:
+            continue
+    return pids
+
+
+def wait_for_report(report, log, timeout_s=NSYS_REPORT_WAIT_S, poll_s=1.0, writers=report_writers):
+    deadline = time.monotonic() + timeout_s
+    while writers(report):
+        if time.monotonic() > deadline:
+            with Path(log).open("a") as f:
+                f.write(f"qbench: nsys still writing {report} after {timeout_s} s; the report may be partial\n")
+            return
+        time.sleep(poll_s)
 
 
 @dataclass
@@ -417,6 +447,9 @@ def start(spec, results_dir, *, backend="local", cfg=None, gpus="", timeout_s=18
     handle = Handle(
         spec.adapter, endpoint, proc.pid, results_dir, proc, accelerator(accel)[0], container, container_id, accel
     )
+    if spec.instrumentation == "nsys" and not container:
+        # The container's nsys writes inside it, and docker stop returns once it has exited.
+        handle.nsys_report = str(results_dir.resolve() / "nsys")
     try:
         models = endpoint + "/v1/models"
         # A keyed server refuses /v1/models without its key.
