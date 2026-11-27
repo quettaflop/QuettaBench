@@ -352,14 +352,17 @@ MIX_TOLERANCE = 0.05
 # A difference below a field's floor is noise however large in proportion: with recorded waits off, the realized wait
 # is the client's sub-millisecond turnaround, and 1.6 against 2.0 ms is 21% of nothing.
 MIX_FLOORS = {"tool_wait_s": 0.05}
+# Uncached prefill is the server cache's answer to the prompts, not what the window asked: engines cache at their own
+# block size, so across engines it is a result, and only the fields asked of the server gate their mix.
+ASKED_FIELDS = tuple(name for name in MIX_FIELDS if name != "uncached_prefill_tokens")
 
 
-def mix_diff(a, b) -> list[str]:
+def mix_diff(a, b, fields=MIX_FIELDS) -> list[str]:
     """Name the mix fields where two windows differ past MIX_TOLERANCE, so every ratio is withheld."""
     if not a and not b:
         return []
     out = []
-    for name in MIX_FIELDS:
+    for name in fields:
         x, y = (a or {}).get(name), (b or {}).get(name)
         if x is None or y is None:
             if x is not None or y is not None:
@@ -1111,7 +1114,8 @@ class ServeRun:
         if not allow_method_mismatch:
             why += [f"rule {d}" for d in rule_diff(latency_rules(baseline.run), latency_rules(self.run))]
         steady = baseline.summary.get("steady") or {}, self.summary.get("steady") or {}
-        why += [f"mix {d}" for d in mix_diff(steady[0].get("workload_mix"), steady[1].get("workload_mix"))]
+        fields = MIX_FIELDS if self.engine == baseline.engine else ASKED_FIELDS
+        why += [f"mix {d}" for d in mix_diff(steady[0].get("workload_mix"), steady[1].get("workload_mix"), fields)]
         return why
 
     def effective_diff(self, baseline) -> list[str]:

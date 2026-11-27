@@ -1403,6 +1403,20 @@ class ServingTable(unittest.TestCase):
         self.assertEqual({r["metric"]: r for r in within.rows}["chunk gap p50 ms"]["vs_first"], [1.0])
         self.assertNotIn("NOTE", within.render())
 
+    def test_uncached_prefill_gates_the_mix_of_one_engine_only(self):
+        def uncached(d, p50):
+            doc = json.loads((d / "run.json").read_text())
+            served = {"p10": 1, "p50": p50, "p90": 9000, "mean": float(p50)}
+            doc["summary"]["steady"]["workload_mix"] = {**MIX, "uncached_prefill_tokens": served}
+            (d / "run.json").write_text(json.dumps(doc))
+            return d
+
+        with tempfile.TemporaryDirectory() as td:
+            across = serving(td, uncached(serving_run(td, "v"), 762), uncached(serving_run(td, "s", "sglang"), 699))
+            within = serving(td, uncached(serving_run(td, "v2"), 762), uncached(serving_run(td, "v3"), 699))
+        self.assertEqual(across.withheld["sglang"], [])
+        self.assertIn("mix uncached_prefill_tokens p50: 762 vs 699", list(within.withheld.values())[1])
+
     def test_another_plan_setup_or_spec_decoding_withholds_that_runs_ratios(self):
         cases = {
             "plan p1 vs p2: not the same requests": {"plan": "p2"},
