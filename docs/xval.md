@@ -1,0 +1,114 @@
+# Engines head to head: `qbench xval`
+
+`qbench xval` runs one run yaml on several serving engines, the same plan on each, and ranks every engine against the
+first. The README's "Engines head to head" section is the reference for each rule; this page is the walkthrough: how
+to run one, what makes the ranking fair, how to replicate the H200 validation, and how to look at the kernels.
+
+## Run one
+
+```
+qbench xval configs/runs/<run>.yaml --engines vllm,sglang \
+  --set vllm:hardware.provision.py=<vLLM venv python> \
+  --set sglang:hardware.provision.py=<SGLang venv python>
+```
+
+- The first engine is the reference. Each engine's run lands in `results/<run>-<engine>[-<matrix point>]/` as any run
+  does; each matrix point's table lands in `results/compare/xval-<point>.json`.
+- `--set k=v` sets a path for every engine. `--set <engine>:k=v` sets one engine-owned path for one engine:
+  `engine.image`, `engine.env`, `engine.port`, `engine.extra`, `hardware.provision`. Any other prefixed path is
+  refused.
+- `--dry-run` prints every engine's Config and launch; `--report-only` rereads runs already on disk.
+- Every engine's launch is built and every run dir checked before the first server starts, so a setting one engine
+  refuses costs no GPU time.
+
+## What makes the ranking fair
+
+A ratio is printed only when both runs did the same work under the same setup. Otherwise it is withheld, and the
+table names why (law 4: a number that is not comparable is withheld, not footnoted).
+
+| The two runs must share | Why | Where it is checked |
+|---|---|---|
+| The plan (`plan_hash`) and every planned request | Same requests, same order rule, same salts | serve's identity gate, then compare |
+| The prompt length of every request both completed | A chat template or tokenizer an engine applies differently changes the prompt | `requests.jsonl` joined by session and turn under the one `plan_hash` |
+| Every config path an engine does not own | One setting, one place (law 5) | xval refuses the point; compare withholds |
+| Sampling, sent explicitly (`mode.pin_sampling`) | Each engine fills what a request leaves out from the model's `generation_config` by its own rules | xval refuses a serve point without it |
+| Parallel sizes, prefix caching, chunked prefill, speculative decoding on or off | Each changes what a token costs | the startup log of each server |
+| Max running requests, prefill token budget, largest CUDA graph batch | Engine defaults differ; a batch past the graph sizes decodes without graphs | the startup log; pin them with `engine.max_running`, `engine.prefill_chunk_tokens`, `engine.graph_max_batch` |
+| KV pool within 5% | `gpu_util` is a different memory fraction to each engine; the larger pool preempts less | the startup log; size one with `extra.vllm.kv_cache_memory_bytes` or `extra.sglang.max_total_tokens` |
+| Runtime env (`NCCL_*`, `TORCH_*`, `PYTORCH_*`, `CUDA_DEVICE_MAX_CONNECTIONS` ...) | They change kernels and collectives | `engine.env`; install paths and cache dirs may differ |
+| GPU and weights revision | Different hardware or weights rank nothing | run.json provenance |
+| Latency rules (percentile method, TPOT rule, schema) | A metric must mean the same on both sides | each section states its rules |
+| The window's workload mix within 5% | A different realized mix is different work | the steady section's `workload_mix`; across engines without uncached prefill, which is each engine's cache's answer |
+
+Chunk gap ratios rank runs of one engine only: a chunk is as many tokens as the engine puts in one stream event.
+
+The rules were checked against vLLM's `bench serve`, SGLang's benchmark, InferenceX, NVIDIA's and AIPerf's metric
+definitions and MLPerf's server rules; the conformance table is kept with the campaign notes
+(`qb-campaign/xval-methodology-audit.md`).
+
+## Replicate the H200 validation
+
+`configs/runs/xval-llama-terminalbench.yaml` is the validation point: Llama 3.1 8B in bf16 on one H200, 8 agents
+replaying Terminal-Bench 2.1 sessions back to back for an hour, every scheduler limit and sampling field pinned, the
+prefix cache reset before the run and every play salted alike on both engines.
+
+| | Used |
+|---|---|
+| GPU | NVIDIA H200, driver 595.91.07, CUDA 13.2 |
+| vLLM | 0.34.0 (torch 2.14.0) in its own venv, resolved by `uv pip compile` for `vllm==0.34.0`: 199 packages |
+| SGLang | 0.5.23 (torch 2.14.1) in its own venv: 236 packages |
+| Weights | `meta-llama/Llama-3.1-8B-Instruct` from a local dir, run.json `weights_revision` `sha256:ac4bfc64042abb01` on both |
+| Trace | `data/terminalbench_qwen_trajectories.jsonl`, sha256 `e53c3655cf2cb4c7...` (`data/MANIFEST.json`) |
+
+1. `just fetch`. Its `terminalbench-atif` step builds the trace from the raw Harbor jobs, and `data/fetch.py
+   --check` confirms the sha256.
+2. Set up one venv per engine. SGLang 0.5.23 compiles prefill CUDA graphs at start with `ninja` from its venv, and
+   finds its CUDA toolkit at `nvidia/cu13` inside the venv. A server starts from an empty environment (law 6), so
+   both go in through `engine.env`, as below.
+3. Run both engines on one GPU, one after the other:
+
+```
+C=<a cache dir on an exec-mounted disk>; V=<vLLM venv>; S=<SGLang venv>
+qbench xval configs/runs/xval-llama-terminalbench.yaml --engines vllm,sglang \
+  --set engine.model=<local Llama-3.1-8B-Instruct dir> --set engine.port=18601 \
+  --set vllm:hardware.provision.py=$V/bin/python --set sglang:hardware.provision.py=$S/bin/python \
+  --set "vllm:engine.env={TMPDIR: $C/tmp, TRITON_CACHE_DIR: $C/triton-vllm, TORCHINDUCTOR_CACHE_DIR: $C/inductor-vllm, VLLM_CACHE_ROOT: $C/vllm, PATH: $V/bin:/usr/local/bin:/usr/bin:/bin}" \
+  --set "sglang:engine.env={TMPDIR: $C/tmp, TRITON_CACHE_DIR: $C/triton-sgl, TORCHINDUCTOR_CACHE_DIR: $C/inductor-sgl, CUDA_HOME: $S/lib/python3.12/site-packages/nvidia/cu13, PATH: $S/bin:/usr/local/bin:/usr/bin:/bin}"
+```
+
+The env differs only in install paths and cache dirs, which compare does not count as runtime env.
+
+What it measured on 27 Nov 2026, one run per engine, vLLM first. Both runs sent all their planned requests (vLLM
+1,168, SGLang 1,191), with KV of 838,144 and 845,646 tokens, and the client's event loop was late by 0.3 and 0.2 ms
+at p99. The steady window ran from 1,399 s and 1,371 s to the end, with 588 and 604 requests fully inside. The
+largest mix gap was 2.4% in output tokens at p50, and no ratio was withheld.
+
+| Steady window | vLLM 0.34.0 | SGLang 0.5.23 | SGLang x |
+|---|---|---|---|
+| TTFT p50 / p90 / p99 ms | 88.22 / 140.01 / 293.46 | 59.37 / 100.52 / 254.22 | 1.49 / 1.39 / 1.15 |
+| TPOT p50 / p90 / p99 ms | 11.31 / 13.19 / 14.46 | 11.27 / 13.12 / 14.36 | 1.00 / 1.01 / 1.01 |
+| output tok/s | 701.59 | 706.74 | 1.01 |
+| sessions/h | 32.72 | 33.92 | 1.04 |
+
+Decode speed is the same within 1%, and SGLang reaches the first token sooner. These are single runs, with no
+repeat band yet, so a gap of a few percent is not yet a difference. A first run of 30 minutes left a 400 s window
+whose input tokens differed 7% between the engines, and compare withheld every ratio; that is why the point runs
+for an hour.
+
+## Look at the kernels
+
+Arm a capture with `--set engine.instrumentation=nsys`; nsys must be on the server's `PATH`. qbench passes nsys `--cuda-graph-trace=node`: by default nsys traces a CUDA graph as one unit, and both engines run every decode step from one, so a default capture holds almost none of the model's kernels and both sources refuse it. Then:
+
+```
+qbench profile --run results/<run> --source kernels --kernel-steps <decode steps in the window>
+qbench profile --run results/<run> --source timeline [--kernel-window <NVTX range>]
+```
+
+- `kernels` is the table: GPU time per decode step by kernel family (GEMM, attention, collective, norm, MoE
+  routing ...) and the top kernels, with per-call percentiles.
+- `timeline` writes `kernels.trace.json`, which https://ui.perfetto.dev opens: one row per GPU, one track per CUDA
+  stream, one bar per kernel, colored by family, with its grid, block, registers and shared memory. It shows what
+  the table cannot: the gaps between kernels (launch overhead, host stalls) and the order of work within a step.
+  Run it on each engine's run of an xval to see where their step times part.
+- A per-SM view inside one kernel, like HazyResearch's megakernel profiler, needs timestamps written by the kernel
+  itself; stock vLLM and SGLang kernels do not write them.

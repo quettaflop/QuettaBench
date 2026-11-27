@@ -1,0 +1,36 @@
+# vLLM against SGLang (qbench xval): Llama 3.1 8B on one GPU replaying Terminal-Bench 2.1 agent sessions (Qwen3.8
+# terminus-2 runs, each step with the counts its server reported) for an hour at 8 agents, back to back, each play
+# salted alike on both engines. A play takes up to about 23 minutes, and the steady window opens when the last agent's
+# first play ends: at 30 minutes that left a 400 s window whose input tokens differed 7% between the engines, so the
+# run is an hour, for a window of about 2,200 s.
+# Every scheduler limit is pinned so neither engine runs on a default the other lacks, and sampling is pinned.
+model: llama31_8b
+engine:
+  model: meta-llama/Llama-3.1-8B-Instruct
+  dtype: bfloat16
+  tp: 1
+  max_model_len: 131072
+  gpu_util: 0.85
+  prefix_caching: true
+  max_running: 64
+  prefill_chunk_tokens: 8192
+  graph_max_batch: 64
+workload:
+  kind: sessions
+  source: terminalbench-qwen-multiturn-medium
+  use_recorded_waits: false
+  stratified: true
+  salt_run: xval
+mode:
+  mode: serve
+  load: closed
+  concurrency: 8
+  duration_s: 3600
+  warmup: 0
+  reset_prefix_cache: true
+  exact_output_length: true
+  temperature: 0.0
+  pin_sampling: true
+  timeout: 10000
+hardware:
+  visible_devices: '0'
