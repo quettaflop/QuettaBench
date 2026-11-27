@@ -145,7 +145,13 @@ class Kernels(unittest.TestCase):
         )
         self.assertEqual(
             out["kernels"][0],
-            {"kernel": "nvjet_gemm", "launches_per_step": 1.0, "ms_per_step": 0.0004, "us_per_call": 0.4},
+            {
+                "kernel": "nvjet_gemm",
+                "full_name": "nvjet_gemm",  # this export has no demangledName column
+                "launches_per_step": 1.0,
+                "ms_per_step": 0.0004,
+                "us_per_call": 0.4,
+            },
         )
         self.assertEqual(out["memops"], [{"kind": "memcpy", "per_step": 0.5, "ms_per_step": 0.000025}])
         (dev,) = out["devices"]
@@ -266,6 +272,42 @@ class KernelTimeline(unittest.TestCase):
         self.assertEqual(doc["timeline"]["file"], "kernels.trace.json")
         self.assertEqual(doc["timeline"]["window"], "prefill_decode")
         self.assertIn("timeline", doc["sources_run"])
+
+
+def demangled_trace(db):
+    """Names as nsys 2026 exports them on an H200 vLLM 0.34.0 capture: FlashAttention 3 and a CUTLASS GEMM both short
+    named device_kernel, a Triton RMSNorm whose short name is cut, and a fill whose full name says BFloat16."""
+    con = sqlite3.connect(db)
+    con.executescript("""
+        CREATE TABLE StringIds (id INTEGER, value TEXT);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INT, end INT, deviceId INT, shortName INT, demangledName INT);
+        INSERT INTO StringIds VALUES
+            (1, 'device_kernel'),
+            (2, 'void cutlass::device_kernel<flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<int>>>(T1)'),
+            (3, 'void cutlass::device_kernel<cutlass::gemm::kernel::GemmUniversal<int>>(T1)'),
+            (4, 'triton_red_fused_fused_add_rms_10...'), (5, 'triton_red_fused_fused_add_rms_norm_2'),
+            (6, 'vectorized_elementwise_kernel'),
+            (7, 'void at::native::vectorized_elementwise_kernel<8, at::native::FillFunctor<c10::BFloat16>>(int)');
+        INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES
+            (0, 300, 0, 1, 2), (400, 500, 0, 1, 3), (600, 650, 0, 4, 5), (700, 710, 0, 6, 7);
+    """)
+    con.commit()
+    con.close()
+
+
+class DemangledNames(unittest.TestCase):
+    def test_a_short_name_that_says_nothing_is_sorted_by_its_full_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            demangled_trace(Path(tmp) / "nsys.sqlite")
+            out = engine_side.kernel_summary(tmp, 1)
+            drawn = json.loads((Path(tmp) / engine_side.kernel_timeline(tmp)["file"]).read_text())["traceEvents"]
+        # The fill stays other: its full name's BFloat16 would read as elementwise.
+        families = ["KDA / attention (fused)", "GEMM / GEMV (library)", "act / norm (fused)", "other"]
+        self.assertEqual({f["family"]: f["calls"] for f in out["families"]}, dict.fromkeys(families, 1))
+        self.assertEqual([e["args"]["family"] for e in drawn if e["ph"] == "X"], families)
+        # Two kernels short named device_kernel stay two rows, each shown by its short name.
+        self.assertEqual([k["kernel"] for k in out["kernels"][:2]], ["device_kernel", "device_kernel"])
+        self.assertIn("FlashAttnFwdSm90", out["kernels"][0]["full_name"])
 
 
 def softmax_trace(db):

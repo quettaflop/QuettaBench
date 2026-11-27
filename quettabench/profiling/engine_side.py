@@ -181,9 +181,19 @@ def capture_window(con, window):
 
 
 def kernel_columns(con):
-    """The kernel table's columns and the one naming the kernel, which differs across nsys versions."""
+    """The kernel table's columns, the one naming a kernel for display and the one telling kernels apart (its
+    demangled name); which exist differs across nsys versions."""
     cols = {r[1] for r in con.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
-    return cols, next(c for c in ("shortName", "demangledName", "nameId", "name") if c in cols)
+    short = next(c for c in ("shortName", "demangledName", "nameId", "name") if c in cols)
+    return cols, short, "demangledName" if "demangledName" in cols else short
+
+
+def kernel_names_sql(short, full):
+    """The SELECT columns and joins for a kernel's display name and full name."""
+    return (
+        "COALESCE(s.value, 'unknown'), COALESCE(f.value, s.value, 'unknown')",
+        f" LEFT JOIN StringIds s ON s.id = k.{short} LEFT JOIN StringIds f ON f.id = k.{full}",
+    )
 
 
 def whole_graphs(con) -> str | None:
@@ -201,7 +211,12 @@ def whole_graphs(con) -> str | None:
     )
 
 
-def kernel_family(name):
+def kernel_family(name, full_name=None):
+    """The short name decides, unless it says nothing: every CUTLASS kernel, FlashAttention 3's included, is
+    `device_kernel`, and nsys cuts a long Triton name with "...". The full name is not the default, since its template
+    arguments (c10::BFloat16, FillFunctor) match families the kernel is not in."""
+    if full_name and (name == "device_kernel" or name.endswith("...")):
+        name = full_name
     return next((f for pat, f in KERNEL_FAMILIES if re.search(pat, name, re.I)), "other")
 
 
@@ -214,7 +229,9 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
         def nvtx(name):
             return capture_window(con, name)
 
-        _, col = kernel_columns(con)
+        _, short, full = kernel_columns(con)
+        names, joins = kernel_names_sql(short, full)
+        shown: dict[str, str] = {}
 
         def tally(win):
             """win None means everything."""
@@ -223,11 +240,11 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
             calls: dict[str, list[int]] = {}
             devices: dict[int, list[tuple]] = {}
             mem: dict[str, list[int]] = {}
-            for s, e, dev, name in con.execute(
-                "SELECT k.start, k.end, k.deviceId, COALESCE(s.value, 'unknown') "
-                f"FROM CUPTI_ACTIVITY_KIND_KERNEL k LEFT JOIN StringIds s ON s.id = k.{col}" + bound,
+            for s, e, dev, short_name, name in con.execute(
+                f"SELECT k.start, k.end, k.deviceId, {names} FROM CUPTI_ACTIVITY_KIND_KERNEL k{joins}" + bound,
                 args,
             ):
+                shown[name] = short_name
                 k = kernels.setdefault(name, [0, 0])
                 k[0], k[1] = k[0] + 1, k[1] + e - s
                 calls.setdefault(name, []).append(e - s)
@@ -258,7 +275,7 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
     families: dict[str, list[int]] = {}
     family_calls: dict[str, list[int]] = {}
     for name, (c, d) in kernels.items():
-        fam = kernel_family(name)
+        fam = kernel_family(shown[name], name)
         f = families.setdefault(fam, [0, 0])
         f[0], f[1] = f[0] + c, f[1] + d
         family_calls.setdefault(fam, []).extend(calls.get(name, ()))
@@ -281,7 +298,13 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
             for f, (c, d) in sorted(families.items(), key=lambda kv: -kv[1][1])
         ],
         "kernels": [
-            {"kernel": name, "launches_per_step": c / n, "ms_per_step": d / 1e6 / n, "us_per_call": d / 1e3 / max(c, 1)}
+            {
+                "kernel": shown.get(name, name),
+                "full_name": name,
+                "launches_per_step": c / n,
+                "ms_per_step": d / 1e6 / n,
+                "us_per_call": d / 1e3 / max(c, 1),
+            }
             for name, (c, d) in sorted(kernels.items(), key=lambda kv: -kv[1][1])[:top]
         ],
         "memops": [{"kind": k, "per_step": c / n, "ms_per_step": d / 1e6 / n} for k, (c, d) in sorted(mem.items())],
@@ -364,7 +387,8 @@ def kernel_timeline(results_dir, window=None, nsys="nsys", max_events=TIMELINE_M
     with closing(sqlite3.connect(nsys_sqlite(results_dir, nsys))) as con:
         if why := whole_graphs(con):
             raise ValueError(why)
-        cols, name_col = kernel_columns(con)
+        cols, short, full = kernel_columns(con)
+        names, joins = kernel_names_sql(short, full)
         win = capture_window(con, window) if window else None
         bound, args = (" WHERE k.start >= ? AND k.end <= ?", win) if win else ("", ())
         first, last = con.execute("SELECT MIN(start), MAX(end) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()
@@ -372,9 +396,9 @@ def kernel_timeline(results_dir, window=None, nsys="nsys", max_events=TIMELINE_M
         stream = "k.streamId" if "streamId" in cols else "0"
         launch = [c for c in LAUNCH_COLUMNS if c in cols]
         rows = con.execute(
-            f"SELECT k.start, k.end, k.deviceId, {stream}, COALESCE(s.value, 'unknown')"
+            f"SELECT k.start, k.end, k.deviceId, {stream}, {names}"
             + "".join(f", k.{c}" for c in launch)
-            + f" FROM CUPTI_ACTIVITY_KIND_KERNEL k LEFT JOIN StringIds s ON s.id = k.{name_col}"
+            + f" FROM CUPTI_ACTIVITY_KIND_KERNEL k{joins}"
             + bound,
             args,
         ).fetchall()
@@ -400,8 +424,8 @@ def kernel_timeline(results_dir, window=None, nsys="nsys", max_events=TIMELINE_M
     t0 = win[0] if win else min(min(r[0] for r in rows), min((m[0] for m in mem), default=rows[0][0]))
     events = []
     families: dict[str, int] = {}
-    for s, e, dev, st, name, *launch_values in rows:
-        fam = kernel_family(name)
+    for s, e, dev, st, name, full_name, *launch_values in rows:
+        fam = kernel_family(name, full_name)
         families[fam] = families.get(fam, 0) + 1
         events.append(
             {

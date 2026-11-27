@@ -105,7 +105,9 @@ qbench profile --run results/<run> --source timeline [--kernel-window <NVTX rang
 ```
 
 - `kernels` is the table: GPU time per decode step by kernel family (GEMM, attention, collective, norm, MoE
-  routing ...) and the top kernels, with per-call percentiles.
+  routing ...) and the top kernels, with per-call percentiles. A kernel is shown by its short name and kept apart by
+  its full one; the short name sets its family unless it says nothing (every CUTLASS kernel, FlashAttention 3's
+  included, is `device_kernel`, and nsys cuts long Triton names), and then the full name does.
 - `timeline` writes `kernels.trace.json`, which https://ui.perfetto.dev opens: one row per GPU, one track per CUDA
   stream, one bar per kernel, colored by family, with its grid, block, registers and shared memory. It shows what
   the table cannot: the gaps between kernels (launch overhead, host stalls) and the order of work within a step.
