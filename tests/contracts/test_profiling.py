@@ -9,6 +9,7 @@ import tempfile
 import time
 import types
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -240,6 +241,22 @@ class KernelTimeline(unittest.TestCase):
             self.assertEqual(sum(f["calls"] for f in summary["families"]), 3)
             with self.assertRaisesRegex(ValueError, "ends before it starts"):
                 engine_side.kernel_timeline(tmp, window="2:1")
+
+    def test_a_capture_with_graphs_traced_whole_is_refused_by_both_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "nsys.sqlite"
+            fake_nsys_export(db)
+            with closing(sqlite3.connect(db)) as con:
+                con.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_GRAPH_TRACE (start INT, end INT, deviceId INT)")
+                con.commit()
+                engine_side.kernel_timeline(tmp)  # an empty table: node tracing, every kernel listed
+                con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_GRAPH_TRACE VALUES (0, 900000000, 0)")
+                con.commit()
+            for source in (lambda: engine_side.kernel_timeline(tmp), lambda: engine_side.kernel_summary(tmp, 1)):
+                with self.assertRaisesRegex(
+                    ValueError, r"^1 CUDA graph launches \(0\.9 s of GPU time\) were traced whole"
+                ):
+                    source()
 
     def test_the_profiler_records_the_timeline_section(self):
         with tempfile.TemporaryDirectory() as tmp:

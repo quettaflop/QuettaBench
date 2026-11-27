@@ -186,6 +186,21 @@ def kernel_columns(con):
     return cols, next(c for c in ("shortName", "demangledName", "nameId", "name") if c in cols)
 
 
+def whole_graphs(con) -> str | None:
+    """Why a capture cannot be tallied or drawn kernel by kernel: nsys traced some CUDA graphs as one unit
+    (--cuda-graph-trace=graph, its default), so their kernels are not in it and every window would read short."""
+    try:
+        n, busy = con.execute("SELECT COUNT(*), SUM(end - start) FROM CUPTI_ACTIVITY_KIND_GRAPH_TRACE").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if not n:
+        return None
+    return (
+        f"{n} CUDA graph launches ({busy / 1e9:.1f} s of GPU time) were traced whole, so their kernels are not in "
+        "this capture; capture again through qbench, which passes nsys --cuda-graph-trace=node"
+    )
+
+
 def kernel_family(name):
     return next((f for pat, f in KERNEL_FAMILIES if re.search(pat, name, re.I)), "other")
 
@@ -193,6 +208,8 @@ def kernel_family(name):
 def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_us=20.0, nsys="nsys"):
     """A family's share_pct is of the summed kernel time in the window, not of its wall span."""
     with closing(sqlite3.connect(nsys_sqlite(results_dir, nsys))) as con:
+        if why := whole_graphs(con):
+            raise ValueError(why)
 
         def nvtx(name):
             return capture_window(con, name)
@@ -345,6 +362,8 @@ def kernel_timeline(results_dir, window=None, nsys="nsys", max_events=TIMELINE_M
     """
     results_dir = Path(results_dir)
     with closing(sqlite3.connect(nsys_sqlite(results_dir, nsys))) as con:
+        if why := whole_graphs(con):
+            raise ValueError(why)
         cols, name_col = kernel_columns(con)
         win = capture_window(con, window) if window else None
         bound, args = (" WHERE k.start >= ? AND k.end <= ?", win) if win else ("", ())
