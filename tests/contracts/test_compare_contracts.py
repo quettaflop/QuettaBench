@@ -1368,6 +1368,8 @@ def serving_run(root, name, engine="vllm", plan="p1", ttft=100.0, tok_s=1000.0, 
     )
     (Path(root) / name).mkdir(parents=True)
     (Path(root) / name / "run.json").write_text(json.dumps(doc))
+    rows = [{"success": True, "session_id": f"{i}#0", "turn_index": 0, "input_tokens": 100 + i} for i in range(3)]
+    (Path(root) / name / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     return Path(root) / name
 
 
@@ -1501,6 +1503,51 @@ class EffectiveSetup(unittest.TestCase):
             table = serving(td, logged_run(td, "v", "vllm", self.VLLM), ours)
         self.assertEqual(table.withheld["sglang"], ["engine.env NCCL_ALGO None vs 'ring'"])
         self.assertIn("env {'CUDA_HOME': '/x/cu13'", table.render())
+
+    def test_engines_must_serve_every_joined_request_at_the_same_prompt_length(self):
+        def rows(run_dir, *entries):
+            # An entry is (session, prompt tokens, success[, planned digest]); one plan salts a session alike in each
+            # run, unless the entry names another digest.
+            text = "".join(
+                json.dumps(
+                    {"success": e[2], "session_id": e[0], "turn_index": 0, "input_tokens": e[1]}
+                    | {"planned_digest": e[3] if len(e) > 3 else f"plan-{e[0]}"}
+                )
+                + "\n"
+                for e in entries
+            )
+            (run_dir / "requests.jsonl").write_text(text)
+
+        cases = {
+            "same": ([("a", 10, True), ("b", 20, True)], [("b", 20, True), ("a", 10, True), ("c", 5, True)], []),
+            "templated": (
+                [("a", 10, True), ("b", 20, True)],
+                [("a", 10, True), ("b", 23, True)],
+                [
+                    "prompt tokens differ on 1 of 2 requests both served (first b turn 0: [20] vs [23]): "
+                    "the engines templated or tokenized the prompts differently"
+                ],
+            ),
+            "salted differently": (
+                [("a", 10, True, "a-run1")],
+                [("a", 12, True, "a-run2")],
+                [
+                    "planned requests differ on 1 of 1 both served (first a turn 0): the runs salted their plays "
+                    "differently; set workload.salt_run"
+                ],
+            ),
+            "failed rows do not join": (
+                [("a", 10, True)],
+                [("a", 12, False)],
+                ["prompt tokens: no completed request of one run joins the other's by session and turn"],
+            ),
+        }
+        for case, (ref, ours, reasons) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as td:
+                v, sg = logged_run(td, "v", "vllm", self.VLLM), logged_run(td, "s", "sglang", self.SGLANG)
+                rows(v, *ref)
+                rows(sg, *ours)
+                self.assertEqual(serving(td, v, sg).withheld["sglang"], reasons)
 
     def test_a_server_whose_log_was_not_read_withholds_an_engine_comparison(self):
         with tempfile.TemporaryDirectory() as td:

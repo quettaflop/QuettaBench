@@ -896,6 +896,54 @@ def runtime_env(config) -> dict:
     return {k: str(v) for k, v in env.items() if k in RUNTIME_ENV or k.startswith(RUNTIME_ENV_PREFIXES)}
 
 
+def plan_key(row):
+    """The key the plan gives a request: its session and turn, or a single-turn request's index. Two runs of one
+    plan_hash share these keys; their planned_digest differs, since each run salts its plays itself."""
+    if row.get("session_id") is not None:
+        return f"{row['session_id']} turn {row.get('turn_index')}"
+    return f"request {row.get('request_index')}"
+
+
+def served_prompt_tokens(results_dir) -> dict:
+    """What each successful request was planned as and served at, by its plan key: (planned digests, prompt tokens)."""
+    out: dict = {}
+    path = Path(results_dir) / "requests.jsonl"
+    if path.exists():
+        with path.open() as f:
+            for line in f:
+                row = json.loads(line) if line.strip() else {}
+                if row.get("success") and row.get("input_tokens") is not None:
+                    digests, tokens = out.setdefault(plan_key(row), (set(), set()))
+                    digests.add(row.get("planned_digest"))
+                    tokens.add(row["input_tokens"])
+    return out
+
+
+def prompt_token_diff(baseline_dir, run_dir) -> list[str]:
+    """Two runs of one plan served the same prompts only if every request both completed was served at the same prompt
+    length: a chat template or tokenizer one engine applies differently changes it, and the 5% mix tolerance would
+    let that pass."""
+    a, b = served_prompt_tokens(baseline_dir), served_prompt_tokens(run_dir)
+    joined = [k for k in a if k in b]
+    if not joined:
+        return ["prompt tokens: no completed request of one run joins the other's by session and turn"]
+    why = []
+    planned = [k for k in joined if a[k][0] != b[k][0]]
+    if planned:
+        why.append(
+            f"planned requests differ on {len(planned)} of {len(joined)} both served (first {planned[0]}): the runs "
+            "salted their plays differently; set workload.salt_run"
+        )
+    served = [k for k in joined if a[k][1] != b[k][1]]
+    if served and not planned:
+        first = served[0]
+        why.append(
+            f"prompt tokens differ on {len(served)} of {len(joined)} requests both served (first {first}: "
+            f"{sorted(a[first][1])} vs {sorted(b[first][1])}): the engines templated or tokenized the prompts differently"
+        )
+    return why
+
+
 # Two engines' KV pools, in tokens, within this share of each other: under KV pressure the larger pool preempts less,
 # which ranks memory accounting (gpu_util means a different fraction to each engine), not serving.
 KV_TOLERANCE = MIX_TOLERANCE
@@ -1052,7 +1100,7 @@ class ServeRun:
         if self.engine == baseline.engine:
             why += [f"server {d}" for d in server_parity(baseline.run, self.run)]
         else:
-            why += self.effective_diff(baseline)
+            why += self.effective_diff(baseline) + prompt_token_diff(baseline.path, self.path)
         if not allow_method_mismatch:
             why += [f"rule {d}" for d in rule_diff(latency_rules(baseline.run), latency_rules(self.run))]
         steady = baseline.summary.get("steady") or {}, self.summary.get("steady") or {}
