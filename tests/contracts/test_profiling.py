@@ -225,9 +225,21 @@ class KernelTimeline(unittest.TestCase):
     def test_a_capture_over_the_event_cap_is_refused_not_cut(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_nsys_export(Path(tmp) / "nsys.sqlite")
-            with self.assertRaisesRegex(ValueError, "8 events is over 7; name an NVTX range"):
+            with self.assertRaisesRegex(ValueError, r"8 events is over 7; name an NVTX range .* kernels span 0 s\)"):
                 engine_side.kernel_timeline(tmp, max_events=7)
             self.assertFalse((Path(tmp) / engine_side.TIMELINE_FILE).exists())
+
+    def test_a_span_of_seconds_from_the_first_kernel_is_a_window_for_both_sources(self):
+        # The first kernel starts at 100 ns, so 1 to 3 microseconds in is 1100 to 3100 ns.
+        out, events = self.timeline(window="0.000001:0.000003")
+        self.assertEqual((out["kernels"], out["memops"]), (3, 1))
+        self.assertEqual(min(e["ts"] for e in events if e["ph"] == "X"), 0.2)  # the memcpy at 1300 ns
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_nsys_export(Path(tmp) / "nsys.sqlite")
+            summary = engine_side.kernel_summary(tmp, 1, window="0.000001:0.000003")
+            self.assertEqual(sum(f["calls"] for f in summary["families"]), 3)
+            with self.assertRaisesRegex(ValueError, "ends before it starts"):
+                engine_side.kernel_timeline(tmp, window="2:1")
 
     def test_the_profiler_records_the_timeline_section(self):
         with tempfile.TemporaryDirectory() as tmp:

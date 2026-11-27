@@ -207,7 +207,10 @@ def get_args(argv=None):
         help="the kv_transfer probe's run dir, results/probes/<gpu>/kv_transfer/<run-id>; default --run",
     )
     ap.add_argument("--kernel-steps", type=int, help="decode steps the kernels window holds")
-    ap.add_argument("--kernel-window", help="NVTX range the kernels and timeline sources read (default all)")
+    ap.add_argument(
+        "--kernel-window",
+        help="NVTX range, or START:END seconds from the first kernel, that kernels and timeline read (default all)",
+    )
     ap.add_argument("--kernel-subtract", help="NVTX range whose kernel totals come off first")
     return ap, ap.parse_args(argv)
 

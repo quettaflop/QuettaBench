@@ -162,6 +162,24 @@ def nvtx_range(con, name):
     return rows[0]
 
 
+# A window is an NVTX range's name or START:END in seconds from the capture's first kernel: a server's own capture has
+# no NVTX range around the part of a run worth drawing.
+SPAN = re.compile(r"(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)")
+
+
+def capture_window(con, window):
+    m = SPAN.fullmatch(window)
+    if not m:
+        return nvtx_range(con, window)
+    start_s, end_s = float(m.group(1)), float(m.group(2))
+    if end_s <= start_s:
+        raise ValueError(f"window {window!r} ends before it starts")
+    t0 = con.execute("SELECT MIN(start) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()[0]
+    if t0 is None:
+        raise ValueError("no kernel rows in the trace; was it captured with -t cuda?")
+    return t0 + round(start_s * 1e9), t0 + round(end_s * 1e9)
+
+
 def kernel_columns(con):
     """The kernel table's columns and the one naming the kernel, which differs across nsys versions."""
     cols = {r[1] for r in con.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
@@ -177,7 +195,7 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
     with closing(sqlite3.connect(nsys_sqlite(results_dir, nsys))) as con:
 
         def nvtx(name):
-            return nvtx_range(con, name)
+            return capture_window(con, name)
 
         _, col = kernel_columns(con)
 
@@ -328,8 +346,10 @@ def kernel_timeline(results_dir, window=None, nsys="nsys", max_events=TIMELINE_M
     results_dir = Path(results_dir)
     with closing(sqlite3.connect(nsys_sqlite(results_dir, nsys))) as con:
         cols, name_col = kernel_columns(con)
-        win = nvtx_range(con, window) if window else None
+        win = capture_window(con, window) if window else None
         bound, args = (" WHERE k.start >= ? AND k.end <= ?", win) if win else ("", ())
+        first, last = con.execute("SELECT MIN(start), MAX(end) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()
+        span_s = (last - first) / 1e9 if first is not None else 0.0
         stream = "k.streamId" if "streamId" in cols else "0"
         launch = [c for c in LAUNCH_COLUMNS if c in cols]
         rows = con.execute(
@@ -354,7 +374,10 @@ def kernel_timeline(results_dir, window=None, nsys="nsys", max_events=TIMELINE_M
     if not rows:
         raise ValueError("no kernel rows in the trace; was it captured with -t cuda?")
     if len(rows) + len(mem) > max_events:
-        raise ValueError(f"{len(rows) + len(mem)} events is over {max_events}; name an NVTX range with --kernel-window")
+        raise ValueError(
+            f"{len(rows) + len(mem)} events is over {max_events}; name an NVTX range or a span of seconds into the "
+            f"capture with --kernel-window, as 60:61 (this capture's kernels span {span_s:.0f} s)"
+        )
     t0 = win[0] if win else min(min(r[0] for r in rows), min((m[0] for m in mem), default=rows[0][0]))
     events = []
     families: dict[str, int] = {}
