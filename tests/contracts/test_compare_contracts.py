@@ -1549,6 +1549,13 @@ class EffectiveSetup(unittest.TestCase):
                 rows(sg, *ours)
                 self.assertEqual(serving(td, v, sg).withheld["sglang"], reasons)
 
+    def test_speculative_decoding_on_in_both_engines_withholds(self):
+        vllm = self.VLLM.replace("speculative_config=None", "speculative_config=SpeculativeConfig(method='eagle')")
+        sglang = self.SGLANG.replace("'speculative_algorithm': None", "'speculative_algorithm': 'EAGLE'")
+        with tempfile.TemporaryDirectory() as td:
+            table = serving(td, logged_run(td, "v", "vllm", vllm), logged_run(td, "s", "sglang", sglang))
+        self.assertEqual(table.withheld["sglang"], [compare.SPEC_ACROSS_ENGINES])
+
     def test_a_server_whose_log_was_not_read_withholds_an_engine_comparison(self):
         with tempfile.TemporaryDirectory() as td:
             ours = serving_run(td, "s", "sglang")

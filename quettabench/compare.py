@@ -885,6 +885,13 @@ EFFECTIVE_SETUP = (
     "prefill_chunk_tokens",
     "graph_max_batch",
 )
+# Each engine names its draft method its own way and SGLang counts no accepted tokens, so two engines' speculative
+# setups cannot be shown to match, and acceptance decides what a token costs.
+SPEC_ACROSS_ENGINES = (
+    "speculative decoding on in both: method, draft length and acceptance are not comparable across engines"
+)
+
+
 # engine.env is engine-owned (an install path or cache dir differs by engine), but these change how any engine runs
 # its kernels and collectives, so two engines' runs must set them alike.
 RUNTIME_ENV_PREFIXES = ("NCCL_", "TORCH_", "PYTORCH_", "NVIDIA_TF32")
@@ -1114,6 +1121,8 @@ class ServeRun:
             unseen = [r.path.name for r in (baseline, self) if r.effective_setup is None]
             return [f"server setup not observed in {', '.join(unseen)} (no startup log, as for an attached server)"]
         why = [f"server ran {k} {theirs[k]!r} vs {mine[k]!r}" for k in EFFECTIVE_SETUP if theirs[k] != mine[k]]
+        if theirs["speculative_config"] == mine["speculative_config"] == "on":
+            why.append(SPEC_ACROSS_ENGINES)
         env = runtime_env(baseline.run.get("config")), runtime_env(self.run.get("config"))
         why += [
             f"engine.env {k} {env[0].get(k)!r} vs {env[1].get(k)!r}"
