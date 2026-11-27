@@ -156,15 +156,16 @@ class ServerArgv(unittest.TestCase):
         self.assertIn("--enable-expert-parallel", argv)
         self.assertIn("--enable-prefix-caching", argv)
 
-    def test_nsys_prefix_is_prof_sh(self):
+    def test_nsys_prefix_traces_each_kernel_inside_a_cuda_graph(self):
         spec = engine_spec_for("llama", sets=["engine.instrumentation=nsys", "run_name=r1"])
         self.assertEqual(
-            list(spec.server_argv[:7]),
+            list(spec.server_argv[:8]),
             [
                 "nsys",
                 "profile",
                 "-t",
                 "cuda,nvtx",
+                "--cuda-graph-trace=node",
                 "-o",
                 str(Path("results/r1/nsys").resolve()),
                 "--force-overwrite=true",
@@ -495,7 +496,7 @@ class SglangArgv(unittest.TestCase):
     def test_the_provisioned_python_runs_sglang_and_nsys_prefixes_it(self):
         spec = sglang_spec("hardware.provision.py=/venv/bin/python3", "engine.instrumentation=nsys", "run_name=r1")
         self.assertEqual(list(spec.server_argv[:3]), ["nsys", "profile", "-t"])
-        self.assertEqual(list(spec.server_argv[7:10]), ["/venv/bin/python3", "-m", "sglang.launch_server"])
+        self.assertEqual(list(spec.server_argv[8:11]), ["/venv/bin/python3", "-m", "sglang.launch_server"])
 
 
 def quettaserve_spec(name, cell, link="nvlink", sets=()):

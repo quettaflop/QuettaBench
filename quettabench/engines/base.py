@@ -8,8 +8,10 @@ from typing import Any
 
 from quettabench.config.schema import NOT_ASKED, EngineCfg
 
-# {out} is the report path without extension.
-NSYS = ("nsys", "profile", "-t", "cuda,nvtx", "-o", "{out}", "--force-overwrite=true")
+# {out} is the report path without extension. nsys traces a CUDA graph as one unit by default, which hides every kernel
+# a vLLM or SGLang decode step runs: on the H200 capture, graph launches held 930 ms of a 1 s window and the kernels
+# outside them 54 ms. Node tracing lists each kernel, at a launch overhead the profiled run pays alone.
+NSYS = ("nsys", "profile", "-t", "cuda,nvtx", "--cuda-graph-trace=node", "-o", "{out}", "--force-overwrite=true")
 
 
 def nsys_argv(cfg, run_dir, name="nsys"):
