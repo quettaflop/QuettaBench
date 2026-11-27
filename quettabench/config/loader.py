@@ -404,6 +404,11 @@ def _validate(values, origins, allow_unverified, where):
             f"{where}: mode.pin_sampling sets sampling fields in the request; "
             f"engine.name={values['engine.name']} does not take it"
         )
+    if values["workload.salt_run"] is not None and not values["mode.reset_prefix_cache"]:
+        raise ConfigError(
+            f"{where}: workload.salt_run salts every run's plays alike, so an earlier run's cache would hit; "
+            "set mode.reset_prefix_cache=true"
+        )
     if values["workload.salt"] == "cache_salt" and values["engine.name"] not in REQUEST_FIELD_ENGINES:
         raise ConfigError(
             f"{where}: workload.salt=cache_salt sends the cache_salt request field; "

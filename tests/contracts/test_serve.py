@@ -639,6 +639,26 @@ class Sessions(unittest.TestCase):
         self.assertNotEqual(first[2], second[2])
         self.assertEqual(len(first[2]), 12)
 
+    def test_a_fixed_salt_run_gives_two_runs_the_same_salts_and_digests(self):
+        # An engine comparison needs both engines to get the same prompts; each run resets its server's cache.
+        def salted(salt_run):
+            trace, driver = recorded_trace(5, 2), TimedDriver(last_turn=1)
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(serve, "MIN_RECYCLED_WINDOW_S", 0.0):
+                summary, _ = run(
+                    trace, driver, ModeCfg(concurrency=4, warmup=0, duration_s=0.05), WorkloadCfg(salt_run=salt_run), td
+                )
+                rows = [json.loads(line) for line in (Path(td) / "requests.jsonl").read_text().splitlines()]
+            digests = {(r["session_id"], r["turn_index"]): r["planned_digest"] for r in rows}
+            return summary.sections["plays"]["salt_run"], digests
+
+        (run_a, a), (run_b, b) = salted("xval"), salted("xval")
+        self.assertEqual((run_a, run_b), ("xval", "xval"))
+        joined = set(a) & set(b)
+        self.assertTrue(joined)
+        self.assertTrue(all(a[k] == b[k] for k in joined))
+        _, drawn = salted(None)
+        self.assertFalse(any(drawn[k] == a[k] for k in set(drawn) & set(a)))
+
     def test_a_recycled_plan_hash_is_the_sample_seed_and_play_rule_not_the_plays_started(self):
         def recycled(duration_s, seed=0):
             trace = recorded_trace(5, 2)

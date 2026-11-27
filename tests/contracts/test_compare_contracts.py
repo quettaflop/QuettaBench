@@ -1516,6 +1516,7 @@ class EffectiveSetup(unittest.TestCase):
 XVAL_SETS = [
     "hardware.launcher=attach",
     "mode.pin_sampling=true",
+    "workload.salt_run=xval",
     "mode.concurrency+engine.graph_max_batch=[[8, 64]]",
 ]
 
@@ -1534,6 +1535,11 @@ class Xval(unittest.TestCase):
     def test_a_serve_point_without_pinned_sampling_is_refused(self):
         sets = xval.EngineSets.parse([s for s in XVAL_SETS if "pin_sampling" not in s], ["vllm", "sglang"])
         with self.assertRaisesRegex(ConfigError, "needs mode.pin_sampling=true"):
+            xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
+
+    def test_a_recycled_session_point_without_a_fixed_salt_run_is_refused(self):
+        sets = xval.EngineSets.parse([s for s in XVAL_SETS if "salt_run" not in s], ["vllm", "sglang"])
+        with self.assertRaisesRegex(ConfigError, "needs workload.salt_run set"):
             xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
 
     def test_each_matrix_point_runs_once_per_engine_under_one_point_name(self):

@@ -184,6 +184,12 @@ class LoaderRules(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "use workload.pacing=per-session"):
             self.load(overrides=[*agentx, "workload.pacing=interleaved"])
 
+    def test_a_fixed_salt_run_needs_the_prefix_cache_reset(self):
+        with self.assertRaisesRegex(ConfigError, "salt_run salts every run's plays alike"):
+            self.load(overrides=["workload.salt_run=xval"])
+        cfg = self.one(overrides=["workload.salt_run=xval", "mode.reset_prefix_cache=true"])
+        self.assertEqual(cfg.workload.salt_run, "xval")
+
     def test_chunk_usage_is_refused_on_an_engine_that_does_not_take_it(self):
         with self.assertRaisesRegex(ConfigError, "engine.name=quettaserve does not take it"):
             self.load(overrides=["mode.chunk_usage=true", "engine.name=quettaserve"])

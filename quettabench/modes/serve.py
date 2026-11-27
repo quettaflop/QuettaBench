@@ -868,7 +868,8 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     # Frozen before anything is sent: the check below compares each request as sent with this, not with the
     # Request objects the run itself sends.
     recycled = multi and mode.duration_s > 0
-    plan = freeze(trace, recycled, seed=workload.seed, salt=workload.salt, run=secrets.token_hex(6) if recycled else "")
+    run = (secrets.token_hex(6) if workload.salt_run is None else workload.salt_run) if recycled else ""
+    plan = freeze(trace, recycled, seed=workload.seed, salt=workload.salt, run=run)
     goodput = None
     rss_before = rss_mib()
     # Frozen so gc passes skip the corpus and plan; ClientHealth freezes what the run keeps as it goes; thawed after.

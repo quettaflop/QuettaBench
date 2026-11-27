@@ -132,6 +132,9 @@ class WorkloadCfg:
     # How a recycled play misses earlier plays' cache: text puts a tag before the first user message;
     # cache_salt sends the cache_salt field (vLLM, SGLang) and leaves the prompt as recorded.
     salt: str = "text"
+    # The run id in every play's salt. None draws one per run, so a server that kept an earlier run's cache misses it;
+    # set, two runs salt their plays alike and send the same prompts, which needs mode.reset_prefix_cache.
+    salt_run: str | None = None
 
 
 @dataclass(frozen=True)

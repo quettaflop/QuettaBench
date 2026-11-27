@@ -74,6 +74,9 @@ class Point:
         if not ref.mode.grid and not ref.mode.pin_sampling:
             # Each engine applies the model's generation_config to what a request leaves out, by its own rules.
             raise ConfigError(f"xval {self.name}: a serve point needs mode.pin_sampling=true")
+        if ref.workload.kind == "sessions" and ref.mode.duration_s > 0 and ref.workload.salt_run is None:
+            # Each run would draw its own salt, so the engines' prompts would differ by the salt text.
+            raise ConfigError(f"xval {self.name}: a recycled session point needs workload.salt_run set")
         for cfg in self.configs[1:]:
             diff = compare.setup_diff(ref.to_dict(), cfg.to_dict())
             if diff:
