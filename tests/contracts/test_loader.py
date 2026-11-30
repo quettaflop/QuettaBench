@@ -264,6 +264,49 @@ class LoaderRules(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "engine.prefix_caching=True contradicts"):
             self.load({"mode": {"serve_profile": "stress-test"}, "engine": {"prefix_caching": True}})
 
+    def test_a_serve_run_leaves_memory_and_prefix_caching_to_the_engine_and_a_grid_keeps_its_own(self):
+        serve = self.one({})
+        self.assertEqual(
+            (serve.engine.settings, serve.engine.gpu_util, serve.engine.prefix_caching), ("stock", None, None)
+        )
+        grid = self.one({"mode": {"grid": "toy"}})
+        self.assertEqual((grid.engine.gpu_util, grid.engine.prefix_caching), (0.9, False))
+        self.assertEqual([grid.origins[p] for p in ("engine.gpu_util", "engine.prefix_caching")], ["grid", "grid"])
+        self.assertEqual(self.one({"mode": {"grid": "toy"}, "engine": {"gpu_util": 0.8}}).engine.gpu_util, 0.8)
+        with self.assertRaisesRegex(ConfigError, "a grid run measures at a set engine.gpu_util; cli set it to null"):
+            self.load({"mode": {"grid": "toy"}}, ["engine.gpu_util=null"])
+
+    def test_matched_settings_need_every_pinned_value_and_a_server_qbench_launches(self):
+        matched = {
+            "settings": "matched",
+            "kv_cache_tokens": 65536,
+            "max_running": 16,
+            "prefill_chunk_tokens": 2048,
+            "prefix_caching": True,
+        }
+        self.assertEqual(self.one({"engine": matched}).engine.kv_cache_tokens, 65536)
+        for name in ("kv_cache_tokens", "max_running", "prefill_chunk_tokens", "prefix_caching"):
+            with self.subTest(name), self.assertRaisesRegex(ConfigError, f"; set engine.{name}$"):
+                self.load({"engine": {k: v for k, v in matched.items() if k != name}})
+        for elsewhere in ({"hardware": {"launcher": "attach"}}, {"mode": {"grid": "toy", "return_outputs": "logits"}}):
+            with self.subTest(elsewhere), self.assertRaisesRegex(ConfigError, "needs a server qbench launches"):
+                self.load({"engine": matched, **elsewhere})
+        with self.assertRaisesRegex(ConfigError, "unknown settings 'pinned'; use stock or matched"):
+            self.load({"engine": {"settings": "pinned"}})
+
+    def test_a_memory_fraction_is_over_0_and_at_most_1(self):
+        for value in (0, 1.5):
+            with self.subTest(value), self.assertRaisesRegex(ConfigError, r"engine.gpu_util must be in \(0, 1\]"):
+                self.load({}, [f"engine.gpu_util={value}"])
+
+    def test_only_a_true_third_range_value_leaves_the_low_bound_out(self):
+        for flag in (False, None, 0):
+            with self.subTest(flag), mock.patch.dict(loader.RANGES, {"mode.warmup": (0, None, flag)}):
+                self.assertEqual(self.one(overrides=["mode.warmup=0"]).mode.warmup, 0)
+        with mock.patch.dict(loader.RANGES, {"mode.warmup": (0, None, True)}):
+            with self.assertRaisesRegex(ConfigError, r"mode.warmup must be in \(0, inf\]"):
+                self.load({}, ["mode.warmup=0"])
+
     def test_pinned_gpus_too_few_for_the_engine_are_refused_at_load(self):
         with self.assertRaisesRegex(ConfigError, r"visible_devices=3 names 1 GPUs; the engine runs on 2"):
             self.load({"engine": {"tp": 2}, "hardware": {"visible_devices": "3"}})
@@ -414,6 +457,7 @@ class LoaderRules(unittest.TestCase):
             ("mode.duration_s=1e3", "mode.duration_s must be a number, got '1e3'"),
             ("engine.prefix_caching=disabled", "engine.prefix_caching must be true or false"),
             ("engine.tp=two", "engine.tp must be a number"),
+            ("engine.kv_cache_tokens=64k", "engine.kv_cache_tokens must be a number"),
         ):
             with self.subTest(item), self.assertRaisesRegex(ConfigError, message):
                 self.one({}, [item])

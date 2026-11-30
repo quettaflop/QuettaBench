@@ -9,7 +9,6 @@ from quettabench.engines.base import (
     flag,
     nsys_argv,
     register,
-    switch_off,
     unless,
 )
 from quettabench.engines.drivers import HttpDriver
@@ -47,7 +46,8 @@ def aggregated_only(v):
     return []
 
 
-# EngineCfg field -> argv fragment. ep is a switch here and a size in SGLang, so translate adds it with tp.
+# EngineCfg field -> argv fragment; a None value leaves SGLang's own default. ep is a switch here and a size in SGLang,
+# so translate adds it with tp.
 FIELDS = {
     "model": flag("--model-path"),
     "port": flag("--port"),
@@ -58,8 +58,10 @@ FIELDS = {
     "kv_cache_dtype": one_of(KV_CACHE_DTYPES, "kv_cache_dtype", "--kv-cache-dtype", default="auto"),
     "quant": lambda v: [],  # server reads it from the checkpoint
     "max_model_len": unless(None, "--context-length"),
-    "gpu_util": flag("--mem-fraction-static"),
-    "prefix_caching": switch_off("--disable-radix-cache"),
+    "gpu_util": unless(None, "--mem-fraction-static"),
+    "prefix_caching": lambda v: ["--disable-radix-cache"] if v is False else [],
+    # A cap: a pool the memory cannot hold comes out smaller (srt/mem_cache/kv_cache_configurator.py:3096-3105).
+    "kv_cache_tokens": unless(None, "--max-total-tokens"),
     "cudagraph": cuda_graphs,
     "serving_style": aggregated_only,
     "max_running": unless(None, "--max-running-requests"),
@@ -91,13 +93,22 @@ TABLE_FLAGS = frozenset(
         "chunked_prefill_size",
         "cuda_graph_max_bs_decode",
         "revision",
+        "max_total_tokens",
     }
 )
 
 
 class SglangAdapter(EngineAdapter):
     name = "sglang"
-    supports = frozenset(FIELDS) | {"extra", "instrumentation", "nsys_start_s", "nsys_length_s", "image", "env"}
+    supports = frozenset(FIELDS) | {
+        "extra",
+        "instrumentation",
+        "nsys_start_s",
+        "nsys_length_s",
+        "image",
+        "env",
+        "settings",
+    }
 
     def translate(self, cfg, run_dir=None):
         self.refuse_unsupported(cfg)
@@ -115,6 +126,13 @@ class SglangAdapter(EngineAdapter):
         if cfg.mode.return_outputs != "none":
             raise UnsupportedField(
                 "sglang", f"return_outputs={cfg.mode.return_outputs}", "qbench builds no SGLang engine in-process"
+            )
+        if None not in (engine.graph_max_batch, engine.max_running) and engine.graph_max_batch > engine.max_running:
+            raise UnsupportedField(
+                "sglang",
+                f"graph_max_batch={engine.graph_max_batch}",
+                f"SGLang captures no decode batch over its request pool, max_running={engine.max_running} "
+                "(srt/model_executor/runner/base_cuda_graph_runner.py:78-101)",
             )
         extra = engine.extra.get("sglang", {})
         if isinstance(extra, dict) and extra.get("api_key") is not None:
@@ -150,6 +168,14 @@ class SglangAdapter(EngineAdapter):
     def needs_server(self, cfg):
         """Every run, a grid included: SGLang is only reached over HTTP."""
         return True
+
+    def logged_pool(self, engine, log):
+        """SGLang 0.5.23 rounds a pool its cap sets down to its page size (srt/mem_cache/kv_cache_configurator.py:
+        3212-3227, srt/model_executor/pool_configurator.py:649-653), the page its server_args state: 1 on CUDA unless
+        an attention backend needs more, 64 under trtllm_mha and 128 under fa4 on SM100 (srt/arg_groups/overrides.py:
+        1174-1187, 1273-1296, 1341-1363)."""
+        page = log.get("page_size") or 1
+        return engine.kv_cache_tokens // page * page
 
     def driver(self, spec, handle, trace=None):
         endpoint = "chat" if chat_requests(trace) else "completions"

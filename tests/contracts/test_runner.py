@@ -1074,6 +1074,38 @@ class ServerChecks(unittest.TestCase):
             status = json.loads(run_json.read_text())["run_status"] if run_json.exists() else None
         return raised, status, measured_pass.called, stopped.call_count
 
+    def test_a_matched_run_whose_server_reports_other_settings_stops_before_it_measures(self):
+        matched = [
+            "engine.settings=matched",
+            "engine.kv_cache_tokens=819200",
+            "engine.max_running=64",
+            "engine.prefill_chunk_tokens=8192",
+            "engine.prefix_caching=true",
+        ]
+        log = {
+            "kv_cache_tokens": [819200],
+            "max_concurrency": [{"tokens_per_request": 9216, "x": 88.89}],
+            "max_running": 48,
+            "prefill_chunk_tokens": 8192,
+            "prefix_caching": True,
+        }
+        raised, status, ran, stops = self.serve(sets=matched, observed={"log": log})
+        why = "ABORT: the server did not take the matched settings: max_running 64 asked, the startup log reports 48"
+        self.assertIsInstance(raised, RunStopped)
+        self.assertEqual(status, {"status": "failed", "reason": why})
+        self.assertEqual((ran, stops), (False, 1))
+        ok = (None, {"status": "ok", "reason": None}, True)
+        took = {"log": {**log, "max_running": 64}}
+        self.assertEqual(self.serve(sets=matched, observed=took)[:3], ok)
+        # Without engine.max_model_len the pool is read in the length the log states.
+        self.assertEqual(self.serve(sets=[*matched, "engine.max_model_len=null"], observed=took)[:3], ok)
+        # vLLM reads the pool back in whole requests of that length: 12,800 blocks at 10,000 tokens are 815,286.
+        short = [*matched, "engine.max_model_len=10000"]
+        at_10k = {"log": {**took["log"], "max_concurrency": [{"tokens_per_request": 10000, "x": 81.53}]}}
+        self.assertEqual(self.serve(sets=short, observed=at_10k)[1]["status"], "failed")
+        held = {"log": {**at_10k["log"], "kv_cache_tokens": [815286]}}
+        self.assertEqual(self.serve(sets=short, observed=held)[:3], ok)
+
     def test_an_nsys_server_that_keeps_its_gpus_fails_the_point_in_its_run_json(self):
         raised, status, ran, stops = self.serve(held=["0 (40000 MiB used)"])
         why = "GPU 0 (40000 MiB used) not free after its nsys server stopped; stop what holds it"

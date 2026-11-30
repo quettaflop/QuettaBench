@@ -13,7 +13,7 @@ from unittest import mock
 from quettabench import cli
 from quettabench.config import loader
 from quettabench.config.schema import ConfigError
-from quettabench.engines import base, launcher, quettaserve, sglang, vllm as vllm_adapter
+from quettabench.engines import base, drivers, launcher, quettaserve, sglang, vllm as vllm_adapter
 from quettabench.engines.drivers import HttpDriver, InProcessDriver
 from quettabench.profiling import engine_side
 from quettabench.workloads.base import Request
@@ -227,6 +227,65 @@ class Extra(unittest.TestCase):
                 base.get(engine).translate(cfg)
 
 
+def engine_with(engine, **fields):
+    """llama on engine with these EngineCfg fields, as translate gets them; set here, an extra block may hold a dotted
+    key, which a --set path cannot name."""
+    (cfg,) = loader.load(RUNS / "llama.yaml", [*PINNED, f"engine.name={engine}"], env={})
+    return dataclasses.replace(cfg, engine=dataclasses.replace(cfg.engine, **fields))
+
+
+class EngineSettings(unittest.TestCase):
+    """stock leaves each engine its own default for what the yaml leaves unset; a KV pool in tokens and a largest CUDA
+    graph batch reach each engine as it takes them, or are refused before launch."""
+
+    def test_unset_memory_and_prefix_caching_pass_no_flag(self):
+        unset = {"gpu_util": None, "prefix_caching": None}
+        vllm_spec = vllm_adapter.ADAPTER.translate(engine_with("vllm", **unset))
+        sglang_argv = sglang.ADAPTER.translate(engine_with("sglang", **unset)).server_argv
+        for name in ("--gpu-memory-utilization", "--enable-prefix-caching", "--no-enable-prefix-caching"):
+            self.assertNotIn(name, vllm_spec.server_argv)
+        self.assertFalse({"gpu_memory_utilization", "enable_prefix_caching"} & set(vllm_spec.engine_kwargs))
+        for name in ("--mem-fraction-static", "--disable-radix-cache"):
+            self.assertNotIn(name, sglang_argv)
+
+    def test_a_kv_pool_in_tokens_reaches_each_engine_its_own_way(self):
+        vllm_spec = vllm_adapter.ADAPTER.translate(engine_with("vllm", kv_cache_tokens=819200))
+        vllm_argv = list(vllm_spec.server_argv)
+        sglang_argv = list(sglang.ADAPTER.translate(engine_with("sglang", kv_cache_tokens=819200)).server_argv)
+        self.assertEqual(
+            [flag_value(vllm_argv, f) for f in ("--block-size", "--num-gpu-blocks-override")], ["64", "12800"]
+        )
+        self.assertEqual(
+            {k: vllm_spec.engine_kwargs[k] for k in ("block_size", "num_gpu_blocks_override")},
+            {"block_size": 64, "num_gpu_blocks_override": 12800},
+        )
+        self.assertEqual(flag_value(sglang_argv, "--max-total-tokens"), "819200")
+        with self.assertRaisesRegex(base.UnsupportedField, "blocks of 64 tokens"):
+            vllm_adapter.ADAPTER.translate(engine_with("vllm", kv_cache_tokens=1000))
+
+    def test_a_largest_graph_batch_an_engine_would_capture_otherwise_is_refused(self):
+        for engine, fields, why in (
+            ("vllm", {"graph_max_batch": 64, "max_running": 32}, "no decode batch over max_running=32"),
+            ("vllm", {"graph_max_batch": 64, "prefill_chunk_tokens": 32}, "no batch over its token budget"),
+            ("sglang", {"graph_max_batch": 64, "max_running": 32}, "no decode batch over its request pool"),
+        ):
+            with self.subTest(engine=engine, **fields), self.assertRaisesRegex(base.UnsupportedField, why):
+                base.get(engine).translate(engine_with(engine, **fields))
+
+    def test_the_largest_graph_batch_caps_vllms_decode_graphs_only_as_sglangs_flag_does(self):
+        # vLLM 0.34's request grid ends at the cap, so a size off its old token pattern is captured as asked; the
+        # deprecated --max-cudagraph-capture-size would cap its prefill graphs too.
+        for size in (1, 7, 100, 264):
+            spec = vllm_adapter.ADAPTER.translate(engine_with("vllm", graph_max_batch=size))
+            argv = list(spec.server_argv)
+            self.assertEqual(flag_value(argv, "--compilation-config.max_decode_cudagraph_capture_requests"), str(size))
+            self.assertNotIn("--max-cudagraph-capture-size", argv)
+            self.assertEqual(spec.engine_kwargs["compilation_config"], {"max_decode_cudagraph_capture_requests": size})
+        sglang_argv = list(base.get("sglang").translate(engine_with("sglang", graph_max_batch=100)).server_argv)
+        self.assertEqual(flag_value(sglang_argv, "--cuda-graph-max-bs-decode"), "100")
+        self.assertNotIn("--cuda-graph-max-bs-prefill", sglang_argv)
+
+
 class GridDriver(unittest.TestCase):
     """mode.return_outputs picks how a grid run reaches vLLM."""
 
@@ -344,7 +403,7 @@ def flag_value(argv, name):
 SHARED_LIMITS = (
     "engine.max_running=48",
     "engine.prefill_chunk_tokens=8192",
-    "engine.graph_max_batch=64",
+    "engine.graph_max_batch=32",
     "engine.revision=abc123",
 )
 
@@ -354,12 +413,17 @@ class SharedSchedulerLimits(unittest.TestCase):
         vllm_spec = engine_spec_for("llama", sets=list(SHARED_LIMITS))
         sglang_argv = list(sglang_spec(*SHARED_LIMITS).server_argv)
         flags = {
-            "vllm": ("--max-num-seqs", "--max-num-batched-tokens", "--max-cudagraph-capture-size", "--revision"),
+            "vllm": (
+                "--max-num-seqs",
+                "--max-num-batched-tokens",
+                "--compilation-config.max_decode_cudagraph_capture_requests",
+                "--revision",
+            ),
             "sglang": ("--max-running-requests", "--chunked-prefill-size", "--cuda-graph-max-bs-decode", "--revision"),
         }
         for engine, argv in (("vllm", list(vllm_spec.server_argv)), ("sglang", sglang_argv)):
             got = [flag_value(argv, name) for name in flags[engine]]
-            self.assertEqual(got, ["48", "8192", "64", "abc123"], engine)
+            self.assertEqual(got, ["48", "8192", "32", "abc123"], engine)
         self.assertEqual(
             {k: vllm_spec.engine_kwargs[k] for k in ("max_num_seqs", "max_num_batched_tokens", "revision")},
             {"max_num_seqs": 48, "max_num_batched_tokens": 8192, "revision": "abc123"},
@@ -595,12 +659,25 @@ class DeepseekMoe(unittest.TestCase):
         for field, shown in (
             ("engine.pp=2", "pp=2"),
             ("engine.cudagraph=false", "cudagraph=False"),
-            ("engine.gpu_util=0.5", "gpu_util=0.5"),
+            ("engine.prefix_caching=true", "prefix_caching=True"),
         ):
             with self.subTest(field), self.assertRaisesRegex(base.UnsupportedField, shown):
                 quettaserve_spec("deepseek", (1024, 1), sets=[*DS, field])
         # Model yaml facts (dtype, kv_cache_dtype, ep) describe the checkpoint.
         self.assertTrue(quettaserve_spec("deepseek", (1024, 1), sets=DS).bench_argv)
+
+    def test_a_grid_yaml_may_spell_out_what_the_grid_runs_at(self):
+        # gpu_util sizes the grid's KV SKIP plan, which the bench is timed under; a grid's own 0.9 and prefix caching
+        # off are what it runs at either way.
+        grid = ["engine.gpu_util=0.9", "engine.prefix_caching=false"]
+        self.assertTrue(quettaserve_spec("deepseek", (1024, 1), sets=[*DS, *grid]).bench_argv)
+        self.assertTrue(quettaserve_spec("deepseek", (1024, 1), sets=[*DS, "engine.gpu_util=0.8"]).bench_argv)
+        (ref,) = loader.load(
+            RUNS / "llama.yaml",
+            [*PINNED, "engine.name=reference", "engine.dtype=bfloat16", "hardware.backend=cuda", *grid],
+            env={},
+        )
+        self.assertEqual(drivers.REFERENCE.translate(ref).engine_kwargs["dtype"], "bfloat16")
 
     def test_cli_refuses_pp_on_quettaserve(self):
         with (

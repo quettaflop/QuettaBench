@@ -477,13 +477,19 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
     try:
         # What the server got, as against what the yaml asked for.
         if isinstance(handle, launcher.Handle):
-            writer.provenance["server_observed"] = observe.observe_server(
+            observed = writer.provenance["server_observed"] = observe.observe_server(
                 handle.endpoint,
                 spec.adapter,
                 pid=None if handle.container else handle.pid,
                 log=handle.results_dir / "server.log",
                 container=handle.container,
             )
+            if cfg.engine.settings == "matched" and (
+                off := observe.unmatched(cfg.engine, observed["log"], adapter.logged_pool(cfg.engine, observed["log"]))
+            ):
+                reason = f"ABORT: the server did not take the matched settings: {'; '.join(off)}"
+                print(reason)
+                writer.stop(None, "failed", reason, 1)
         elif isinstance(handle, launcher.Attached):
             writer.provenance["server_observed"] = observe.observe_server(handle.endpoint, spec.adapter)
         driver = adapter.driver(spec, handle, trace)

@@ -29,7 +29,7 @@ from quettabench.metrics.step_fit import fit_run
 from quettabench.metrics.summary import TPOT_RULE
 from quettabench.workloads.base import synth_ids
 from quettabench.workloads.live import RealTrace
-from tests.contracts.helpers import bench_config, bench_run_dir
+from tests.contracts.helpers import bench_config, bench_run_dir, grid_run_dir
 from tests.golden._harness import FIXTURES, grid_argv, run_grid_cli
 
 REPO = Path(__file__).resolve().parents[2]
@@ -1132,6 +1132,28 @@ def serve_run_dir(root, name, schema=RUN_SCHEMA_VERSION, method="nearest", tpot_
     return compare.read_run(Path(root) / name)
 
 
+class GridSettings(unittest.TestCase):
+    def test_grid_runs_at_other_engine_settings_or_kv_pools_are_not_ranked(self):
+        with tempfile.TemporaryDirectory() as td:
+            stock = grid_run_dir(Path(td) / "stock")
+            pinned = Path(td) / "pinned"
+            shutil.copytree(stock, pinned)
+            doc = json.loads((pinned / "run.json").read_text())
+            doc["config"]["engine"].update(settings="matched", kv_cache_tokens=819200)
+            (pinned / "run.json").write_text(json.dumps(doc))
+            del doc["config"]["engine"]["settings"], doc["config"]["engine"]["kv_cache_tokens"]
+            (stock / "run.json").write_text(json.dumps(doc))  # from before engine.settings: what a stock grid ran
+            same = compare.pair(compare.read_run(stock), compare.read_run(stock), now=NOW)
+            report = compare.pair(compare.read_run(pinned), compare.read_run(stock), now=NOW)
+        self.assertEqual((same.settings_diff, same.comparable), ([], True))
+        self.assertEqual(
+            report.settings_diff, ["engine.settings 'matched' vs 'stock'", "engine.kv_cache_tokens 819200 vs None"]
+        )
+        self.assertFalse(report.comparable)
+        self.assertTrue(report.rows and all("settings" in r["withheld"] and r["ratio"] is None for r in report.rows))
+        self.assertIn("SETTINGS DIFF engine.settings 'matched' vs 'stock'; ratios withheld", compare.render(report))
+
+
 class LatencyRuleGate(unittest.TestCase):
     def test_serve_runs_with_one_rule_set_pair_and_a_missing_section_is_no_difference(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1431,6 +1453,51 @@ class ServingTable(unittest.TestCase):
         self.assertEqual(across.withheld["sglang"], [])
         self.assertIn("mix uncached_prefill_tokens p50: 762 vs 699", list(within.withheld.values())[1])
 
+    def test_the_table_says_matched_or_names_each_pinned_setting_that_differs(self):
+        pinned = {
+            "settings": "matched",
+            "kv_cache_tokens": 819200,
+            "max_running": 64,
+            "prefill_chunk_tokens": 8192,
+            "prefix_caching": True,
+        }
+        took = {"kv_cache_tokens": [819200], "max_running": 64, "prefill_chunk_tokens": 8192, "prefix_caching": True}
+        own = {**took, "kv_cache_tokens": [838144], "max_running": None}
+
+        def ran(d, asked, log):
+            doc = json.loads((d / "run.json").read_text())
+            doc["config"]["engine"].update(asked)
+            doc["provenance"]["server_observed"]["log"].update(log)
+            (d / "run.json").write_text(json.dumps(doc))
+            return d
+
+        with tempfile.TemporaryDirectory() as td:
+            matched = serving(
+                td, ran(serving_run(td, "v"), pinned, took), ran(serving_run(td, "s", "sglang"), pinned, took)
+            )
+            stock = ran(serving_run(td, "v2"), {"settings": "stock"}, own)
+            mixed = serving(td, stock, ran(serving_run(td, "s2", "sglang"), pinned, took))
+            # A run.json from before engine.settings says what it ran at: the 27 Nov H200 run set 0.85.
+            before = {"gpu_util": 0.85, "prefix_caching": False}
+            older = serving(
+                td, ran(serving_run(td, "v3"), before, own), ran(serving_run(td, "s3", "sglang"), pinned, took)
+            )
+        self.assertEqual(
+            matched.settings,
+            "matched kv_cache_tokens 819200, max_running 64, prefill_chunk_tokens 8192, prefix_caching True",
+        )
+        self.assertIn(f"SETTINGS {matched.settings}\n", matched.render())
+        self.assertEqual(matched.to_json()["settings"], matched.settings)
+        self.assertEqual(
+            mixed.settings,
+            "not matched: vllm stock, sglang matched; kv_cache_tokens [838144] vs [819200]; max_running None vs 64",
+        )
+        self.assertTrue(
+            older.settings.startswith(
+                "not matched: vllm unstated (before 29 Nov: gpu_util 0.85, prefix_caching False), sglang matched;"
+            )
+        )
+
     def test_another_plan_setup_or_spec_decoding_withholds_that_runs_ratios(self):
         cases = {
             "plan p1 vs p2: not the same requests": {"plan": "p2"},
@@ -1502,7 +1569,7 @@ class EffectiveSetup(unittest.TestCase):
 
     def test_scheduler_limits_and_kv_pools_must_match_across_engines(self):
         vllm = "non-default args: {'max_num_seqs': 64, 'max_num_batched_tokens': 8192}\n" + self.VLLM
-        vllm += "'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 32, 64]\n"
+        vllm += "compilation_config={'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 32, 64], 'max_cudagraph_capture_size': 64}\n"
         sglang = self.SGLANG.replace("chunked_prefill_size=8192", "chunked_prefill_size=8192, max_running_requests=64")
         sglang += "Capture target decode CUDA graph end. bs=[1, 2, 4, 8, 16, 32, 64]\n"
         cases = {
@@ -1510,8 +1577,7 @@ class EffectiveSetup(unittest.TestCase):
             (("max_running_requests=64", "max_running_requests=48"),): ["server ran max_running 64 vs 48"],
             (("bs=[1, 2, 4, 8, 16, 32, 64]", "bs=[1, 2, 4, 8, 16, 32]"),): ["server ran graph_max_batch 64 vs 32"],
             (("max_total_num_tokens=1200000", "max_total_num_tokens=1100000"),): [
-                "server KV pool 1234567 vs 1100000 tokens, over 5% apart: size one engine's with its extra "
-                "(vLLM kv_cache_memory_bytes, SGLang max_total_tokens)"
+                "server KV pool 1234567 vs 1100000 tokens, over 5% apart: pin both with engine.kv_cache_tokens"
             ],
         }
         for edits, reasons in cases.items():
@@ -1632,6 +1698,30 @@ class Xval(unittest.TestCase):
         sets = xval.EngineSets.parse([*XVAL_SETS, "mode.pin_sampling=false"], ["vllm", "sglang"])
         with self.assertRaisesRegex(ConfigError, "needs mode.pin_sampling=true"):
             xval.plan_points(self.yaml, ["vllm", "sglang"], sets, True)
+
+    def test_a_serve_point_without_matched_engine_settings_is_refused(self):
+        sets = xval.EngineSets.parse([*XVAL_SETS, "engine.settings=stock"], ["vllm", "sglang"])
+        with self.assertRaisesRegex(ConfigError, "needs engine.settings=matched"):
+            xval.plan_points(self.yaml, ["vllm", "sglang"], sets, True)
+
+    def test_a_serve_point_that_leaves_each_engine_its_own_largest_graph_batch_is_refused(self):
+        unset = "mode.concurrency+engine.graph_max_batch=[[8, null]]"
+        sets = xval.EngineSets.parse([*XVAL_SETS, unset], ["vllm", "sglang"])
+        with self.assertRaisesRegex(ConfigError, "needs engine.graph_max_batch"):
+            xval.plan_points(self.yaml, ["vllm", "sglang"], sets, True)
+        eager = xval.EngineSets.parse([*XVAL_SETS, unset, "engine.cudagraph=false"], ["vllm", "sglang"])
+        self.assertEqual(len(xval.plan_points(self.yaml, ["vllm", "sglang"], eager, True)), 1)
+
+    def test_a_largest_graph_batch_one_engine_would_resolve_otherwise_stops_xval_before_any_run(self):
+        argv = [str(self.yaml), "--engines", "vllm,sglang", "--allow-unverified"]
+        argv += [a for s in XVAL_SETS for a in ("--set", s)] + [
+            "--set",
+            "mode.concurrency+engine.graph_max_batch=[[8, 100]]",
+        ]
+        with mock.patch.object(xval.runner, "run_configs") as runs, self.assertRaises(SystemExit) as stop:
+            xval.main(argv)
+        runs.assert_not_called()
+        self.assertIn("graph_max_batch=100", str(stop.exception.code))
 
     def test_a_recycled_session_point_without_a_fixed_salt_run_is_refused(self):
         sets = xval.EngineSets.parse([*XVAL_SETS, "workload.salt_run=null"], ["vllm", "sglang"])

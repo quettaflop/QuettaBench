@@ -74,6 +74,12 @@ class Point:
         if not ref.mode.grid and not ref.mode.pin_sampling:
             # Each engine applies the model's generation_config to what a request leaves out, by its own rules.
             raise ConfigError(f"xval {self.name}: a serve point needs mode.pin_sampling=true")
+        if not ref.mode.grid and ref.engine.settings != "matched":
+            # Each engine sizes its own KV pool and scheduler limits otherwise, which compare would then withhold.
+            raise ConfigError(f"xval {self.name}: a serve point needs engine.settings=matched")
+        if not ref.mode.grid and ref.engine.cudagraph and ref.engine.graph_max_batch is None:
+            # With graphs on, both engines must capture the same largest decode batch; unset, each picks its own.
+            raise ConfigError(f"xval {self.name}: a serve point needs engine.graph_max_batch")
         if ref.workload.kind == "sessions" and ref.mode.duration_s > 0 and ref.workload.salt_run is None:
             # Each run would draw its own salt, so the engines' prompts would differ by the salt text.
             raise ConfigError(f"xval {self.name}: a recycled session point needs workload.salt_run set")

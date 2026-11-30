@@ -16,8 +16,8 @@ from unittest import mock
 
 from quettabench import compare, provision, runner
 from quettabench.config import loader
-from quettabench.config.schema import ConfigError
-from quettabench.engines import drivers, launcher, observe, vllm
+from quettabench.config.schema import ConfigError, EngineCfg
+from quettabench.engines import base, drivers, launcher, observe, vllm
 from quettabench.engines.base import LaunchSpec
 from quettabench.profiling import engine_side
 from tests.contracts import helpers
@@ -911,7 +911,8 @@ VLLM_LOG = (
 # line, once per data-parallel rank) and cuda_graph_setup.py (the capture line).
 SGLANG_LOG = (
     "[2026-10-26 02:00:00] server_args={'model_path': 'm', 'tp_size': 4, 'pp_size': 1, 'dp_size': 2, "
-    "'ep_size': 4, 'chunked_prefill_size': 8192, 'disable_radix_cache': False, 'speculative_algorithm': 'EAGLE', "
+    "'ep_size': 4, 'chunked_prefill_size': 8192, 'disable_radix_cache': False, 'page_size': 1, "
+    "'enable_hierarchical_cache': False, 'speculative_algorithm': 'EAGLE', "
     "'cuda_graph_config': {'decode': {'backend': 'full', 'bs': [1, 2, 4, 8]}}}\n"
     "[2026-10-26 02:03:00 DP0 TP0 EP0] Capture target verify CUDA graph begin. backend=full, num_tokens_per_req=4, "
     "avail mem=20.00 GB\n"
@@ -921,6 +922,48 @@ SGLANG_LOG = (
     "max_prefill_tokens=16384, max_running_requests=64, context_len=262144, available_gpu_mem=18.00 GB\n"
     "[2026-10-26 02:04:00 DP1 TP0 EP0] max_total_num_tokens=1234560, chunked_prefill_size=8192, "
     "max_prefill_tokens=16384, max_running_requests=64, context_len=262144, available_gpu_mem=18.00 GB\n"
+)
+
+# A vLLM v0.34.0 startup log of a matched run, abridged to the lines qbench reads, each built from its format string:
+# the non-default args (entrypoints/common/startup.py:94-96), whose decode graph cap the dotted flag passes as a
+# compilation config (utils/argparse_utils.py:461-500), the token budget (config/scheduler.py:353-357), the engine
+# config (v1/engine/core.py:153-157, config/vllm.py:2890-2925), whose compilation config holds the capture sizes
+# resolved for that cap and max_num_seqs=64 on a non-SM100 GPU (config/vllm.py:2398-2450, 2558-2700;
+# config/compilation.py:78-86, 122-126), the pinned pool beside the 13,096 blocks the 27 Nov H200 run measured
+# (v1/core/kv_cache_planning.py:1627-1631), and the pool, int(12800 / cdiv(131072, 64) * 131072) tokens
+# (v1/core/kv_cache_utils.py:1141-1175).
+DECODE_SIZES = "[1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64]"
+PREFILL_SIZES = "[1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128]"
+ALL_SIZES = (
+    "[1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128]"
+)
+VLLM_034_LOG = (
+    "(APIServer pid=1) INFO 11-29 10:00:00 [startup.py:96] non-default args: {'model_tag': 'm', 'model': 'm', "
+    "'max_model_len': 131072, 'block_size': 64, 'enable_prefix_caching': True, 'num_gpu_blocks_override': 12800, "
+    "'max_num_batched_tokens': 8192, 'max_num_seqs': 64, "
+    "'compilation_config': {'max_decode_cudagraph_capture_requests': 64}}\n"
+    "(APIServer pid=1) INFO 11-29 10:00:04 [scheduler.py:354] Chunked prefill is enabled with "
+    "max_num_batched_tokens=8192.\n"
+    "(EngineCore pid=90) INFO 11-29 10:00:09 [core.py:153] Initializing a V1 LLM engine (v0.34.0) with config: "
+    "model='m', speculative_config=None, tokenizer='m', dtype=torch.bfloat16, max_seq_len=131072, "
+    "tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1, enable_prefix_caching=True, "
+    "enable_chunked_prefill=True, pooler_config=None, compilation_config={'cudagraph_capture_sizes': "
+    f"{ALL_SIZES}, 'prefill_cudagraph_capture_token_sizes': {PREFILL_SIZES}, "
+    f"'max_prefill_cudagraph_capture_tokens': 128, 'decode_cudagraph_capture_request_sizes': {DECODE_SIZES}, "
+    "'max_decode_cudagraph_capture_requests': 64, 'max_cudagraph_capture_size': 128}\n"
+    "(EngineCore pid=90) INFO 11-29 10:01:30 [kv_cache_planning.py:1627] Overriding num_gpu_blocks=13096 with "
+    "num_gpu_blocks_override=12800\n"
+    "(EngineCore pid=90) INFO 11-29 10:01:31 [kv_cache_utils.py:1168] GPU KV cache size: 819,200 tokens, Maximum "
+    "concurrency for 131,072 tokens per request: 6.25x\n"
+)
+MATCHED_ENGINE = EngineCfg(
+    settings="matched",
+    kv_cache_tokens=819200,
+    max_running=64,
+    prefill_chunk_tokens=8192,
+    prefix_caching=True,
+    max_model_len=131072,
+    graph_max_batch=64,
 )
 
 
@@ -946,6 +989,8 @@ class ServerObserved(unittest.TestCase):
                 "max_concurrency": [{"tokens_per_request": 1048576, "x": 1.18}],
                 "max_running": None,  # max_num_seqs only in the non-default args line, when set
                 "prefill_chunk_tokens": None,
+                "graph_max_batch": None,
+                "kv_pool_fit": None,
             },
         )
         self.assertIn("no server log", missing["why"])
@@ -973,12 +1018,97 @@ class ServerObserved(unittest.TestCase):
                 "max_concurrency": None,  # SGLang prints no such line
                 "max_running": 64,
                 "prefill_chunk_tokens": 8192,
+                "kv_pool_fit": None,
+                "page_size": 1,
             },
         )
         self.assertFalse(unchunked["chunked_prefill"])
         self.assertEqual(as_vllm["tensor_parallel_size"], None)
-        self.assertEqual(set(got), set(compare.SERVER_LOG_KEYS))
+        self.assertEqual(set(got) ^ set(compare.SERVER_LOG_KEYS), {"page_size", "kv_pool_fit"})
         self.assertIn("no startup log settings for quettaserve", observe.log_settings(log, "quettaserve")["why"])
+
+    def test_a_matched_run_reads_each_pinned_setting_back_from_the_startup_log(self):
+        def read(text, adapter="vllm"):
+            with tempfile.TemporaryDirectory() as td:
+                log = Path(td) / "server.log"
+                log.write_text(text)
+                return observe.log_settings(log, adapter)
+
+        def unmatched(engine, log, adapter="vllm"):
+            return observe.unmatched(engine, log, base.get(adapter).logged_pool(engine, log))
+
+        took = read(VLLM_034_LOG)
+        self.assertEqual(
+            {k: took[k] for k in ("kv_cache_tokens", "max_running", "prefill_chunk_tokens", "kv_pool_fit")},
+            {
+                "kv_cache_tokens": [819200],
+                "max_running": 64,
+                "prefill_chunk_tokens": 8192,
+                "kv_pool_fit": {"pinned": 12800, "measured": 13096},
+            },
+        )
+        self.assertEqual(unmatched(MATCHED_ENGINE, took), [])
+        # Without engine.max_model_len vLLM takes the model's, which the pool's line states.
+        self.assertEqual(unmatched(dataclasses.replace(MATCHED_ENGINE, max_model_len=None), took), [])
+        # 12,800 blocks at max_model_len 10,000 are 81.53 requests of 157 blocks: vLLM reports 815,286 tokens.
+        short_len = dataclasses.replace(MATCHED_ENGINE, max_model_len=10000)
+        at_10k = VLLM_034_LOG.replace("131,072 tokens per request: 6.25x", "10,000 tokens per request: 81.53x").replace(
+            "'max_model_len': 131072", "'max_model_len': 10000"
+        )
+        self.assertEqual(unmatched(short_len, read(at_10k.replace("819,200 tokens", "815,286 tokens"))), [])
+        self.assertEqual(
+            unmatched(short_len, read(at_10k)),
+            ["kv_cache_tokens 819200 asked (read as 815286), the startup log reports [819200]"],
+        )
+        # What the server resolved, not what qbench passed: the scheduler's budget, a spec-decode cut to the running
+        # requests and a pool over the blocks its memory holds.
+        resolved = read(
+            VLLM_034_LOG.replace(
+                "enabled with max_num_batched_tokens=8192", "enabled with max_num_batched_tokens=4096"
+            ).replace("Overriding num_gpu_blocks=13096", "Overriding num_gpu_blocks=12000")
+            + "(APIServer pid=1) WARNING 11-29 10:00:05 [vllm.py:2310] The dflash draft pass fits at most 48 requests "
+            "within max_num_batched_tokens=8192. Overriding max_num_active_seqs from 64 to 48.\n"
+        )
+        self.assertEqual(
+            unmatched(MATCHED_ENGINE, resolved),
+            [
+                "max_running 64 asked, the startup log reports 48",
+                "prefill_chunk_tokens 8192 asked, the startup log reports 4096",
+                "the KV pool pinned, 12800, is over the 12000 the server's memory holds",
+            ],
+        )
+        # SGLang states its cap exactly, so every data-parallel rank must hold just that.
+        pinned = dataclasses.replace(MATCHED_ENGINE, kv_cache_tokens=1234567)
+        both = read(SGLANG_LOG.replace("max_total_num_tokens=1234560", "max_total_num_tokens=1234567"), "sglang")
+        self.assertEqual(unmatched(pinned, both, "sglang"), [])
+        self.assertEqual(
+            unmatched(pinned, read(SGLANG_LOG, "sglang"), "sglang"),
+            ["kv_cache_tokens 1234567 asked, the startup log reports [1234567, 1234560]"],
+        )
+        # On pages of 64 tokens (trtllm_mha on SM100) the cap holds whole pages: 1,234,560 tokens.
+        paged = read(
+            SGLANG_LOG.replace("'page_size': 1,", "'page_size': 64,").replace(
+                "max_total_num_tokens=1234567", "max_total_num_tokens=1234560"
+            ),
+            "sglang",
+        )
+        self.assertEqual(unmatched(pinned, paged, "sglang"), [])
+        self.assertEqual(observe.unmatched(MATCHED_ENGINE, {"why": "no server log"}, 819200), ["no server log"])
+
+    def test_the_largest_decode_graph_is_read_apart_from_the_prefill_graphs(self):
+        # A cap asked over max_num_seqs captures up to max_num_seqs (config/vllm.py:2655-2660): the engine config line
+        # states what was captured, the args line only what was asked.
+        asked_512 = VLLM_034_LOG.replace(
+            "{'max_decode_cudagraph_capture_requests': 64}", "{'max_decode_cudagraph_capture_requests': 512}"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "server.log"
+            log.write_text(VLLM_034_LOG)
+            got = observe.log_settings(log, "vllm")
+            log.write_text(asked_512)
+            capped = observe.log_settings(log, "vllm")
+        self.assertEqual((got["graph_max_batch"], max(got["cudagraph_capture_sizes"])), (64, 128))
+        self.assertEqual(capped["graph_max_batch"], 64)
 
     def test_the_process_on_the_port_gives_its_argv_and_environment_with_secrets_redacted(self):
         port = free_port()

@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml
 
 from quettabench.config import env_map
-from quettabench.config.schema import config_diff, serving_style_compatible
+from quettabench.config.schema import MATCHED, config_diff, serving_style_compatible
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIGS = REPO / "configs"
@@ -66,6 +66,8 @@ def header(**known):
         "not_comparable",
         "workload_mix",
         "latency_rules",
+        "settings",
+        "kv_cache_tokens",
     )
     unknown = set(known) - set(keys)
     if unknown:
@@ -239,6 +241,8 @@ def read_baseline(path):
             bench_sha=b.get("bench_sha"),
             engine_sha=b.get("engine_sha"),
             comm_bound_bs=comm_bound_bs(b.get("model", "")),
+            # A vLLM grid baseline ran at the grid's 0.9 and prefix caching off, as a stock grid does now.
+            settings="stock",
         ),
     )
 
@@ -387,6 +391,15 @@ def latency_rules(run) -> dict:
     return rules
 
 
+def settings_of(engine, grid=False) -> str:
+    """A run.json config's engine.settings. A serve run from before it states the memory fraction and prefix caching
+    its config recorded, which that day's defaults (0.9, off) filled when the yaml left them unset; such a grid ran
+    at what a grid still fills, so it is stock."""
+    if engine.get("settings") or grid:
+        return engine.get("settings") or "stock"
+    return f"unstated (before 29 Nov: gpu_util {engine.get('gpu_util')}, prefix_caching {engine.get('prefix_caching')})"
+
+
 def rule_diff(a, b) -> list[str]:
     """Name each latency rule both serve runs state and state differently; a section one run lacks is not a rule
     difference, and a run that is not a serve run has no rules."""
@@ -461,6 +474,8 @@ def read_run(results_dir):
             not_comparable=not_comparable(run),
             workload_mix=(summary.get("steady") or {}).get("workload_mix"),
             latency_rules=None if grid else latency_rules(run),
+            settings=settings_of(engine, grid=bool(grid)),
+            kv_cache_tokens=engine.get("kv_cache_tokens"),
         ),
         notes,
     )
@@ -673,11 +688,13 @@ class Report:
     server_diff: list = field(default_factory=list)
     # How two serve runs read their latencies differently (rule_diff): every ratio is withheld unless forced.
     rule_diff: list = field(default_factory=list)
+    # How two runs' engine.settings or KV pool differ (settings_diff): every ratio is withheld.
+    settings_diff: list = field(default_factory=list)
 
     @property
     def comparable(self):
         return self.method_matched and not (
-            self.serving_mismatch or self.quant_mismatch or self.not_comparable or self.mix_diff
+            self.serving_mismatch or self.quant_mismatch or self.not_comparable or self.mix_diff or self.settings_diff
         )
 
 
@@ -726,6 +743,8 @@ def pair_row(a, b, report):
         withheld.append("run")
     if report.mix_diff:
         withheld.append("mix")
+    if report.settings_diff:
+        withheld.append("settings")
     tps_a, tps_b = bs * 1000.0 / ms_a, bs * 1000.0 / ms_b
     return {
         "group": a["group"],
@@ -774,9 +793,17 @@ def pair(ours, theirs, allow_method_mismatch=False, now=0.0):
         ours_only=sorted(set(a) - set(b)),
         theirs_only=sorted(set(b) - set(a)),
         rule_diff=rules,
+        settings_diff=settings_diff(o, t),
     )
     report.rows = [pair_row(a[k], b[k], report) for k in sorted(set(a) & set(b))]
     return report
+
+
+def settings_diff(ours, theirs) -> list[str]:
+    """How two runs' engine.settings and KV pool differ; a QuettaServe bench log states neither."""
+    if None in (ours["settings"], theirs["settings"]):
+        return []
+    return [f"engine.{k} {ours[k]!r} vs {theirs[k]!r}" for k in ("settings", "kv_cache_tokens") if ours[k] != theirs[k]]
 
 
 def _cells(keys):
@@ -810,6 +837,7 @@ def render_preamble(report):
     for side, why in report.not_comparable:
         lines.append(f"NOT COMPARABLE {side}: {why}; ratios withheld")
     lines += [f"MIX DIFF {d}; ratios withheld" for d in report.mix_diff]
+    lines += [f"SETTINGS DIFF {d}; ratios withheld" for d in report.settings_diff]
     forced = "; forced by allow_method_mismatch" if report.method_matched else "; ratios withheld"
     lines += [f"RULE DIFF {d}{forced}" for d in report.rule_diff]
     lines += [f"SERVER DIFF {d}" for d in report.server_diff]
@@ -1058,6 +1086,12 @@ class ServeRun:
         return (self.provenance.get("server_observed") or {}).get("log") or {"why": "server not observed"}
 
     @property
+    def asked(self) -> dict:
+        """engine.settings and the MATCHED values the config asked for."""
+        engine = (self.run.get("config") or {}).get("engine") or {}
+        return {"settings": settings_of(engine), **{name: engine.get(name) for name in MATCHED}}
+
+    @property
     def effective_setup(self) -> dict | None:
         """What the server's startup log says it ran, speculative decoding as on or off (each engine names its own
         method); None when no log was read, so nothing about the server is known."""
@@ -1066,8 +1100,10 @@ class ServeRun:
             return None
         out = {k: log.get(k) for k in EFFECTIVE_SETUP}
         out["speculative_config"] = "off" if out["speculative_config"] in (None, "None", "null", "") else "on"
-        sizes = log.get("cudagraph_capture_sizes")
-        out["graph_max_batch"] = max(sizes) if sizes else None
+        if "graph_max_batch" not in log:
+            # SGLang's log, or a vLLM run.json from before graph_max_batch was read: the largest graph is the cap.
+            sizes = log.get("cudagraph_capture_sizes")
+            out["graph_max_batch"] = max(sizes) if sizes else None
         return out
 
     @property
@@ -1133,8 +1169,8 @@ class ServeRun:
             why.append(f"server KV pool {kv[0]!r} vs {kv[1]!r} tokens: not read from a startup log")
         elif abs(kv[0] - kv[1]) > KV_TOLERANCE * max(kv):
             why.append(
-                f"server KV pool {kv[0]} vs {kv[1]} tokens, over {KV_TOLERANCE:.0%} apart: size one engine's with its "
-                "extra (vLLM kv_cache_memory_bytes, SGLang max_total_tokens)"
+                f"server KV pool {kv[0]} vs {kv[1]} tokens, over {KV_TOLERANCE:.0%} apart: pin both with "
+                "engine.kv_cache_tokens"
             )
         return why
 
@@ -1185,9 +1221,25 @@ class ServingComparison:
         """Every run has numbers and every ratio stands."""
         return not self.invalid and not any(self.withheld.values())
 
+    @property
+    def settings(self) -> str:
+        """matched, with its values, when every run asked for the same matched settings (each run checked its own
+        server took them before it measured); else each run's settings and each MATCHED setting its server reported
+        otherwise."""
+        asked = [run.asked for run in self.runs]
+        if asked[0]["settings"] == "matched" and all(a == asked[0] for a in asked):
+            return "matched " + ", ".join(f"{name} {asked[0][name]}" for name in MATCHED)
+        reported = {name: [run.startup_log.get(name) for run in self.runs] for name in MATCHED}
+        differ = [
+            f"{name} {' vs '.join(map(repr, got))}" for name, got in reported.items() if got.count(got[0]) < len(got)
+        ]
+        each = ", ".join(f"{label} {a['settings']}" for label, a in zip(self.labels, asked))
+        return "not matched: " + "; ".join([each, *differ])
+
     def render(self) -> str:
         plan = served_workload(self.runs[0].summary)
         lines = [f"SERVING window {self.window or '--'}  plan {plan}  ratios: times better than {self.labels[0]}"]
+        lines.append(f"SETTINGS {self.settings}")
         lines += [f"RUN {label:<12} {run.path.name}  {run.facts()}" for label, run in zip(self.labels, self.runs)]
         lines += [f"WITHHELD {label}: {why}" for label, reasons in self.withheld.items() for why in reasons]
         lines += [f"NO WINDOW {label}: {why}" for label, why in self.invalid.items()]
@@ -1206,6 +1258,7 @@ class ServingComparison:
     def to_json(self) -> dict:
         return {
             "window": self.window,
+            "settings": self.settings,
             "runs": [{"label": lb, "dir": str(r.path), "engine": r.engine} for lb, r in zip(self.labels, self.runs)],
             "withheld": self.withheld,
             "invalid": self.invalid,

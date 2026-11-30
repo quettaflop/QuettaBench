@@ -49,8 +49,9 @@ FAMILY_RULES = {
 
 class QuettaServeAdapter(EngineAdapter):
     name = "quettaserve"
-    # max_model_len has no bench flag; the grid loop reads it to SKIP cells past it.
-    supports = frozenset({"model", "tp", "extra", "instrumentation", "layers", "max_model_len"})
+    # max_model_len and gpu_util have no bench flag; the grid loop reads them to SKIP cells past the context limit and
+    # the KV memory.
+    supports = frozenset({"model", "tp", "extra", "instrumentation", "layers", "max_model_len", "gpu_util"})
 
     def translate(self, cfg, run_dir=None, cell=None):
         self.refuse_unsupported(cfg)

@@ -5,8 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-# Origins that state what the checkpoint or box is, not what this run asks for.
-NOT_ASKED = ("default", "model", "hardware")
+# Origins that state what the checkpoint or box is, or what a grid measures on, not what this run asks for.
+NOT_ASKED = ("default", "model", "hardware", "grid")
 
 
 class ConfigError(ValueError):
@@ -21,6 +21,7 @@ CHOICES = {
     "engine.name": ("vllm", "sglang", "quettaserve", "reference"),
     "engine.attention": ("dense", "mla", "hybrid"),
     "engine.instrumentation": ("none", "nsys", "torch"),
+    "engine.settings": ("stock", "matched"),
     "workload.kind": ("live", "grid", "sessions"),
     "workload.prompt_mode": PROMPT_MODES,
     "workload.pacing": ("per-session", "interleaved"),
@@ -71,6 +72,16 @@ DICT_KEYS = {
 }
 
 
+# A grid times decode steps on the settings its slope gate and golden runs were measured with: 0.9 of each GPU, which
+# its KV SKIP also plans with, and no prefix cache, which would let a clone grid's slots share their prompt's KV blocks.
+# A yaml value wins; a null is refused.
+GRID_ENGINE = {"engine.gpu_util": 0.9, "engine.prefix_caching": False}
+
+# What engine.settings=matched pins on every engine: the KV pool, the scheduler limits and prefix caching, each an
+# EngineCfg field and a startup-log setting of one name (engines/observe.py).
+MATCHED = ("kv_cache_tokens", "max_running", "prefill_chunk_tokens", "prefix_caching")
+
+
 @dataclass(frozen=True)
 class EngineCfg:
     name: str = "vllm"
@@ -84,10 +95,15 @@ class EngineCfg:
     quant: str | None = None
     max_model_len: int | None = None
     layers: int | None = None  # first N decoder layers only: a layer-truncated run (data/truncate_checkpoint.py)
-    gpu_util: float = 0.9
-    prefix_caching: bool = False
+    # None leaves the engine its own default and passes no flag; a grid fills them (GRID_ENGINE).
+    gpu_util: float | None = None
+    prefix_caching: bool | None = None
     serving_style: str = "aggregated"
     cudagraph: bool = True  # false: --enforce-eager
+    # stock: each engine runs its own default for whatever the yaml leaves unset. matched: every MATCHED setting is set,
+    # reaches each engine through its own flags, and the server's startup log must report it before the run measures.
+    settings: str = "stock"
+    kv_cache_tokens: int | None = None  # the KV pool of each engine instance, in tokens
     # Scheduler limits every serving engine has under its own flag name; None leaves the engine's default, which the
     # startup log records. An xval sets them once, so both engines get the same value.
     max_running: int | None = None  # requests decoded at once

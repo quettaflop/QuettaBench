@@ -40,7 +40,32 @@ def aggregated_only(v):
     return {}
 
 
-# EngineCfg field -> (argv fragment, kwargs fragment).
+# vLLM 0.34.0 sizes its KV pool in blocks of 64 tokens by default (config/cache.py:185). A pool asked for in tokens
+# reaches it as a block count, so the adapter also pins the block size the count is in, which vLLM keeps as given
+# (platforms/interface.py:777-791).
+BLOCK_TOKENS = 64
+
+
+def kv_pool(v):
+    """engine.kv_cache_tokens as the block count vLLM allocates in place of the one it profiles
+    (v1/core/kv_cache_planning.py:288-294, 1612-1633)."""
+    if v is None:
+        return {}
+    if v % BLOCK_TOKENS:
+        raise UnsupportedField(
+            "vllm", f"kv_cache_tokens={v}", f"vLLM holds its KV pool in blocks of {BLOCK_TOKENS} tokens"
+        )
+    return {"block_size": BLOCK_TOKENS, "num_gpu_blocks_override": v // BLOCK_TOKENS}
+
+
+# engine.graph_max_batch caps vLLM 0.34.0's decode CUDA graphs in requests, as SGLang's --cuda-graph-max-bs-decode
+# caps its own: the deprecated --max-cudagraph-capture-size would also cap its prefill and mixed graphs, in tokens
+# (config/vllm.py:2598-2670). Its request grid ends at the cap, so any size up to max_num_seqs is captured as asked
+# (config/vllm.py:2655-2660, config/compilation.py:78-86, 122-126).
+DECODE_GRAPHS = "max_decode_cudagraph_capture_requests"
+
+
+# EngineCfg field -> (argv fragment, kwargs fragment). A None value leaves vLLM's own default.
 FIELDS = {
     "model": (lambda v: [], kw("model")),  # positional
     "port": (flag("--port"), nothing),
@@ -51,10 +76,14 @@ FIELDS = {
     "kv_cache_dtype": (unless("auto", "--kv-cache-dtype"), kw_when("kv_cache_dtype", lambda v: v != "auto")),
     "quant": (lambda v: [], kw_when("quantization", bool)),  # server reads it from the checkpoint
     "max_model_len": (unless(None, "--max-model-len"), kw_when("max_model_len", lambda v: v is not None)),
-    "gpu_util": (flag("--gpu-memory-utilization"), kw("gpu_memory_utilization")),
+    "gpu_util": (unless(None, "--gpu-memory-utilization"), kw_when("gpu_memory_utilization", lambda v: v is not None)),
     "prefix_caching": (
-        lambda v: ["--enable-prefix-caching" if v else "--no-enable-prefix-caching"],
-        kw("enable_prefix_caching"),
+        lambda v: [] if v is None else ["--enable-prefix-caching" if v else "--no-enable-prefix-caching"],
+        kw_when("enable_prefix_caching", lambda v: v is not None),
+    ),
+    "kv_cache_tokens": (
+        lambda v: [a for k, n in kv_pool(v).items() for a in ("--" + k.replace("_", "-"), str(n))],
+        kv_pool,
     ),
     "cudagraph": (
         switch_off("--enforce-eager"),
@@ -67,8 +96,8 @@ FIELDS = {
         kw_when("max_num_batched_tokens", lambda v: v is not None),
     ),
     "graph_max_batch": (
-        unless(None, "--max-cudagraph-capture-size"),
-        kw_when("max_cudagraph_capture_size", lambda v: v is not None),
+        unless(None, f"--compilation-config.{DECODE_GRAPHS}"),
+        lambda v: {} if v is None else {"compilation_config": {DECODE_GRAPHS: v}},
     ),
     "revision": (unless(None, "--revision"), kw_when("revision", lambda v: v is not None)),
 }
@@ -94,6 +123,9 @@ TABLE_FLAGS = frozenset(
         "max_num_batched_tokens",
         "max_cudagraph_capture_size",
         "revision",
+        "block_size",
+        "num_gpu_blocks_override",
+        "compilation_config",
         # SERVER_FLAGS, which every launch carries
         "enable_chunked_prefill",
         "trust_remote_code",
@@ -104,7 +136,15 @@ TABLE_FLAGS = frozenset(
 
 class VllmAdapter(EngineAdapter):
     name = "vllm"
-    supports = frozenset(FIELDS) | {"extra", "instrumentation", "nsys_start_s", "nsys_length_s", "image", "env"}
+    supports = frozenset(FIELDS) | {
+        "extra",
+        "instrumentation",
+        "nsys_start_s",
+        "nsys_length_s",
+        "image",
+        "env",
+        "settings",
+    }
 
     def translate(self, cfg, run_dir=None):
         self.refuse_unsupported(cfg)
@@ -118,6 +158,26 @@ class VllmAdapter(EngineAdapter):
                 "vllm",
                 f"layers={engine.layers}",
                 "layer-truncated runs load a truncated checkpoint dir as engine.model",
+            )
+        # The matched pool is read back from vLLM's KV cache size line (logged_pool).
+        if engine.settings == "matched" and engine.attention == "hybrid":
+            raise ConfigError(
+                "vllm: engine.settings=matched cannot read a hybrid model's KV pool back: the startup log counts its "
+                "requests over several KV cache groups"
+            )
+        graphs = engine.graph_max_batch
+        if None not in (graphs, engine.max_running) and graphs > engine.max_running:
+            raise UnsupportedField(
+                "vllm",
+                f"graph_max_batch={graphs}",
+                f"vLLM captures no decode batch over max_running={engine.max_running} (config/vllm.py:2655-2660)",
+            )
+        if None not in (graphs, engine.prefill_chunk_tokens) and graphs > engine.prefill_chunk_tokens:
+            raise UnsupportedField(
+                "vllm",
+                f"graph_max_batch={graphs}",
+                f"vLLM captures no batch over its token budget, prefill_chunk_tokens={engine.prefill_chunk_tokens} "
+                "(config/vllm.py:2681-2690)",
             )
         argv, kwargs = [], dict(KWARGS)
         for name, (to_argv, to_kwargs) in FIELDS.items():
@@ -152,6 +212,17 @@ class VllmAdapter(EngineAdapter):
     def needs_server(self, cfg):
         """A grid run with mode.return_outputs builds vllm.LLM itself."""
         return cfg.mode.grid is None or cfg.mode.return_outputs == "none"
+
+    def logged_pool(self, engine, log):
+        """vLLM 0.34.0 logs its pool as its blocks over the blocks one request of its max_model_len takes, times that
+        length, rounded down (v1/core/kv_cache_utils.py:1082-1115, 1141-1175; v1/kv_cache_interface.py:654-659): below
+        the tokens pinned when the length is no multiple of the block. The length is the one the log states beside the
+        pool, the model's own when engine.max_model_len is unset; None when the log states none."""
+        lengths = [c["tokens_per_request"] for c in log.get("max_concurrency") or ()]
+        if not lengths:
+            return None
+        per_request = -(-lengths[0] // BLOCK_TOKENS)
+        return int(engine.kv_cache_tokens // BLOCK_TOKENS / per_request * lengths[0])
 
     def driver(self, spec, handle, trace=None):
         """InProcessDriver when nothing was launched."""

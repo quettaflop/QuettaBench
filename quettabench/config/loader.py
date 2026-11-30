@@ -13,6 +13,8 @@ from quettabench.config import env_map
 from quettabench.config.schema import (
     CHOICES,
     DICT_KEYS,
+    GRID_ENGINE,
+    MATCHED,
     NOT_ASKED,
     OTHER_ACCELERATORS,
     SECTIONS,
@@ -58,13 +60,23 @@ SLOWEST_TOKEN_S = 0.2
 # The AgentX corpora, largest context first: workload.source=agentx takes the first the served context holds.
 AGENTX_PROFILES = ("agentx-1m", "agentx-256k")
 # Ranged paths whose None means the engine's own default.
-UNSET_OK = ("engine.max_running", "engine.prefill_chunk_tokens", "engine.graph_max_batch", "engine.nsys_start_s")
+UNSET_OK = (
+    "engine.gpu_util",
+    "engine.kv_cache_tokens",
+    "engine.max_running",
+    "engine.prefill_chunk_tokens",
+    "engine.graph_max_batch",
+    "engine.nsys_start_s",
+)
 # At most 200 chars (clear_run_dir's sibling name must fit in 255), no trailing '.'.
 RUN_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9_-])?")
 RESERVED_RUN_NAMES = ("probes", "compare", "baselines")
 # Inclusive (low, high) bounds, None for none; a third value True excludes the low bound itself.
 RANGES = {
     "mode.concurrency": (1, None),
+    # vLLM takes a fraction in (0, 1] (config/cache.py:216).
+    "engine.gpu_util": (0, 1, True),
+    "engine.kv_cache_tokens": (1, None),
     "engine.max_running": (1, None),
     "engine.prefill_chunk_tokens": (1, None),
     "engine.graph_max_batch": (1, None),
@@ -92,6 +104,23 @@ def _nsys_window(values, where):
         )
     if values["mode.grid"]:
         raise ConfigError(f"{where}: engine.nsys_start_s is seconds into a serve run; a grid run has no such clock")
+
+
+def _matched(values, where):
+    """engine.settings=matched needs every MATCHED setting, and a server whose startup log qbench reads to check
+    them."""
+    if values["engine.settings"] != "matched":
+        return
+    unset = [f"engine.{name}" for name in MATCHED if values[f"engine.{name}"] is None]
+    if unset:
+        raise ConfigError(
+            f"{where}: engine.settings=matched pins {', '.join(MATCHED)} on every engine; set {', '.join(unset)}"
+        )
+    if values["hardware.launcher"] == "attach" or (values["mode.grid"] and values["mode.return_outputs"] != "none"):
+        raise ConfigError(
+            f"{where}: engine.settings=matched checks each setting in the server's startup log, so it needs a server "
+            "qbench launches, not an attached one or vLLM built in this process"
+        )
 
 
 def _read_yaml(path):
@@ -287,13 +316,18 @@ def _validate(values, origins, allow_unverified, where):
         if isinstance(value, bool) != (kinds[0] is bool) or not isinstance(value, (int, float)):
             kind = "true or false" if kinds[0] is bool else "a number"
             raise ConfigError(f"{where}: {path} must be {kind}, got {value!r}")
-    for path, (low, high) in RANGES.items():
-        if values[path] is None and path in UNSET_OK:
+    for path, (low, high, *flags) in RANGES.items():
+        open_low = bool(flags and flags[0])
+        value = values[path]
+        if value is None and path in UNSET_OK:
             continue
-        if isinstance(values[path], bool) or not isinstance(values[path], (int, float)):
-            raise ConfigError(f"{where}: {path} must be a number, got {values[path]!r}")
-        if (low is not None and values[path] < low) or (high is not None and values[path] > high):
-            raise ConfigError(f"{where}: {path} must be in [{low}, {high or 'inf'}], got {values[path]!r}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(f"{where}: {path} must be a number, got {value!r}")
+        below = low is not None and (value <= low if open_low else value < low)
+        if below or (high is not None and value > high):
+            raise ConfigError(
+                f"{where}: {path} must be in {'(' if open_low else '['}{low}, {high or 'inf'}], got {value!r}"
+            )
     # Schema rules raise ValueError; ConfigError makes the CLI print one line.
     try:
         parse_serving_style(values["engine.serving_style"])
@@ -337,6 +371,13 @@ def _validate(values, origins, allow_unverified, where):
         _force(values, origins, "engine.prefix_caching", True, by, where)
     _profile_prefix_caching(values, origins, where)
     _profile_exact_output_length(values, origins, where)
+    if values["mode.grid"] is not None:
+        for path, value in GRID_ENGINE.items():
+            if values[path] is None and origins.get(path, "default") != "default":
+                raise ConfigError(f"{where}: a grid run measures at a set {path}; {origins[path]} set it to null")
+            if values[path] is None:
+                values[path], origins[path] = value, "grid"
+    _matched(values, where)
     # A single-turn profile draws num_requests; other sources set their own.
     source = values["workload.source"]
     if (

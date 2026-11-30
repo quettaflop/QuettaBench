@@ -11,6 +11,9 @@ engine:
   tp: 1
   max_model_len: 131072
   gpu_util: 0.85
+  settings: matched
+  # Under both engines' own pools at gpu_util 0.85 on an H200 (docs/xval.md), so each holds exactly this.
+  kv_cache_tokens: 819200
   prefix_caching: true
   max_running: 64
   prefill_chunk_tokens: 8192

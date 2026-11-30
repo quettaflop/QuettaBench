@@ -33,8 +33,8 @@ table names why (law 4: a number that is not comparable is withheld, not footnot
 | Every config path an engine does not own | One setting, one place (law 5) | xval refuses the point; compare withholds |
 | Sampling, sent explicitly (`mode.pin_sampling`) | Each engine fills what a request leaves out from the model's `generation_config` by its own rules | xval refuses a serve point without it |
 | Parallel sizes, prefix caching, chunked prefill, speculative decoding on or off | Each changes what a token costs | the startup log of each server |
-| Max running requests, prefill token budget, largest CUDA graph batch | Engine defaults differ; a batch past the graph sizes decodes without graphs | the startup log; pin them with `engine.max_running`, `engine.prefill_chunk_tokens`, `engine.graph_max_batch` |
-| KV pool within 5% | `gpu_util` is a different memory fraction to each engine; the larger pool preempts less | the startup log; size one with `extra.vllm.kv_cache_memory_bytes` or `extra.sglang.max_total_tokens` |
+| KV pool, max running requests, prefill token budget, prefix caching | Engine defaults differ; the larger pool preempts less | xval refuses a serve point without `engine.settings: matched`, which sets `engine.kv_cache_tokens`, `max_running`, `prefill_chunk_tokens` and `prefix_caching` and stops a run whose startup log reports another value, or a pool over what the server measured its memory holds, before it measures; compare still holds the pools within 5% |
+| Largest decode CUDA graph, in requests | A batch past the graph sizes decodes without graphs | xval refuses a serve point without `engine.graph_max_batch` (graphs on); each adapter refuses a size its engine would capture otherwise; the startup log. Each engine keeps its own prefill graphs |
 | Runtime env (`NCCL_*`, `TORCH_*`, `PYTORCH_*`, `CUDA_DEVICE_MAX_CONNECTIONS` ...) | They change kernels and collectives | `engine.env`; install paths and cache dirs may differ |
 | GPU and weights revision | Different hardware or weights rank nothing | run.json provenance |
 | Latency rules (percentile method, TPOT rule, schema) | A metric must mean the same on both sides | each section states its rules |
@@ -46,26 +46,27 @@ The rules were checked against vLLM's `bench serve`, SGLang's benchmark, Inferen
 definitions and MLPerf's server rules; the conformance table is kept with the campaign notes
 (`qb-campaign/xval-methodology-audit.md`).
 
-## Replicate the H200 validation
+## Run the current H200 point
 
-`configs/runs/xval-llama-terminalbench.yaml` is the validation point: Llama 3.1 8B in bf16 on one H200, 8 agents
-replaying Terminal-Bench 2.1 sessions back to back for an hour, every scheduler limit and sampling field pinned, the
-prefix cache reset before the run and every play salted alike on both engines.
+`configs/runs/xval-llama-terminalbench.yaml` is the current point: Llama 3.1 8B in bf16 on one H200, 8 agents
+replaying Terminal-Bench 2.1 sessions back to back for an hour, the KV pool and every scheduler limit pinned
+(`engine.settings: matched`, 819,200 KV tokens), greedy sampling with top_p and the penalties pinned, the prefix cache
+reset before the run and every play salted alike on both engines.
+
+The archived point, run on 27 Nov 2026, used:
 
 | | Used |
 |---|---|
 | GPU | NVIDIA H200, driver 595.91.07, CUDA 13.2 |
 | vLLM | 0.34.0 (torch 2.14.0) in its own venv, resolved by `uv pip compile` for `vllm==0.34.0`: 199 packages |
 | SGLang | 0.5.23 (torch 2.14.1) in its own venv: 236 packages |
-| Weights | `meta-llama/Llama-3.1-8B-Instruct` from a local dir, run.json `weights_revision` `sha256:ac4bfc64042abb01` on both |
-| Trace | `data/terminalbench_qwen_trajectories.jsonl`, sha256 `e53c3655cf2cb4c7...` (`data/MANIFEST.json`) |
+| Weights | `meta-llama/Llama-3.1-8B-Instruct` from a local dir, run.json `weights_revision` `sha256:ac4bfc64042abb01` on both, over config.json and the index alone (before 30 Nov) |
+| Trace | the 74-session Terminal-Bench file, sha256 `e53c3655cf2cb4c7...`, then 20-39 steps of each session of 20 or more |
 
-1. `just fetch`. Its `terminalbench-atif` step builds the trace from the raw Harbor jobs, and `data/fetch.py
-   --check` confirms the sha256.
-2. Set up one venv per engine. SGLang 0.5.23 compiles prefill CUDA graphs at start with `ninja` from its venv, and
+1. Set up one venv per engine. SGLang 0.5.23 compiles prefill CUDA graphs at start with `ninja` from its venv, and
    finds its CUDA toolkit at `nvidia/cu13` inside the venv. A server starts from an empty environment (law 6), so
    both go in through `engine.env`, as below.
-3. Run both engines on one GPU, one after the other:
+2. Run both engines on one GPU, one after the other:
 
 ```
 C=<a cache dir on an exec-mounted disk>; V=<vLLM venv>; S=<SGLang venv>
@@ -78,10 +79,13 @@ qbench xval configs/runs/xval-llama-terminalbench.yaml --engines vllm,sglang \
 
 The env differs only in install paths and cache dirs, which compare does not count as runtime env.
 
-What it measured on 27 Nov 2026, one run per engine, vLLM first. Both runs sent all their planned requests (vLLM
-1,168, SGLang 1,191), with KV of 838,144 and 845,646 tokens, and the client's event loop was late by 0.3 and 0.2 ms
-at p99. The steady window ran from 1,399 s and 1,371 s to the end, with 588 and 604 requests fully inside. The
-largest mix gap was 2.4% in output tokens at p50, and no ratio was withheld.
+### The archived 27 Nov point
+
+What the archived point measured on 27 Nov 2026, one run per engine, vLLM first, before the yaml pinned the KV pool.
+Both runs sent all their planned requests (vLLM 1,168, SGLang 1,191), with KV of 838,144 and 845,646 tokens (the
+yaml's 819,200, 12,800 blocks of 64 tokens, is under both), and the client's event loop was late by 0.3 and 0.2 ms at
+p99. The steady window ran from 1,399 s and 1,371 s to the end, with 588 and 604 requests fully inside. The largest
+mix gap was 2.4% in output tokens at p50, and no ratio was withheld.
 
 | Steady window | vLLM 0.34.0 | SGLang 0.5.23 | SGLang x |
 |---|---|---|---|
@@ -91,9 +95,9 @@ largest mix gap was 2.4% in output tokens at p50, and no ratio was withheld.
 | sessions/h | 32.72 | 33.92 | 1.04 |
 
 Decode speed is the same within 1%, and SGLang reaches the first token sooner. These are single runs, with no
-repeat band yet, so a gap of a few percent is not yet a difference. A first run of 30 minutes left a 400 s window
-whose input tokens differed 7% between the engines, and compare withheld every ratio; that is why the point runs
-for an hour.
+repeat band yet, so a gap of a few percent is not yet a difference. Plays took up to about 23 minutes, so the steady
+window opened late: a first run of 30 minutes left a 400 s window whose input tokens differed 7% between the engines,
+and compare withheld every ratio; that is why the point runs for an hour.
 
 ## Look at the kernels
 

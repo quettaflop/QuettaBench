@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-from quettabench.config.schema import NOT_ASKED, EngineCfg
+from quettabench.config.schema import GRID_ENGINE, NOT_ASKED, EngineCfg
 
 # {out} is the report path without extension. nsys traces a CUDA graph as one unit by default, which hides every kernel
 # a vLLM or SGLang decode step runs: on the H200 capture, graph launches held 930 ms of a 1 s window and the kernels
@@ -136,9 +136,11 @@ class EngineAdapter(ABC):
         defaults = EngineCfg()
         for f in fields(EngineCfg):
             value = getattr(cfg.engine, f.name)
-            if f.name in FACTS or f.name in self.supports or value == getattr(defaults, f.name):
-                continue
+            # A grid runs at GRID_ENGINE's values whether or not the yaml spells them out.
             path = f"engine.{f.name}"
+            grid_fill = cfg.mode.grid is not None and path in GRID_ENGINE and value == GRID_ENGINE[path]
+            if f.name in FACTS or f.name in self.supports or value == getattr(defaults, f.name) or grid_fill:
+                continue
             asked = [
                 o for p, o in cfg.origins.items() if (p == path or p.startswith(path + ".")) and o not in NOT_ASKED
             ]
@@ -158,6 +160,11 @@ class EngineAdapter(ABC):
     def needs_server(self, cfg):
         """By default only a serve run."""
         return cfg.mode.grid is None
+
+    def logged_pool(self, engine, log) -> int | None:
+        """What the startup log (observe.log_settings' record of it) reports for the KV pool engine.kv_cache_tokens
+        sets: the tokens as asked, unless the engine states its pool otherwise."""
+        return engine.kv_cache_tokens
 
 
 _ADAPTERS: dict[str, Any] = {}
