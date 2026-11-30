@@ -13,6 +13,7 @@ import os
 import secrets
 import sys
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,7 +49,9 @@ from ..metrics.summary import (
     tpot_ms,
     transient_gate,
     usage_gate,
+    window_requests,
     withhold_latency,
+    withhold_throughput,
 )
 from ..workloads.arrival import offered_rate, parse_arrival, rebase_arrivals
 from ..workloads.base import Request
@@ -358,7 +361,8 @@ def periodic_timerfd(first_due: float, interval_s: float) -> int | None:
 
 class ClientHealth:
     """Watch the client's event loop and gc during a run, so latency the client caused can be withheld: start()
-    before the pass, stop() after, section() for run.json, stall_s() for a request's share of the stalls."""
+    before the pass, stop() after, section() for run.json, stall_s() for a request's or the steady window's share of
+    the stalls."""
 
     def __init__(self):
         self.samples: list[tuple[float, float]] = []
@@ -545,6 +549,68 @@ def mean_lag_reasons(lag, ttfts_ms) -> list[str]:
     return []
 
 
+# The share of their requests' time client stalls may cover before a pass's or a window's rates are withheld. A
+# closed loop's next request waits out each stall, so the rate reads low by about this share at most; 1% for the
+# reason LATENCY_BIAS_LIMIT gives.
+RATE_BIAS_LIMIT = 0.01
+
+
+def stalled_share_reasons(stalled_s, busy_s) -> list[str]:
+    """Withhold rates when client stalls covered over RATE_BIAS_LIMIT of the requests' time: a closed loop sends each
+    next request only once the client has read the last, so a client that cannot keep up sets the rate."""
+    if busy_s > 0 and stalled_s > RATE_BIAS_LIMIT * busy_s:
+        return [
+            f"client stalls covered {stalled_s / busy_s:.1%} of its requests' time, over {RATE_BIAS_LIMIT:.0%}: "
+            "the client, not the server, set the rate"
+        ]
+    return []
+
+
+def client_limited_reasons(results) -> list[str]:
+    """stalled_share_reasons over a whole pass's successful requests."""
+    ok = [r for r in results if r is not None and r.success and not r.excluded_from_summary and r.e2el]
+    return stalled_share_reasons(sum(r.client_stall_s or 0.0 for r in ok), sum(r.e2el for r in ok))
+
+
+# The steady window's rates, withheld together when the client set the pace.
+STEADY_RATES = (
+    "request_throughput",
+    "sessions_per_hour",
+    "output_token_throughput",
+    "input_token_throughput",
+    "total_token_throughput",
+)
+
+
+def withhold_on_client_stalls(steady: dict, results, stall_s) -> None:
+    """Withhold a valid window's rates when client stalls covered over RATE_BIAS_LIMIT of the time its requests spent
+    inside it: every request its rates count, one sent before it opened or still streaming when it closed included,
+    each cut to the window, so a stall in the ramp or the drain leaves them alone. stall_s is ClientHealth.stall_s,
+    the stalled seconds of a span of perf_counter time."""
+    start, end = steady["start_s"], steady["end_s"]
+    busy_s = stalled_s = 0.0
+    for r in results:
+        if r is None or not r.success or r.excluded_from_summary or r.sent_at_s is None or r.sent_perf_s is None:
+            continue
+        # The span client_stall_s covers, send to last chunk, on the run clock, cut to the window.
+        a, b = max(r.sent_at_s, start), min(r.sent_at_s + (r.e2el or 0.0), end)
+        if b > a:
+            busy_s += b - a
+            stalled_s += stall_s(r.sent_perf_s + a - r.sent_at_s, r.sent_perf_s + b - r.sent_at_s)
+    if why := stalled_share_reasons(stalled_s, busy_s):
+        for key in STEADY_RATES:
+            steady[key] = None
+        steady["timeline"]["output_tok_s"] = None
+        steady.setdefault("withheld", {})["throughput"] = why[0]
+
+
+def window_stall_reasons(steady: dict, results) -> list[str]:
+    """client_stall_reasons over the requests a valid window's percentiles take, so a stall in the ramp or the drain
+    leaves them alone; the window's loop lag is withhold_on_client_lag's."""
+    _, inside = window_requests(results, steady["start_s"], steady["end_s"])
+    return client_stall_reasons([(None, r) for r in inside], None)
+
+
 def client_lag_notes(client) -> list[str]:
     """A late event loop over the pass, reported beside the verdict; the bound above decides, this does not."""
     lag = (client or {}).get("loop_lag_ms") or {}
@@ -592,6 +658,8 @@ class Measurement:
     stagger_s: float | None = None
     # session_id -> the agent that played it, for the window's opening.
     agent_of: dict | None = None
+    # ClientHealth.stall_s, for the client stalls inside the steady window.
+    stall_s: Callable[[float, float], float] | None = None
 
 
 async def measure(trace, driver, mode, emit, workload, request_id, plan=None) -> Measurement:
@@ -643,41 +711,49 @@ async def measure(trace, driver, mode, emit, workload, request_id, plan=None) ->
         executed,
         stagger_s=sessions.stagger_s if not sessions.open_loop else None,
         agent_of=sessions.agent_of or None,
+        stall_s=health.stall_s,
     )
 
 
-def withhold_on_client_lag(steady: dict, loop_lag: list) -> None:
+def withhold_on_client_lag(steady: dict, loop_lag: list) -> list[str]:
     """Withhold a valid window's TTFT when the client's loop read first chunks late: p99 lag over LOOP_LAG_LIMIT_MS,
-    or mean lag over LATENCY_BIAS_LIMIT of TTFT p50."""
+    or mean lag over LATENCY_BIAS_LIMIT of TTFT p50. Returns the mean-lag reason only: that bias bound judges the
+    window, as it does a whole pass, while the p99 limit was set for TTFT alone."""
     inside = [(t, lag) for t, lag in loop_lag if steady["start_s"] <= t <= steady["end_s"]]
     lag = steady["client_loop_lag_ms"] = loop_lag_ms(inside)
     steady["client_loop_lag_samples"] = len(inside)
     if not lag:
-        return
+        return []
     ttft = steady.get("ttft_ms") or {}
     p50 = ttft.get(50, ttft.get("50"))
+    late, biased = [], []
     if lag["99"] > LOOP_LAG_LIMIT_MS:
-        why = f"client event loop late by {lag['99']:.1f} ms at p99 in the window, over {LOOP_LAG_LIMIT_MS:g} ms"
-    elif p50 and lag.get("mean") is not None and lag["mean"] > LATENCY_BIAS_LIMIT * p50:
-        why = (
+        late.append(f"client event loop late by {lag['99']:.1f} ms at p99 in the window, over {LOOP_LAG_LIMIT_MS:g} ms")
+    if p50 and lag.get("mean") is not None and lag["mean"] > LATENCY_BIAS_LIMIT * p50:
+        biased.append(
             f"client event loop late by {lag['mean']:.2f} ms on average in the window, over "
             f"{LATENCY_BIAS_LIMIT:.0%} of TTFT p50 {p50:.1f} ms"
         )
-    else:
-        return
-    steady["ttft_ms"] = None
-    steady["withheld"] = {"ttft_ms": why}
+    if late or biased:
+        steady["ttft_ms"] = None
+        steady.setdefault("withheld", {})["ttft_ms"] = "; ".join(late + biased)
+    return biased
 
 
 def steady_line(s: dict) -> str:
     if not s["valid"]:
         return f"Steady window: none ({s['reason']}); whole-run numbers include ramp and drain"
     tl = s["timeline"]["output_tok_s"]
+    rates = (
+        f"{s['output_token_throughput']:.1f} out tok/s (per-bin min {tl['min']:.1f}, max {tl['max']:.1f}), "
+        f"{s['sessions_per_hour']:.1f} sessions/h, "
+        if tl
+        else ""
+    )
     withheld = "".join(f"; {k} withheld: {why}" for k, why in s.get("withheld", {}).items())
     return (
         f"Steady window: {s['start_s']:.1f} s to {s['end_s']:.1f} s of the run, all {s['agents']} agents busy: "
-        f"{s['output_token_throughput']:.1f} out tok/s (per-bin min {tl['min']:.1f}, max {tl['max']:.1f}), "
-        f"{s['sessions_per_hour']:.1f} sessions/h, {s['requests_inside']} requests fully inside{withheld}"
+        f"{rates}{s['requests_inside']} requests fully inside{withheld}"
     )
 
 
@@ -749,8 +825,11 @@ def failed_count(pairs) -> int:
     return sum(1 for _, r in pairs if not r.success and not r.excluded_from_summary)
 
 
-def summary_sections(pairs, duration, mode, server_spec_decode=None, sessions=False, withheld=False):
-    """Build run.json's summary sections; a run with failed requests gets no latency percentiles."""
+def summary_sections(
+    pairs, duration, mode, server_spec_decode=None, sessions=False, withheld=False, rates_withheld=False
+):
+    """Build run.json's summary sections; a run with failed requests gets no latency percentiles, and one whose client
+    set the pace (client_limited_reasons) no rates."""
     out = {"spec_decode": server_spec_decode or spec_decode_section(pairs)}
     records = serve_records(pairs, mode.load == "open")
     if not records:
@@ -760,6 +839,8 @@ def summary_sections(pairs, duration, mode, server_spec_decode=None, sessions=Fa
     s = out["serve"] = summarize_serve(records, duration, closed)
     if withheld:
         s.update(ttft_ms=None, tpot_ms=None, **({"steady_ttft_ms": None} if "steady_ttft_ms" in s else {}))
+    if rates_withheld:
+        s.update(req_s=None, tok_s=None)
     if mode.sla_ttft_ms or mode.sla_tpot_ms:
         failed = failed_count(pairs)
         # Latency withheld for a client stall alone: no p99 to read, and no PASS without one.
@@ -1005,10 +1086,11 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     failed = core.failed_requests
     failures = [f"{failed} requests failed or went unsent; the rest leave out the slowest"] if failed else []
     stalls = client_stall_reasons(pairs, client)
+    slow = client_limited_reasons(r for _, r in pairs)
     summary.sections["validity"] = {
         "latency_valid": not (failures or stalls),
-        "throughput_valid": not failures,
-        "reasons": failures + stalls,
+        "throughput_valid": not (failures or slow),
+        "reasons": failures + stalls + slow,
         "notes": client_lag_notes(client),
     }
     withheld = "; ".join(failures + stalls) or None
@@ -1017,6 +1099,8 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     if withheld:
         withhold_latency(core, *summary.turns)
         summary.sections["withheld"] = {"latency_percentiles": withheld}
+    if slow:
+        withhold_throughput(core)
     if by_turn is not None:
         print_multi_turn_summary(summary.turns, core)
     else:
@@ -1057,16 +1141,19 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
         {"goodput": goodput}
         if goodput
         else summary_sections(
-            pairs, core.measured_window_s or duration, mode, server_spec_decode, multi, withheld is not None
+            pairs, core.measured_window_s or duration, mode, server_spec_decode, multi, withheld is not None, bool(slow)
         )
     )
-    print_summary_tag_lines(summary.sections, whole_run=session_times is not None and mode.load == "closed")
+    # A closed session run publishes its steady window, so the client is judged inside it.
+    window_run = session_times is not None and mode.load == "closed"
+    no_window: list[str] = []
+    print_summary_tag_lines(summary.sections, whole_run=window_run)
     if client is not None:
         summary.sections["client"] = client
         if measured.stagger_s is not None:
             client["first_start_stagger_s"] = measured.stagger_s
         print(client_line(client), flush=True)
-    if session_times is not None and mode.load == "closed":
+    if window_run:
         steady = summary.sections["steady"] = steady_section(
             results,
             session_times,
@@ -1085,13 +1172,34 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
                 "agents": steady["agents"],
                 "reason": failures[0],
             }
+        lag_bias = []
         if steady["valid"] and measured.loop_lag is not None:
-            withhold_on_client_lag(steady, measured.loop_lag)
+            lag_bias = withhold_on_client_lag(steady, measured.loop_lag)
+        if steady["valid"] and measured.stall_s is not None:
+            withhold_on_client_stalls(steady, results, measured.stall_s)
+        if steady["valid"] and (window_stalls := window_stall_reasons(steady, results)):
+            for key in ("ttft_ms", "tpot_ms", "chunk_gap_ms", "interactivity_p90_tok_s"):
+                steady[key] = None
+            steady.setdefault("withheld", {})["latency"] = "; ".join(window_stalls)
         if withheld:
-            for key in ("ttft_ms", "tpot_ms", "chunk_gap_ms", "interactivity_p90_tok_s", "first_turn_ttft_ms", "ramp"):
+            # The cold start ran before the window opened, so the whole pass's verdict is its own.
+            for key in ("first_turn_ttft_ms", "ramp"):
                 if key in steady:
                     steady[key] = None
-            steady.setdefault("withheld", {})["latency"] = withheld
+        # The window's verdict decides the run and its validity; the whole pass's stays as a note. A run with no
+        # window has nothing to publish, so it is never ok.
+        judged = steady.get("withheld", {})
+        notes = summary.sections["validity"]["notes"] + [f"whole run: {why}" for why in stalls + slow]
+        stalls = lag_bias + [why for what, why in judged.items() if what == "latency"]
+        slow = [why for what, why in judged.items() if what == "throughput"]
+        if not steady["valid"] and steady["reason"] not in failures:
+            no_window = [f"no steady window: {steady['reason']}"]
+        summary.sections["validity"] = {
+            "latency_valid": steady["valid"] and not stalls,
+            "throughput_valid": steady["valid"] and not slow,
+            "reasons": failures + no_window + stalls + slow,
+            "notes": notes,
+        }
         print(steady_line(steady), flush=True)
         if cold := cold_start_line(steady):
             print(cold, flush=True)
@@ -1103,8 +1211,14 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
         summary.status = "partial"
         kinds = ", ".join(f"{k}={v}" for k, v in sorted(core.error_kinds.items()))
         summary.reason = f"{core.failed_requests} failed ({kinds})"
-    elif stalls:
-        summary.status, summary.reason = "partial", f"latency withheld: {'; '.join(stalls)}"
+    elif no_window or stalls or slow:
+        where = " in the steady window" if window_run else ""
+        parts = no_window + [
+            f"{what} withheld{where}: {'; '.join(why)}"
+            for what, why in (("latency", stalls), ("throughput", slow))
+            if why
+        ]
+        summary.status, summary.reason = "partial", "; ".join(parts)
     writer.finish(summary.to_dict(), status=summary.status, reason=summary.reason)
     return summary
 

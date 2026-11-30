@@ -40,6 +40,7 @@ Agent workloads (`mode: multi-turn` in `configs/workloads.yaml`) replay recorded
 `hardware.launcher: attach` measures a server you started, so another harness can measure the same server.
 A serve run ends aborted at the first `client_error`.
 It ends failed when the launched server's log shows a failure line, before the measured pass or in it.
+A closed session run is judged inside its steady window: its status and `summary.validity` follow the window's client checks, so a client stall in the ramp or the drain withholds only whole-run figures. A window p99 loop lag over 5 ms withholds the window's TTFT alone. A run with no valid window ends `partial` with both validity flags false.
 The contract (every field, every withhold rule, the timing definitions) is in [docs/session-replay.md](docs/session-replay.md).
 
 ## Provisioning

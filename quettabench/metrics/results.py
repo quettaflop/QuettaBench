@@ -578,7 +578,11 @@ def summary_tag_lines(summary, whole_run=False):
                 if tp
                 else ("tpot_ms=withheld " if not s["ttft_ms"] else "tpot_ms_p50=- ")
             )
-            + f"req_s={s['req_s']:.3f} tok_s={s['tok_s']:.1f}"
+            + (
+                f"req_s={s['req_s']:.3f} tok_s={s['tok_s']:.1f}"
+                if s["req_s"] is not None
+                else "req_s=withheld tok_s=withheld"
+            )
             # A session run's steady numbers are on the Steady window line; this one spans ramp and drain too.
             + (" window=whole_run" if whole_run else "")
         )
@@ -590,7 +594,7 @@ def summary_tag_lines(summary, whole_run=False):
             f"SLA_SUMMARY verdict={sla['verdict']} bound={','.join(sla['bound']) or 'none'} "
             f"ttft_p99={ttft}/{sla['sla_ttft_ms'] or '-'} "
             f"tpot_p99={tpot}/{sla['sla_tpot_ms'] or '-'} "
-            f"rate_req_s={sla['rate_req_s']:.3f}"
+            + ("rate_req_s=withheld" if sla["rate_req_s"] is None else f"rate_req_s={sla['rate_req_s']:.3f}")
         )
     b = summary.get("burst")
     if b is not None and b["peak_ttft_p99"] is not None:

@@ -9,6 +9,8 @@ from dataclasses import dataclass, field, fields
 
 # Every latency mean and percentile of a BenchmarkSummary or TurnSummary.
 LATENCY_FIELD = re.compile(r"^(steady_)?(mean|median|p\d+)_(ttft|tpot|itl|e2el)_ms$")
+# Every rate of a BenchmarkSummary, over its window or its busy time.
+RATE_FIELD = re.compile(r"^(busy_)?(request|session|input_token|output_token|total_token)_throughput$")
 # Under this a gap is two tokens stamped by one event-loop wakeup, not a decode step.
 ITL_COALESCED_MS = 0.05
 # Above this share of gaps the client, not the server, shaped the ITL tail.
@@ -463,6 +465,17 @@ def sent_at(r) -> float | None:
     return r.sent_at_s if r.sent_at_s is not None else r.semaphore_acquired_at_s
 
 
+def window_requests(results, start: float, end: float) -> tuple[list, list]:
+    """A window's successful requests: those completed inside it, the rates' count, and of them those also sent
+    inside it, the latency sample."""
+    done = [
+        r
+        for r in results
+        if r is not None and r.success and r.completed_at_s is not None and start < r.completed_at_s <= end
+    ]
+    return done, [r for r in done if (sent := sent_at(r)) is not None and sent >= start]
+
+
 def chunk_times(r) -> list[float]:
     """Arrival time of each chunk on the run clock, for counting tokens by arrival."""
     sent = sent_at(r)
@@ -691,8 +704,7 @@ def steady_section(
         )
     }
     ok = [r for r in results if r is not None and r.success and r.completed_at_s is not None]
-    done = [r for r in ok if start < r.completed_at_s <= end]
-    inside = [r for r in done if sent_at(r) is not None and sent_at(r) >= start]
+    done, inside = window_requests(ok, start, end)
     cache = w["cache"] = cache_steady(inside, start, end)
     if cache is not None and cache["steady"] is False:
         w["valid"] = False
@@ -775,6 +787,13 @@ def withhold_latency(*summaries) -> None:
         for f in fields(summary):
             if LATENCY_FIELD.match(f.name):
                 setattr(summary, f.name, None)
+
+
+def withhold_throughput(summary: BenchmarkSummary) -> None:
+    """Sets every rate of the summary to None: the client could not keep up, so it set them, not the server."""
+    for f in fields(summary):
+        if RATE_FIELD.match(f.name):
+            setattr(summary, f.name, None)
 
 
 def sla_verdict(summary: dict, sla_ttft_ms, sla_tpot_ms, failed: int = 0) -> list[str]:
@@ -1221,17 +1240,23 @@ def print_summary(s: BenchmarkSummary) -> None:
         f"1st half {s.mean_inflight_first_half:.1f} -> "
         f"2nd half {s.mean_inflight_second_half:.1f})"
     )
-    print(f" Request throughput:       {s.request_throughput:.2f} req/s (busy: {s.busy_request_throughput:.2f})")
-    print(
-        f" Input token throughput:   {s.input_token_throughput:.0f} tok/s (busy: {s.busy_input_token_throughput:.0f})"
-    )
-    print(
-        f" Output token throughput:  {s.output_token_throughput:.0f} tok/s (busy: {s.busy_output_token_throughput:.0f})"
-    )
-    print(
-        f" Total token throughput:   {s.total_token_throughput:.0f} tok/s (busy: {s.busy_total_token_throughput:.0f})"
-    )
-    if s.load_mode == "open-loop" and s.target_rate > 0:
+    if s.request_throughput is None:
+        print(" Throughput:               withheld (client stalls set the pace)")
+    else:
+        print(f" Request throughput:       {s.request_throughput:.2f} req/s (busy: {s.busy_request_throughput:.2f})")
+        print(
+            f" Input token throughput:   {s.input_token_throughput:.0f} tok/s "
+            f"(busy: {s.busy_input_token_throughput:.0f})"
+        )
+        print(
+            f" Output token throughput:  {s.output_token_throughput:.0f} tok/s "
+            f"(busy: {s.busy_output_token_throughput:.0f})"
+        )
+        print(
+            f" Total token throughput:   {s.total_token_throughput:.0f} tok/s "
+            f"(busy: {s.busy_total_token_throughput:.0f})"
+        )
+    if s.load_mode == "open-loop" and s.target_rate > 0 and s.request_throughput is not None:
         if s.sessions_completed:
             served, unit = s.session_throughput, "sess/s"
         else:
@@ -1257,7 +1282,7 @@ def print_summary(s: BenchmarkSummary) -> None:
             print("       In-flight stayed bounded, so the run is arrival-limited: this")
             print("       measures latency at that rate, NOT capacity. Raise")
             print("       --target-rate to find saturation.")
-    elif s.concurrency and s.mean_inflight_requests < 0.7 * s.concurrency:
+    elif s.request_throughput is not None and s.concurrency and s.mean_inflight_requests < 0.7 * s.concurrency:
         print(f" NOTE: mean in-flight ({s.mean_inflight_requests:.1f}) is well below concurrency ({s.concurrency}).")
         print("       The server was idle or draining for much of the run, so the")
         print("       throughput above reflects the schedule, not its capacity.")

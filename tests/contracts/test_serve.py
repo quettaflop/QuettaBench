@@ -482,7 +482,7 @@ class Sessions(unittest.TestCase):
         self.assertEqual(serve.client_lag_notes(late), ["client event loop late by 5.1 ms at p99, over 5 ms"])
         self.assertEqual(serve.client_lag_notes({"loop_lag_ms": {"50": 0.1, "99": 4.9, "max": 30.0}}), [])
 
-    def test_a_run_whose_client_stalls_withholds_every_latency_figure_and_is_not_ok(self):
+    def test_a_run_whose_client_stalls_withholds_its_latency_and_rates_and_is_not_ok(self):
         class BlockingDriver(TimedDriver):
             async def send(self, request, **kw):
                 time.sleep(0.01)  # holds the loop under every request
@@ -492,15 +492,105 @@ class Sessions(unittest.TestCase):
             summary, out = run(session_trace(12, 3), BlockingDriver(), ModeCfg(concurrency=3, warmup=0), results_dir=td)
             doc = json.loads((Path(td) / "run.json").read_text())
         validity = doc["summary"]["validity"]
-        self.assertEqual((validity["latency_valid"], validity["throughput_valid"]), (False, True))
-        self.assertTrue(any("client" in why for why in validity["reasons"]))
+        # The client blocked under every request, so it set the pace: neither latency nor rates are the server's.
+        self.assertEqual((validity["latency_valid"], validity["throughput_valid"]), (False, False))
+        self.assertTrue(any("client, not the server, set the rate" in why for why in validity["reasons"]))
         self.assertEqual(doc["run_status"]["status"], "partial")
-        self.assertTrue(doc["run_status"]["reason"].startswith("latency withheld: "))
+        # A closed session run is judged inside its window, as its reason says.
+        self.assertTrue(doc["run_status"]["reason"].startswith("latency withheld in the steady window: "))
+        self.assertIn("; throughput withheld in the steady window: client stalls covered", doc["run_status"]["reason"])
         self.assertIsNone(doc["summary"]["p99_ttft_ms"])
         self.assertIsNone(doc["summary"]["per_turn"][0]["median_ttft_ms"])
-        self.assertIsNone(doc["summary"]["steady"]["ttft_ms"])
+        steady = doc["summary"]["steady"]
+        self.assertTrue(steady["valid"], steady)
+        self.assertIsNone(steady["ttft_ms"])
+        self.assertEqual([steady[k] for k in serve.STEADY_RATES], [None] * len(serve.STEADY_RATES))
+        self.assertIsNone(steady["timeline"]["output_tok_s"])
+        self.assertIn("client stalls covered", steady["withheld"]["throughput"])
+        self.assertIn("throughput withheld: client stalls covered", out)
         self.assertIsNone(doc["summary"]["serve"]["ttft_ms"])
         self.assertIn("latency not valid", compare.not_comparable(doc))
+        # The whole pass's rates were set by the client too.
+        self.assertEqual(
+            [doc["summary"][k] for k in ("request_throughput", "output_token_throughput", "busy_request_throughput")],
+            [None, None, None],
+        )
+        self.assertEqual((doc["summary"]["serve"]["req_s"], doc["summary"]["serve"]["tok_s"]), (None, None))
+        self.assertIn("Throughput:               withheld", out)
+        self.assertIn("req_s=withheld tok_s=withheld", out)
+
+    def test_rates_are_withheld_once_client_stalls_cover_over_one_percent_of_the_requests_time(self):
+        def rows(stall_s, n=100, excluded=0):
+            out = [
+                RequestResult(success=True, ttft=0.1, e2el=1.0, output_tokens=10, client_stall_s=stall_s)
+                for _ in range(n)
+            ]
+            for r in out[:excluded]:
+                r.excluded_from_summary, r.client_stall_s = True, 1.0
+            return out
+
+        self.assertEqual(serve.client_limited_reasons(rows(0.009)), [])
+        self.assertEqual(
+            serve.client_limited_reasons(rows(0.02)),
+            ["client stalls covered 2.0% of its requests' time, over 1%: the client, not the server, set the rate"],
+        )
+        # Held-out and failed requests do not count, either way.
+        self.assertEqual(serve.client_limited_reasons(rows(0.0, excluded=10)), [])
+        failed = [*rows(0.0), RequestResult(success=False, e2el=1.0, client_stall_s=1.0)]
+        self.assertEqual(serve.client_limited_reasons(failed), [])
+        # The rule reads its own limit, not the latency one.
+        with mock.patch.object(serve, "RATE_BIAS_LIMIT", 0.05):
+            self.assertEqual(serve.client_limited_reasons(rows(0.02)), [])
+        with mock.patch.object(serve, "LATENCY_BIAS_LIMIT", 0.05):
+            self.assertNotEqual(serve.client_limited_reasons(rows(0.02)), [])
+
+    def test_a_window_is_judged_by_the_stalls_inside_it_on_every_request_its_rates_count(self):
+        def request(sent, done):
+            return RequestResult(success=True, e2el=done - sent, sent_at_s=sent, sent_perf_s=sent, completed_at_s=done)
+
+        def window(stalls, *rows):
+            steady = {"start_s": 10.0, "end_s": 20.0, "timeline": {"output_tok_s": {"min": 1.0}}}
+            steady.update(dict.fromkeys(serve.STEADY_RATES, 1.0))
+            health = serve.ClientHealth()  # stopped: only the stalls recorded count
+            health.stalls = stalls
+            serve.withhold_on_client_stalls(steady, rows, health.stall_s)
+            return steady
+
+        def withheld(steady):
+            rates = [steady[k] for k in serve.STEADY_RATES]
+            self.assertEqual(rates, [None] * len(rates))
+            self.assertIsNone(steady["timeline"]["output_tok_s"])
+            return steady["withheld"]["throughput"]
+
+        calm = [request(10.0 + i, 11.0 + i) for i in range(9)]
+        opened, closing = request(5.0, 15.0), request(18.0, 25.0)
+        # A ramp or drain stall, though a request the window counts was in flight through it, leaves the rates.
+        for stalls in ([(0.0, 9.0)], [(21.0, 24.0)]):
+            with self.subTest(stalls=stalls):
+                steady = window(stalls, request(0.0, 10.0), opened, *calm, closing)
+                self.assertEqual([steady[k] for k in serve.STEADY_RATES], [1.0] * len(serve.STEADY_RATES))
+                self.assertNotIn("withheld", steady)
+        # A stall inside the window counts on each request in flight through it, one sent before the window opened
+        # or still streaming when it closed included: 0.4 s over 14 s of their time inside it.
+        self.assertIn("client stalls covered 2.9%", withheld(window([(10.2, 10.4)], opened, *calm)))
+        self.assertIn("client stalls covered 3.6%", withheld(window([(19.5, 19.9)], *calm, closing)))
+
+    def test_a_pass_whose_client_set_the_pace_publishes_no_whole_pass_rate(self):
+        rows = [
+            RequestResult(
+                success=True, ttft=0.1, e2el=1.0, output_tokens=10, request_index=i, semaphore_acquired_at_s=float(i)
+            )
+            for i in range(4)
+        ]
+        mode = ModeCfg(concurrency=2, sla_ttft_ms=500.0)
+        sections = serve.summary_sections([(None, r) for r in rows], 4.0, mode, rates_withheld=True)
+        self.assertEqual((sections["serve"]["req_s"], sections["serve"]["tok_s"]), (None, None))
+        self.assertIsNone(sections["sla"]["rate_req_s"])
+        self.assertIsNotNone(sections["serve"]["ttft_ms"])  # the latency stands unless it is withheld itself
+        lines = summary_tag_lines(sections)
+        self.assertIn("req_s=withheld tok_s=withheld", lines[0])
+        self.assertIn("rate_req_s=withheld", lines[1])
+        self.assertIsNotNone(serve.summary_sections([(None, r) for r in rows], 4.0, mode)["serve"]["req_s"])
 
     def test_the_corpus_is_frozen_out_of_gc_before_the_first_send_and_thawed_after(self):
         class Watch(FakeDriver):
@@ -577,13 +667,22 @@ class Sessions(unittest.TestCase):
         self.assertEqual((calm["client_loop_lag_ms"]["99"], calm["client_loop_lag_samples"]), (0.0, 100))
         self.assertIsNotNone(calm["ttft_ms"])
         self.assertNotIn("withheld", calm)
-        # 20 ms late for 3% of the window's time: over the 5 ms bar at p99.
+        # 20 ms late for 3% of the window's time: over the 5 ms bar at p99, and 0.58 ms late on average, over 1% of
+        # the 10 ms TTFT p50, so both rules are named.
         late = steady()
         serve.withhold_on_client_lag(late, on_time + [(1.5, 0.02)])
         self.assertIsNone(late["ttft_ms"])
         self.assertEqual(
-            late["withheld"], {"ttft_ms": "client event loop late by 20.0 ms at p99 in the window, over 5 ms"}
+            late["withheld"],
+            {
+                "ttft_ms": "client event loop late by 20.0 ms at p99 in the window, over 5 ms; client event loop "
+                "late by 0.58 ms on average in the window, over 1% of TTFT p50 10.0 ms"
+            },
         )
+        # A reason already recorded stays beside it.
+        both = {**steady(), "withheld": {"throughput": "client stalls covered 2.0%"}}
+        serve.withhold_on_client_lag(both, on_time + [(1.5, 0.02)])
+        self.assertEqual(set(both["withheld"]), {"throughput", "ttft_ms"})
 
     def test_a_session_run_whose_client_blocks_withholds_its_steady_ttft(self):
         class BlockingDriver(TimedDriver):
@@ -597,6 +696,177 @@ class Sessions(unittest.TestCase):
         self.assertGreater(steady["client_loop_lag_ms"]["99"], 5.0)
         self.assertIsNone(steady["ttft_ms"])
         self.assertIn("ttft_ms withheld: client event loop late by", out)
+
+    def test_a_closed_session_run_is_judged_by_the_client_stalls_inside_its_steady_window(self):
+        class Stalled(TimedDriver):
+            """The chosen sessions' requests are slow to a first token, and the client stalled through each of them."""
+
+            def __init__(self, stalled):
+                super().__init__()
+                self.stalled, self.sends = stalled, set()
+
+            async def send(self, request, **kw):
+                result = await super().send(request, **kw)
+                if self.stalled(request.session_id):
+                    result.ttft, result.e2el = 0.010, 0.011
+                    self.sends.add(result.sent_perf_s)
+                return result
+
+        def judged(stalled):
+            driver = Stalled(stalled)
+
+            def stall_s(health, a, b):
+                return b - a if a in driver.sends else 0.0
+
+            with (
+                mock.patch.object(serve.ClientHealth, "stall_s", stall_s),
+                mock.patch.object(serve, "loop_lag_ms", return_value=None),  # the lag rules have their own tests
+            ):
+                return run(session_trace(12, 3), driver, ModeCfg(concurrency=3, warmup=0))[0]
+
+        # The three agents' first sessions, all before the window opens: the whole pass's latency is withheld, the
+        # window's stands and so does the run.
+        ramp = judged(lambda session: session < 3)
+        self.assertIn("client stalls could have moved ttft", ramp.sections["withheld"]["latency_percentiles"])
+        steady = ramp.sections["steady"]
+        self.assertTrue(steady["valid"], steady)
+        self.assertIsNotNone(steady["ttft_ms"])
+        self.assertNotIn("withheld", steady)
+        self.assertEqual((ramp.status, ramp.reason), ("ok", None))
+        # Validity, which compare and the catalog read, is the window's; the whole pass's verdict is a note.
+        validity = ramp.sections["validity"]
+        self.assertEqual((validity["latency_valid"], validity["throughput_valid"]), (True, True))
+        self.assertTrue(any(n.startswith("whole run: client stalls could have moved") for n in validity["notes"]))
+        self.assertIsNone(compare.not_comparable({"summary": ramp.to_dict(), "run_status": {"status": "ok"}}))
+        # Every later session, so the window's own requests: its latency is withheld and the run is partial.
+        window = judged(lambda session: session >= 3)
+        steady = window.sections["steady"]
+        self.assertTrue(steady["valid"], steady)
+        self.assertEqual([steady[k] for k in ("ttft_ms", "tpot_ms", "chunk_gap_ms")], [None] * 3)
+        self.assertIn("client stalls could have moved", steady["withheld"]["latency"])
+        self.assertEqual(window.status, "partial")
+        self.assertIn("latency withheld in the steady window: client stalls could have moved", window.reason)
+        self.assertFalse(window.sections["validity"]["latency_valid"])
+        self.assertIn("latency not valid", compare.not_comparable({"summary": window.to_dict()}))
+
+    def test_a_window_late_over_5_ms_at_p99_loses_its_ttft_alone_and_its_mean_lag_judges_it(self):
+        class Slow(TimedDriver):
+            """40 ms to a first token, so the mean-lag bound, 1% of TTFT p50, is 0.4 ms."""
+
+            async def send(self, request, **kw):
+                await asyncio.sleep(0.045)
+                result = await super().send(request, **kw)
+                result.sent_perf_s -= 0.045
+                result.ttft, result.e2el = 0.040, 0.049
+                return result
+
+        def judged(spike_ms, every_ms=0.0):
+            real = serve.measure
+
+            async def measure(*args, **kwargs):
+                m = await real(*args, **kwargs)
+                # The client's own record, as chosen: every 10 ms sample late by every_ms, one mid-run by spike_ms,
+                # and no stall.
+                m.loop_lag = [(i * 0.01, every_ms / 1000) for i in range(int(m.duration / 0.01))]
+                if spike_ms:
+                    m.loop_lag[len(m.loop_lag) // 2] = (m.duration / 2, spike_ms / 1000)
+                m.client["loop_lag_ms"] = {"50": 0.0, "99": 0.0, "max": 0.0, "mean": 0.0}
+                for r in m.results:
+                    r.client_stall_s = r.client_stall_ttft_s = 0.0
+                m.stall_s = lambda a, b: 0.0
+                return m
+
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(serve, "measure", measure):
+                summary, _ = run(session_trace(12, 3), Slow(), ModeCfg(concurrency=3, warmup=0), results_dir=td)
+                return summary, json.loads((Path(td) / "run.json").read_text())
+
+        # 5.1 ms at p99 and 0.2 ms on average: the 5 ms bar was set for the window's TTFT, so only that goes.
+        late, doc = judged(5.1)
+        steady, validity = late.sections["steady"], late.sections["validity"]
+        self.assertEqual((steady["valid"], steady["client_loop_lag_ms"]["99"]), (True, 5.1))
+        self.assertLess(steady["client_loop_lag_ms"]["mean"], 0.4)
+        self.assertEqual(
+            steady["withheld"], {"ttft_ms": "client event loop late by 5.1 ms at p99 in the window, over 5 ms"}
+        )
+        self.assertIsNone(steady["ttft_ms"])
+        self.assertIsNotNone(steady["tpot_ms"])
+        self.assertIsNotNone(steady["output_token_throughput"])
+        self.assertEqual((late.status, late.reason, doc["run_status"]["status"]), ("ok", None, "ok"))
+        self.assertEqual(
+            (validity["latency_valid"], validity["throughput_valid"], validity["reasons"]), (True, True, [])
+        )
+        # Against the same run with its TTFT: no TTFT ratio, every other ratio stands.
+        observed = {
+            "version": "v",
+            "process": {"argv": ["vllm"], "env": {}},
+            "log": {k: 1 for k in compare.SERVER_LOG_KEYS},
+        }
+        doc["provenance"].update(engine="vllm", weights_revision="w", server_observed=observed)
+        clean = copy.deepcopy(doc)
+        clean["summary"]["steady"]["ttft_ms"] = {"50": 40.0, "90": 40.0, "99": 40.0}
+        table = compare.ServingComparison.of(
+            [compare.ServeRun(Path("clean"), clean), compare.ServeRun(Path("late"), doc)]
+        )
+        self.assertEqual(table.withheld, {"clean": [], "late": []})
+        ratios = {row["metric"]: row["vs_first"][0] for row in table.rows}
+        self.assertEqual(
+            [ratios[m] for m in ("TTFT p50 ms", "TPOT p90 ms", "output tok/s", "requests/s")], [None, 1.0, 1.0, 1.0]
+        )
+        # 1 ms late on average, over 1% of the 40 ms TTFT p50: the bias bound that judges a whole pass judges the window.
+        biased, _ = judged(0.0, every_ms=1.0)
+        why = "client event loop late by 1.00 ms on average in the window, over 1% of TTFT p50 40.0 ms"
+        self.assertEqual(biased.sections["steady"]["withheld"], {"ttft_ms": why})
+        self.assertEqual((biased.status, biased.reason), ("partial", f"latency withheld in the steady window: {why}"))
+        validity = biased.sections["validity"]
+        self.assertEqual(
+            (validity["latency_valid"], validity["throughput_valid"], validity["reasons"]), (False, True, [why])
+        )
+        # Both: the TTFT names both rules, and the mean lag alone still decides the run.
+        both, _ = judged(5.1, every_ms=1.0)
+        named = both.sections["steady"]["withheld"]["ttft_ms"]
+        self.assertTrue(named.startswith("client event loop late by 5.1 ms at p99 in the window, over 5 ms; "), named)
+        self.assertEqual(both.status, "partial")
+        (reason,) = both.sections["validity"]["reasons"]
+        self.assertIn("on average in the window, over 1% of TTFT p50 40.0 ms", reason)
+        self.assertEqual(both.reason, f"latency withheld in the steady window: {reason}")
+        self.assertFalse(both.sections["validity"]["latency_valid"])
+
+    def test_a_closed_session_run_without_a_steady_window_is_never_ok(self):
+        def judged(driver, stalled=False, **mode):
+            stall = (lambda health, a, b: (b - a) / 2) if stalled else (lambda health, a, b: 0.0)
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(serve.ClientHealth, "stall_s", stall):
+                summary, _ = run(session_trace(6, 3), driver, ModeCfg(concurrency=3, warmup=0, **mode), results_dir=td)
+                return summary, json.loads((Path(td) / "run.json").read_text())
+
+        # 6 sessions for 3 agents: no window, so nothing to publish, a clean client or not.
+        for stalled in (False, True):
+            summary, doc = judged(TimedDriver(), stalled)
+            steady, validity = summary.sections["steady"], summary.sections["validity"]
+            self.assertEqual(steady["valid"], False)
+            why = f"no steady window: {steady['reason']}"
+            self.assertEqual(why, "no steady window: 6 sessions for 3 agents; a steady window needs more than 6")
+            self.assertEqual((summary.status, summary.reason), ("partial", why))
+            self.assertEqual(doc["run_status"], {"status": "partial", "reason": why})
+            self.assertEqual(
+                (validity["latency_valid"], validity["throughput_valid"], validity["reasons"]), (False, False, [why])
+            )
+            self.assertIn("latency not valid", compare.not_comparable(doc))
+            # The whole pass's own verdict stays a note.
+            self.assertEqual(any(n.startswith("whole run: client stalls") for n in validity["notes"]), stalled)
+        # A failed request's reason stays the run's, beside the window's own.
+        driver = TimedDriver()
+        driver.fail = lambda r: (r.session_id, r.turn) == (4, 1)
+        summary, _ = judged(driver)
+        self.assertEqual((summary.status, summary.reason), ("partial", "2 failed (http_error=1, not_sent=1)"))
+        validity = summary.sections["validity"]
+        self.assertEqual((validity["latency_valid"], validity["throughput_valid"]), (False, False))
+        self.assertEqual(
+            validity["reasons"],
+            [
+                "2 requests failed or went unsent; the rest leave out the slowest",
+                "no steady window: 6 sessions for 3 agents; a steady window needs more than 6",
+            ],
+        )
 
     def test_a_recycled_replay_keeps_every_agent_busy_to_the_deadline_with_a_salt_per_play(self):
         driver = TimedDriver(last_turn=1)
