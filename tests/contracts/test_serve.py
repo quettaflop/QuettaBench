@@ -223,8 +223,12 @@ class SingleTurn(unittest.TestCase):
         self.assertEqual(
             [(r["request_index"], r["error_kind"]) for r in rows if not r["success"]], [(2, "missing_usage")]
         )
+        self.assertEqual(
+            [r["error"] for r in rows if not r["success"]],
+            ["the reply did not report both prompt_tokens and completion_tokens in a usage block"],
+        )
         self.assertEqual(summary.status, "partial")
-        # --allow-missing-usage keeps the row, zero-filled.
+        # mode.allow_missing_usage keeps the row, zero-filled.
         kept, _ = run(single_trace(6), NoCount(), ModeCfg(concurrency=2, warmup=0, allow_missing_usage=True))
         self.assertEqual(kept.core.failed_requests, 0)
 

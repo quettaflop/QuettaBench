@@ -39,7 +39,7 @@ class RequestResult:
     error: str | None = None
     # A timeout means the client cut the stream: the slowest requests are missing from the tail.
     error_kind: str | None = None  # "timeout" | "http_error" | "connection_error" | "client_error" | ...
-    # Without a usage block token counts are 0 and throughputs are meaningless.
+    # True when the usage block had both prompt_tokens and completion_tokens; a missing count is 0, not measured.
     usage_reported: bool = False
     # usage.prompt_tokens_details.cached_tokens: billed cached prompt tokens; None unless the server reports
     # them (vLLM: --enable-prompt-tokens-details). Not the cache estimate below.
@@ -246,7 +246,7 @@ class BenchmarkSummary:
     timeout_requests: int = 0
     error_kinds: dict = field(default_factory=dict)
     failed_with_partial_ttft: int = 0
-    # 0 means token counts and throughputs are zero-filled, not measured.
+    # Successful requests that reported both token counts; the others' missing counts are 0, not measured.
     usage_reported_requests: int = 0
 
     # Over total wall clock; below saturation this is the offered rate.
@@ -1148,24 +1148,24 @@ def success_rate_gate(summary, min_rate: float, not_sent: int = 0) -> tuple[str,
 
 
 def usage_gate(summary, allow_missing: bool) -> tuple[str, str | None]:
-    """Every successful response must carry a usage block with prompt_tokens and completion_tokens: a token count
-    not from the server is a guess, and throughputs built on a zero are understated."""
+    """Every successful response must report prompt_tokens and completion_tokens in a usage block: a token count
+    not from the server is a guess, and a throughput built on a zero is understated."""
     missing = summary.successful_requests - summary.usage_reported_requests
     if summary.successful_requests == 0 or missing == 0:
         return "pass", None
     what = (
-        f"{missing} of {summary.successful_requests} successful responses carried no usage block "
-        "with both prompt_tokens and completion_tokens"
+        f"{missing} of {summary.successful_requests} successful responses did not report both prompt_tokens "
+        "and completion_tokens in a usage block"
     )
     if allow_missing:
         return "warn", (
-            f"WARNING: {what}; their token counts are zero-filled and every throughput "
-            "is understated. Continuing because --allow-missing-usage was passed."
+            f"WARNING: {what}; mode.allow_missing_usage=true records a missing count as 0, so a token throughput "
+            "built on it can be understated (request throughput and the counts reported are not)."
         )
     return "abort", (
-        f"ABORT: {what}, so their token counts and every throughput built on them "
-        "would be 0 rather than measured. The server must honour stream_options.include_usage. "
-        "Pass --allow-missing-usage to record the run anyway."
+        f"ABORT: {what}. Both are required: the server must honour stream_options.include_usage. "
+        "--set mode.allow_missing_usage=true records the run anyway, a missing count as 0 and a token throughput "
+        "built on it understated."
     )
 
 
@@ -1335,8 +1335,8 @@ def print_summary(s: BenchmarkSummary) -> None:
         print("          censored and biased low. Raise --timeout or lower the load")
         print("          before treating this cell as ground truth.\n")
     if s.successful_requests and not s.usage_reported_requests:
-        print(" WARNING: no successful request carried a usage block. Token counts")
-        print("          and all throughput figures above are zero-filled, not measured.\n")
+        print(" WARNING: no successful request reported both prompt_tokens and completion_tokens.")
+        print("          A missing count is 0 here, so a token throughput above built on it reads low.\n")
     if s.error_kinds:
         kinds = ", ".join(f"{k}={v}" for k, v in sorted(s.error_kinds.items()))
         print(f" Failure kinds: {kinds}")

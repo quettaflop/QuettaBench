@@ -11,8 +11,11 @@ from array import array
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from quettabench.config.schema import Config, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
+from quettabench.engines import drivers
+from quettabench.metrics import summary as metrics
 from quettabench.metrics.results import RunWriter
 from quettabench.metrics.step_fit import fit, fit_run, ms_at_eval
 from quettabench.metrics.summary import (
@@ -252,13 +255,15 @@ class GateTest(unittest.TestCase):
 
     def test_usage(self):
         self.assertEqual(usage_gate(_summary(10, 10, 0), False)[0], "abort")
+        self.assertIn("--set mode.allow_missing_usage=true records the run", usage_gate(_summary(10, 10, 0), False)[1])
         verdict, msg = usage_gate(_summary(10, 10, 0), True)
         self.assertEqual(verdict, "warn")
-        self.assertIn("--allow-missing-usage was passed", msg)
+        self.assertIn("mode.allow_missing_usage=true records a missing count as 0", msg)
+        self.assertIn("built on it can be understated (request throughput and the counts reported are not)", msg)
         # Every successful response must report usage; three of ten is an abort, not a pass.
         verdict, msg = usage_gate(_summary(10, 10, 3), False)
         self.assertEqual(verdict, "abort")
-        self.assertIn("7 of 10 successful responses carried no usage block", msg)
+        self.assertIn("7 of 10 successful responses did not report both prompt_tokens and completion_tokens", msg)
         self.assertEqual(usage_gate(_summary(10, 10, 10), False), ("pass", None))
         self.assertEqual(usage_gate(_summary(10, 8, 8, {"timeout": 2}), False), ("pass", None))
         self.assertEqual(usage_gate(_summary(10, 0, 0), False), ("pass", None))
@@ -282,6 +287,30 @@ class GateTest(unittest.TestCase):
         ]
         self.assertEqual(first_error(rs), "x")
         self.assertEqual(first_error(iter([RequestResult(success=True)])), "no error text recorded")
+
+
+@pytest.mark.parametrize("usage", [{"completion_tokens": 5}, {"prompt_tokens": 7}])
+def test_partial_usage_warns_without_discarding_known_counts(usage):
+    p, c, _, reported = drivers._read_usage(usage)
+    core = metrics.aggregate(
+        [
+            metrics.RequestResult(
+                success=True, ttft=0.1, e2el=1.0, output_tokens=c, input_tokens=p, usage_reported=reported
+            )
+        ],
+        1.0,
+    )
+    assert (core.total_output_tokens, core.total_input_tokens) == (
+        usage.get("completion_tokens", 0),
+        usage.get("prompt_tokens", 0),
+    )
+    for allow, status in ((True, "warn"), (False, "abort")):
+        sev, msg = metrics.usage_gate(core, allow)
+        assert sev == status
+        assert "every token throughput" not in msg.lower() and "counts and every token" not in msg.lower()
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        metrics.print_summary(core)
+    assert "no successful request carried a usage block." not in out.getvalue().lower()
 
 
 class CacheEstimateTests(unittest.TestCase):

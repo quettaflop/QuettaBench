@@ -172,11 +172,11 @@ def enforce_first_chunk(result):
 
 
 def enforce_usage(mode, result):
-    """A reply without a usage block carrying both prompt_tokens and completion_tokens has no counted tokens: a
-    failed request, unless mode.allow_missing_usage records it with zero-filled counts."""
+    """A reply that did not report both prompt_tokens and completion_tokens in a usage block is a failed request,
+    unless mode.allow_missing_usage records it with each missing count as 0."""
     if result.success and not result.usage_reported and not mode.allow_missing_usage:
         result.success = False
-        result.error = "the reply carried no usage block with both prompt_tokens and completion_tokens"
+        result.error = "the reply did not report both prompt_tokens and completion_tokens in a usage block"
         result.error_kind = "missing_usage"
 
 
