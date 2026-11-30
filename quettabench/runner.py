@@ -17,6 +17,7 @@ from typing import NamedTuple
 from quettabench.config import env_map, loader
 from quettabench.config.schema import OTHER_ACCELERATORS, ConfigError, device_count
 from quettabench.engines import base, launcher, observe
+from quettabench.engines.checkpoint import hub_cache_dir, read_lineage, scored_checkpoint
 from quettabench.metrics.results import (
     RUN_MARKERS,
     RunStopped,
@@ -327,6 +328,30 @@ def in_process(cfg, adapter, spec):
     return not adapter.needs_server(cfg) and not spec.bench_argv
 
 
+def pin_scored_weights(spec, weights, writer, hf_home=None):
+    """Pin the Hub revision and record the checkpoint used for FIDELITY and BAND.
+    The adapter must use a supported loader and the snapshot must have a complete canonical layout."""
+    kw = spec.engine_kwargs
+    model = kw["model"]
+    local = Path(model).is_dir()
+    loaded, why = None, None
+    try:
+        if not local:
+            if not re.fullmatch(r"[0-9a-f]{40}", weights or ""):
+                raise ValueError("no verified Hub commit for the scoring run")
+            spec = dataclasses.replace(spec, engine_kwargs={**kw, "revision": weights})
+        base.get(spec.adapter).check_scoring_loader(spec)
+        loaded, why = scored_checkpoint(
+            model, kw.get("layers"), revision=None if local else weights, cache_dir=hub_cache_dir(hf_home)
+        )
+    except ValueError as exc:
+        why = str(exc)
+    writer.provenance.update(scored_checkpoint=loaded, scored_checkpoint_why=why)
+    if local:
+        writer.provenance["scored_derivation"] = read_lineage(model, loaded)
+    return spec
+
+
 def refuse_mixed_in_process(cfgs):
     """CUDA reads the first point's devices and pins for the whole process."""
     seen, unnamed, points = set(), False, 0
@@ -451,8 +476,10 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
             server_env="unknown (attached)",
         )
     else:
-        writer.provenance.update(server_env_record(cfg, spec, backend))
         weights, why = serve.weights_revision(cfg.engine.model, cfg.engine.revision, cfg.hardware.hf_home)
+        writer.provenance.update(server_env_record(cfg, spec, backend))
+        if in_process(cfg, adapter, spec) and (cfg.mode.return_outputs == "logits" or not adapter.benchmarked):
+            spec = pin_scored_weights(spec, weights, writer, cfg.hardware.hf_home)
         writer.provenance.update(weights_revision=weights, weights_revision_why=why)
     # Build the trace first so a bad workload fails before a long load.
     trace = build_trace(cfg, allow_unverified=allow_unverified) if adapter.needs_server(cfg) else None

@@ -32,6 +32,16 @@ vllm:label_escape{path="a\\"b"} 1.0 1712345678000
 """
 
 
+def write_safetensors(path, *names, value=1):
+    """Write a shard with one byte per tensor and a real safetensors header."""
+    header = {"__metadata__": {"format": "pt"}}
+    for offset, name in enumerate(names):
+        header[name] = {"dtype": "U8", "shape": [1], "data_offsets": [offset, offset + 1]}
+    raw = json.dumps(header).encode()
+    raw += b" " * (-len(raw) % 8)
+    path.write_bytes(len(raw).to_bytes(8, "little") + raw + bytes([value]) * len(names))
+
+
 def stub_handler(version=None, models=None, key=None, metrics=METRICS, posts=None, server_info=None):
     """One OpenAI-shaped stub for every test server: /health, /version, /v1/models, /metrics and SGLang's
     /server_info, each 404 when its answer is None; key guards all but /health as vLLM's --api-key does; with posts

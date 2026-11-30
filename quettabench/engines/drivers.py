@@ -962,10 +962,10 @@ class InProcessDriver(Driver):
             )
 
 
-def truncated_config(model, layers):
+def truncated_config(model, layers, **pin):
     from transformers import AutoConfig
 
-    config = AutoConfig.from_pretrained(model, trust_remote_code=True)
+    config = AutoConfig.from_pretrained(model, trust_remote_code=True, **pin)
     if layers > config.num_hidden_layers:
         raise ValueError(
             f"reference: engine.layers={layers} exceeds the checkpoint's {config.num_hidden_layers} layers"
@@ -1014,9 +1014,10 @@ class ReferenceDriver(Driver):
             from transformers import AutoModelForCausalLM
 
             kw = self.spec.engine_kwargs
-            load = {"torch_dtype": getattr(torch, kw["dtype"]), "trust_remote_code": True}
+            pin = {"revision": kw["revision"]} if kw.get("revision") else {}
+            load = {"torch_dtype": getattr(torch, kw["dtype"]), "trust_remote_code": True, **pin}
             if kw.get("layers"):
-                load["config"] = truncated_config(kw["model"], kw["layers"])
+                load["config"] = truncated_config(kw["model"], kw["layers"], **pin)
             self._model = AutoModelForCausalLM.from_pretrained(kw["model"], **load).to("cuda:0")
             self._model.eval()
             if kw.get("layers") and len(self._model.model.layers) != kw["layers"]:
@@ -1052,6 +1053,9 @@ class ReferenceAdapter(EngineAdapter):
     name = "reference"
     supports = frozenset({"model", "dtype", "layers"})
     benchmarked = False
+
+    def check_scoring_loader(self, spec) -> None:
+        """The reference always uses the Transformers loader."""
 
     def translate(self, cfg, run_dir=None):
         self.refuse_unsupported(cfg)

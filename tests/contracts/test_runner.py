@@ -12,8 +12,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
+import huggingface_hub
 import yaml
 
 from quettabench import cli, profiler, runner
@@ -206,6 +208,177 @@ class AttachProvenance(unittest.TestCase):
         observed = prov["server_observed"]
         self.assertEqual((observed["version"], observed["models"]), (None, []))
         self.assertIn("qbench did not start the server", observed["log"]["why"])
+
+
+class ScoredWeights(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.model = Path(tmp.name)
+        (self.model / "config.json").write_text("{}")
+
+    def test_vllm_model_redirect_withholds_the_scored_checkpoint(self):
+        helpers.write_safetensors(self.model / "model.safetensors", "w")
+        key = "VLLM_MODEL_REDIRECT_PATH"
+        for adapter, shell, option, withheld in (
+            ("vllm", "", "", False),
+            ("vllm", "/redirect.json", "", True),
+            ("vllm", "", "/redirect.json", True),
+            ("reference", "/redirect.json", "", False),
+        ):
+            with self.subTest(adapter=adapter, shell=shell, option=option), mock.patch.dict(os.environ, {key: shell}):
+                spec = LaunchSpec(adapter, engine_kwargs={"model": str(self.model)}, env={key: option})
+                writer = SimpleNamespace(provenance={})
+                runner.pin_scored_weights(spec, None, writer)
+                if withheld:
+                    self.assertIsNone(writer.provenance["scored_checkpoint"])
+                    self.assertIn(key, writer.provenance["scored_checkpoint_why"])
+                else:
+                    self.assertTrue(writer.provenance["scored_checkpoint"].startswith("sha256:"))
+                    self.assertIsNone(writer.provenance["scored_checkpoint_why"])
+
+    def test_vllm_modelscope_redirect_only_affects_hub_ids(self):
+        key = "VLLM_USE_MODELSCOPE"
+        revision = "a" * 40
+        for model in ("org/model", str(self.model)):
+            for shell, option, enabled in (
+                ("", "0", False),
+                ("false", "", False),
+                ("", "1", True),
+                (" True ", "", True),
+                ("0", "1", True),
+                ("1", "0", False),
+            ):
+                remote = model == "org/model"
+                identity = f"hub:{model}@{revision}" if remote else "sha256:" + "a" * 64
+                spec = LaunchSpec("vllm", engine_kwargs={"model": model}, env={key: option})
+                writer = SimpleNamespace(provenance={})
+                with (
+                    self.subTest(model=model, shell=shell, option=option),
+                    mock.patch.dict(os.environ, {key: shell}),
+                    mock.patch.object(runner, "scored_checkpoint", return_value=(identity, None)) as score,
+                ):
+                    pinned = runner.pin_scored_weights(spec, revision, writer)
+                    if remote:
+                        self.assertEqual(pinned.engine_kwargs["revision"], revision)
+                    if remote and enabled:
+                        score.assert_not_called()
+                        self.assertIsNone(writer.provenance["scored_checkpoint"])
+                        self.assertIn(key, writer.provenance["scored_checkpoint_why"])
+                    else:
+                        score.assert_called_once()
+                        self.assertEqual(writer.provenance["scored_checkpoint"], identity)
+
+    def test_pt_loader_cannot_attest_to_unselected_safetensors(self):
+        (self.model / "model.safetensors").write_bytes(b"reference")
+        (self.model / "model.pt").write_bytes(b"engine")
+        spec = LaunchSpec("vllm", engine_kwargs={"model": str(self.model), "load_format": "pt"})
+        writer = SimpleNamespace(provenance={})
+        runner.pin_scored_weights(spec, None, writer)
+        self.assertIsNone(writer.provenance.get("scored_checkpoint"))
+
+    def test_unverified_hub_loaders_keep_the_revision_pin_and_a_reason(self):
+        revision = "a" * 40
+        for engine, options, reason in (
+            ("vllm", {"load_format": "pt"}, "pt"),
+            ("vllm", {"model_weights": "s3://bucket/other"}, "model_weights"),
+            ("vllm", {"future_loader_option": False}, "future_loader_option"),
+            ("vllm", {"load_format": "fastsafetensors"}, "fastsafetensors"),
+            ("vllm", {"load_format": "npcache"}, "npcache"),
+            ("vllm", {"load_format": "transformers"}, "transformers"),
+            ("vllm", {"hf_overrides": {"model_type": "custom"}}, "hf_overrides"),
+            ("vllm", {"hf_config_path": "/alternate"}, "hf_config_path"),
+            ("vllm", {"config_format": "mistral"}, "config_format"),
+            ("vllm", {"code_revision": "another"}, "code_revision"),
+            ("vllm", {"hf_overrides": {}}, "hf_overrides"),
+            ("sglang", {}, "sglang"),
+        ):
+            with self.subTest(engine=engine, options=options):
+                spec = LaunchSpec(engine, engine_kwargs={"model": "org/example", "revision": "main", **options})
+                writer = SimpleNamespace(provenance={})
+                pinned = runner.pin_scored_weights(spec, revision, writer, self.model)
+                self.assertEqual(pinned.engine_kwargs, {**spec.engine_kwargs, "revision": revision})
+                self.assertIsNone(writer.provenance["scored_checkpoint"])
+                self.assertIn(reason, writer.provenance["scored_checkpoint_why"])
+
+    def test_hub_requires_the_complete_pinned_tree_under_hf_home(self):
+        revision = "a" * 40
+        repo = "org/example"
+        store = self.model / "hub" / "models--org--example"
+        (store / "refs").mkdir(parents=True)
+        (store / "refs/main").write_text(revision)
+        root = store / "snapshots" / revision
+        root.mkdir(parents=True)
+        (root / "config.json").write_text("{}")
+        (root / "model.safetensors").write_bytes(b"weights")
+        (root / "docs").mkdir()
+        (root / "docs/readme.md").write_text("help")
+
+        def check(why=None):
+            weights, _ = runner.serve.weights_revision(repo, None, str(self.model))
+            self.assertEqual(weights, revision)
+            for engine, options in (("reference", {}), ("vllm", {}), ("vllm", {"load_format": "safetensors"})):
+                with self.subTest(engine=engine, options=options, why=why):
+                    spec = LaunchSpec(engine, engine_kwargs={"model": repo, **options})
+                    writer = SimpleNamespace(provenance={})
+                    pinned = runner.pin_scored_weights(spec, weights, writer, self.model)
+                    self.assertEqual(pinned.engine_kwargs["revision"], revision)
+                    if why:
+                        self.assertIsNone(writer.provenance["scored_checkpoint"])
+                        self.assertIn(why, writer.provenance["scored_checkpoint_why"])
+                    else:
+                        self.assertEqual(writer.provenance["scored_checkpoint"], f"hub:{repo}@{revision}")
+                        self.assertIsNone(writer.provenance["scored_checkpoint_why"])
+
+        check("tree")
+        if not hasattr(huggingface_hub, "get_cached_repo_tree"):
+            self.skipTest("this Hub client cannot verify a complete snapshot")
+        (store / "trees").mkdir()
+
+        for malformed in (
+            [],
+            {"files": []},
+            {"format_version": 1, "files": {"config.json": []}},
+            {"format_version": 1, "files": {"config.json": {"size": 2, "blob_id": "b" * 40, "xet_hash": 7}}},
+        ):
+            (store / "trees" / f"{revision}.json").write_text(json.dumps(malformed))
+            check("tree")
+
+        def write_tree():
+            tree = {
+                p.relative_to(root).as_posix(): {"blob_id": "b" * 40, "size": p.stat().st_size}
+                for p in root.rglob("*")
+                if p.is_file()
+            }
+            (store / "trees" / f"{revision}.json").write_text(json.dumps({"format_version": 1, "files": tree}))
+
+        write_tree()
+        check()
+        with mock.patch.object(huggingface_hub, "get_cached_repo_tree", side_effect=TypeError("client signature")):
+            with self.assertRaisesRegex(TypeError, "client signature"):
+                spec = LaunchSpec("reference", engine_kwargs={"model": repo})
+                runner.pin_scored_weights(spec, revision, SimpleNamespace(provenance={}), self.model)
+        (root / "docs/readme.md").unlink()
+        check("incomplete")
+        (root / "docs/readme.md").write_text("truncated")
+        check("incomplete")
+        (root / "docs/readme.md").write_text("help")
+        (root / "new.safetensors").touch()
+        check("tree")
+        with mock.patch.object(huggingface_hub, "get_cached_repo_tree", None):
+            check("installed Hub client")
+
+        for revision, adapter in (("b" * 40, False), ("c" * 40, True)):
+            (store / "refs/main").write_text(revision)
+            root = store / "snapshots" / revision
+            root.mkdir()
+            (root / "config.json").write_text("{}")
+            (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "part.safetensors"}}))
+            helpers.write_safetensors(root / "part.safetensors", "w")
+            if adapter:
+                (root / "adapter_config.json").write_text("{}")
+            write_tree()
+            check("adapter_config.json" if adapter else None)
 
 
 class MatrixEnv(unittest.TestCase):

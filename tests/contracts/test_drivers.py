@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import gc
+import hashlib
 import io
 import json
 import os
@@ -22,7 +23,7 @@ import numpy as np
 from quettabench import cli, compare
 from quettabench.config import loader
 from quettabench.config.schema import ModeCfg
-from quettabench.engines import drivers, launcher, quettaserve, vllm as vllm_adapter
+from quettabench.engines import checkpoint, drivers, launcher, quettaserve, vllm as vllm_adapter
 from quettabench.engines.base import LaunchSpec
 from quettabench.engines.drivers import (
     BenchDriver,
@@ -39,7 +40,7 @@ from quettabench.metrics.summary import RequestResult, annotate_request_observab
 from quettabench.modes import serve
 from quettabench.workloads.base import Request
 from tests.contracts import helpers
-from tests.golden._harness import FIXTURES, REPO, compare_path, fresh_import, grid_argv, run_grid_cli
+from tests.golden._harness import DENSE_CONFIG, FIXTURES, REPO, compare_path, fresh_import, grid_argv, run_grid_cli
 
 
 class _Resp:
@@ -1067,6 +1068,198 @@ class CellLoop(unittest.TestCase):
         self.assertFalse(alive(pid))
 
 
+class LocalCheckpoint(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.model = Path(tmp.name)
+        (self.model / "config.json").write_text("{}")
+
+    def score(self, layers=None):
+        return checkpoint.scored_checkpoint(self.model, layers)
+
+    def test_config_must_describe_a_builtin_checkpoint(self):
+        (self.model / "model.safetensors").write_bytes(b"w")
+        for key, value in (
+            ("transformers_weights", "other.safetensors"),
+            ("configuration_files", ["config.5.json"]),
+            ("configuration_files", []),
+            ("auto_map", {"AutoConfig": "custom.Config"}),
+        ):
+            with self.subTest(key=key, value=value):
+                (self.model / "config.json").write_text(json.dumps({key: value}))
+                identity, why = self.score()
+                self.assertIsNone(identity)
+                self.assertIn(key, why)
+        (self.model / "config.json").write_text(json.dumps({"text_config": {"auto_map": {"AutoConfig": "custom.C"}}}))
+        self.assertIn("auto_map", self.score()[1])
+        (self.model / "config.json").write_text('{"transformers_weights": null}')
+        self.assertIsNotNone(self.score()[0])
+
+    def test_flat_or_indexed_weights_exclude_every_alternative(self):
+        flat = self.model / "model.safetensors"
+        flat.write_bytes(b"canonical")
+        for name in (
+            "other.safetensors",
+            "adapter_config.json",
+            "model.pt",
+            "training_args.bin",
+            "consolidated.00.pth",
+            "extra.gguf",
+            "params.json",
+        ):
+            with self.subTest(name=name):
+                extra = self.model / name
+                extra.touch()
+                identity, why = self.score()
+                self.assertIsNone(identity)
+                self.assertIn(name, why)
+                extra.unlink()
+        flat.unlink()
+        (self.model / "pytorch_model.bin").touch()
+        self.assertIsNone(self.score()[0])
+
+    def test_index_is_exact_and_distributed_names_are_always_withheld(self):
+        index = self.model / "model.safetensors.index.json"
+        one = self.model / "one.safetensors"
+        helpers.write_safetensors(one, "w")
+        for shard in ("shard-00000-model-00001-of-00001.safetensors", "consolidated.safetensors"):
+            with self.subTest(shard=shard):
+                extra = self.model / shard
+                extra.write_bytes(b"different")
+                for names in ((one.name,), (one.name, shard)):
+                    index.write_text(json.dumps({"weight_map": dict(enumerate(names))}))
+                    identity, why = self.score()
+                    self.assertIsNone(identity)
+                    self.assertIn(shard, why)
+                extra.unlink()
+        index.write_text(json.dumps({"weight_map": {"w": "one.safetensors"}}))
+        self.assertIsNotNone(self.score()[0])
+        other = self.model / "unlisted.safetensors"
+        other.touch()
+        self.assertIsNone(self.score()[0])
+        other.unlink()
+        (self.model / "model.safetensors").touch()
+        self.assertIsNone(self.score()[0])
+        index.write_text(json.dumps({"weight_map": {"a": "one.safetensors", "b": "model.safetensors"}}))
+        self.assertIsNone(self.score()[0])
+
+    def test_index_names_every_tensor_in_its_actual_shard(self):
+        first, second = (self.model / name for name in ("w-10.safetensors", "w-2.safetensors"))
+        mapping = {"model.layers.0.w": first.name, "model.layers.1.v": second.name}
+        (self.model / checkpoint.INDEX).write_text(json.dumps({"weight_map": mapping}))
+        helpers.write_safetensors(first, "model.layers.0.w")
+        helpers.write_safetensors(second, "model.layers.1.v")
+        self.assertIsNotNone(self.score()[0])
+        for names in (("model.layers.1.v", "model.layers.0.w"), (), ("unlisted",)):
+            with self.subTest(names=names):
+                helpers.write_safetensors(second, *names)
+                identity, why = self.score(layers=1)
+                self.assertIsNone(identity)
+                self.assertIn(second.name, why)
+                self.assertIn("tensor", why)
+        for raw in (
+            b"bad",
+            (2**63).to_bytes(8, "little"),
+            (12).to_bytes(8, "little") + b"{}",
+            (2).to_bytes(8, "little") + b"[]",
+        ):
+            with self.subTest(raw=raw):
+                second.write_bytes(raw)
+                self.assertIsNone(self.score()[0])
+
+    def test_local_download_metadata_preserves_the_canonical_identity(self):
+        helpers.write_safetensors(self.model / checkpoint.FLAT, "w")
+        identity, why = self.score()
+        self.assertIsNotNone(identity)
+        self.assertIsNone(why)
+        for name in (
+            ".cache/huggingface/.gitignore",
+            ".cache/huggingface/CACHEDIR.TAG",
+            ".cache/huggingface/download/model.safetensors.metadata",
+            ".cache/huggingface/download/model.safetensors.lock",
+            ".git/refs/heads/main",
+            "model.card/figures/performance.png",
+        ):
+            path = self.model / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        self.assertEqual(self.score(), (identity, None))
+        for suffix in ("safetensors", "bin", "pt", "pth", "gguf"):
+            with self.subTest(suffix=suffix):
+                weight = self.model / ".cache" / "huggingface" / f"other.{suffix}"
+                weight.touch()
+                found, reason = self.score()
+                self.assertIsNone(found)
+                self.assertIn(str(weight.relative_to(self.model)), reason)
+                weight.unlink()
+
+    def test_linked_subdirectory_is_checked_once_for_nested_weights(self):
+        helpers.write_safetensors(self.model / checkpoint.FLAT, "w")
+        with tempfile.TemporaryDirectory() as target:
+            target = Path(target)
+            (self.model / "assets").symlink_to(target, target_is_directory=True)
+            (target / "again").symlink_to(target, target_is_directory=True)
+            (target / "figure.png").touch()
+            self.assertIsNotNone(self.score()[0])
+            (target / "other.pt").touch()
+            identity, why = self.score()
+            self.assertIsNone(identity)
+            self.assertIn("assets/other.pt", why)
+
+    def test_weights_below_top_level_withhold_except_in_original(self):
+        helpers.write_safetensors(self.model / checkpoint.FLAT, "w")
+        original = self.model / "original"
+        original.mkdir()
+        helpers.write_safetensors(original / checkpoint.FLAT, "w")
+        self.assertIsNotNone(self.score()[0])
+        nested = self.model / "vision" / "transformer"
+        nested.mkdir(parents=True)
+        (nested / "README.md").touch()
+        self.assertIsNotNone(self.score()[0])
+        helpers.write_safetensors(nested / checkpoint.FLAT, "w")
+        identity, why = self.score()
+        self.assertIsNone(identity)
+        self.assertIn("vision/transformer/model.safetensors", why)
+
+    def test_flat_and_indexed_layer_cut_keep_the_existing_hashes(self):
+        config = self.model / "config.json"
+        code = self.model / "modeling_example.py"
+        code.write_text("example = 1")
+        flat = self.model / "model.safetensors"
+        helpers.write_safetensors(flat, "w")
+
+        def digest(*files):
+            h = hashlib.sha256()
+            for path in sorted(files):
+                h.update(path.name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+            return "sha256:" + h.hexdigest()
+
+        self.assertEqual(self.score(), (digest(config, code, flat), None))
+        index = self.model / "model.safetensors.index.json"
+        index.write_text(json.dumps({"weight_map": {"w": flat.name}}))
+        self.assertEqual(self.score(), (digest(config, code, flat), None))
+        flat.unlink()
+        first, second = (self.model / f"{n}.safetensors" for n in ("one", "two"))
+        helpers.write_safetensors(first, "model.layers.0.w")
+        index.write_text(json.dumps({"weight_map": {"model.layers.0.w": first.name, "model.layers.1.w": second.name}}))
+        cut = digest(config, code, index, first)
+        self.assertIsNone(self.score(layers=1)[0])
+        self.assertEqual(checkpoint.local_checkpoint(self.model, 1), cut)
+        helpers.write_safetensors(second, "model.layers.1.w")
+        self.assertEqual(self.score(layers=1), (cut, None))
+        self.assertEqual(self.score(), (digest(config, code, index, first, second), None))
+        helpers.write_safetensors(first, "model.layers.0.w", value=2)
+        self.assertNotEqual(self.score(layers=1)[0], cut)
+
+    def test_a_lineage_counts_only_for_the_bytes_it_was_written_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lineage = {"parent": "sha256:" + "a" * 64, "child": "sha256:" + "b" * 64, "layers": 13}
+            (Path(tmp) / checkpoint.LINEAGE).write_text(json.dumps(lineage))
+            self.assertEqual(checkpoint.read_lineage(tmp, lineage["child"]), lineage)
+            self.assertIsNone(checkpoint.read_lineage(tmp, lineage["parent"]))
+
+
 KWARGS = {"model": "m", "tensor_parallel_size": 2}
 CELL = {"ctx": 8, "bs": 3, "tp": 1, "step_point": 5, "phase": "fit", "attempt": 0}
 
@@ -1212,8 +1405,12 @@ class Halves(unittest.TestCase):
 
 class Recipe(unittest.TestCase):
     def test_run_run_compare_is_fidelity_and_band_pass(self):
-        sets = ["--set", "mode.grid=smoke"]
         with tempfile.TemporaryDirectory() as td:
+            model = Path(td, "weights")
+            model.mkdir()
+            (model / "config.json").write_text(json.dumps(DENSE_CONFIG))
+            (model / "model.safetensors").write_bytes(b"CPU stand-in")
+            sets = ["--set", "mode.grid=smoke", "--set", f"engine.model={model}", "--set", "engine.dtype=bfloat16"]
             for name, extra in (
                 ("ours", ["--set", "mode.return_outputs=logits"]),
                 ("ref", ["--set", "engine.name=reference"]),

@@ -138,6 +138,10 @@ class EngineAdapter(ABC):
     supports: frozenset = frozenset()
     benchmarked = True  # False: a scoring side only (reference), not an engine.
 
+    def check_scoring_loader(self, spec) -> None:
+        """Raise when the adapter cannot identify the weights selected by this launch."""
+        raise ValueError(f"{self.name} has no verified scoring loader")
+
     def refuse_unsupported(self, cfg):
         defaults = EngineCfg()
         for f in fields(EngineCfg):

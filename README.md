@@ -161,7 +161,7 @@ Agreement is two runs compared by `qbench compare`. Runs with `mode.return_outpu
 qbench run configs/runs/llama.yaml --set mode.grid=smoke --set mode.return_outputs=logits \
     --set engine.cudagraph=false --set engine.model=/w/llama --set run_name=llama-logits
 qbench run configs/runs/llama.yaml --set mode.grid=smoke --set engine.name=reference \
-    --set run_name=llama-reference
+    --set engine.model=/w/llama --set run_name=llama-reference
 qbench compare results/llama-logits results/llama-reference
 ```
 
@@ -169,7 +169,7 @@ FIDELITY passes only with zero hard disagreements (an argmax flip where the refe
 
 ### Truncated-model verification
 
-A model cut to its first N layers cannot be checked on a free-running greedy chain: bf16 rounding flips its router within a few steps. The check is teacher-forced logits against a float32 reference anchor, passing when the engine's argmax flips are no more than the reference's own at the engine's dtype (the noise floor). `engine.layers=N` cuts the reference (and sets the QuettaServe batch_bench's `<P>_LAYERS`); vLLM loads a checkpoint dir cut the same way as `engine.model`. `qbench compare <ours> <anchor> --floor <run>` prints the BAND line:
+A model cut to its first N layers cannot be checked on a free-running greedy chain: bf16 rounding flips its router within a few steps. The check is teacher-forced logits against a float32 reference anchor, passing when the engine's argmax flips are no more than the reference's own at the engine's dtype (the noise floor). `engine.layers=N` cuts the reference (and sets the QuettaServe batch_bench's `<P>_LAYERS`); vLLM loads a checkpoint dir cut the same way as `engine.model`, built by `data/truncate_checkpoint.py`, whose `qbench-lineage.json` records the parent and the cut. Kimi-K3 cuts made by that tool retain `auto_map`, so the scoring loader cannot attest those cuts. The commands below apply to canonical cuts with built-in model code. `qbench compare <ours> <anchor> --floor <run>` prints the BAND line:
 
 ```
 qbench run <run>.yaml --set mode.return_outputs=logits --set engine.model=<cut dir> --set run_name=truncated-vllm

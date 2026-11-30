@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from quettabench.config import env_map
 from quettabench.config.schema import ConfigError
 from quettabench.engines.base import (
     EngineAdapter,
@@ -227,6 +228,24 @@ class VllmAdapter(EngineAdapter):
             instrumentation=engine.instrumentation,
             timeout_s=cfg.mode.timeout,
         )
+
+    def check_scoring_loader(self, spec) -> None:
+        # In-process export overrides the shell only for nonempty engine.env entries.
+        env = {**env_map.server_env(), **{k: v for k, v in spec.env.items() if v}}
+        if env.get("VLLM_MODEL_REDIRECT_PATH"):
+            raise ValueError("VLLM_MODEL_REDIRECT_PATH can redirect the vLLM scoring checkpoint")
+        if (
+            env.get("VLLM_USE_MODELSCOPE", "").strip().lower() in ("1", "true")
+            and not Path(spec.engine_kwargs["model"]).is_dir()
+        ):
+            raise ValueError("VLLM_USE_MODELSCOPE can redirect the vLLM scoring checkpoint")
+        # The table owns the launch settings. Of the extras, only the served name and the checked format are supported.
+        unknown = spec.engine_kwargs.keys() - TABLE_FLAGS - KWARGS.keys() - {"served_model_name", "load_format"}
+        if unknown:
+            raise ValueError(f"unverified vLLM scoring option: {', '.join(sorted(unknown))}")
+        loader = spec.engine_kwargs.get("load_format", "auto")
+        if loader not in ("auto", "safetensors"):
+            raise ValueError(f"vLLM load_format={loader!r} has no verified checkpoint selection")
 
     def needs_server(self, cfg):
         """A grid run with mode.return_outputs builds vllm.LLM itself."""
