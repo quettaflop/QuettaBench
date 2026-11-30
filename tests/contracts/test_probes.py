@@ -765,6 +765,58 @@ def test_reparallel_records_each_row_as_it_is_measured_so_a_crash_keeps_them():
     assert rows[0].value["bytes_inter_per_gpu"] == "0"
 
 
+def test_kv_transfer_hands_each_row_to_rank_0_as_it_is_measured_so_a_crash_keeps_them():
+    cells = ["--kv-heads-per-rank", "1", "--layouts", "contig", "--tokens", "16", "1024", "4096", "--iters", "1"]
+    layers = 94
+    # Rank 1 measures and hands over each row in cell order.
+    probe, dist = import_torchrun_probe("kv_transfer", "profiling")
+    handed: list = []
+
+    def as_rank_1(objs, src=0, **kw):
+        if src == 0:
+            objs[0] = ("meta", [4096] * layers, 0)
+        else:
+            handed.append(objs[0])
+
+    dist.broadcast_object_list.side_effect = as_rank_1
+    nixl = {"nixl": mock.MagicMock(), "nixl._api": mock.MagicMock()}
+    with (
+        mock.patch.dict(sys.modules, nixl),
+        recorded_rows(probe, rank=1) as rank_1_rows,
+        mock.patch.object(probe.signal, "signal"),
+    ):
+        probe.main(["--gpu-label", "H100", *cells])
+    assert rank_1_rows == []
+    assert [(r["layout"], r["tokens"], r["n_descs"]) for r in handed] == [
+        ("contig", 16, layers),
+        ("contig", 1024, 64 * layers),
+        ("contig", 4096, 256 * layers),
+    ]
+    # Rank 0 records each row it is handed, before the next cell runs.
+    probe, dist = import_torchrun_probe("kv_transfer", "profiling")
+    sent = iter([handed[0], handed[1], KeyboardInterrupt])
+
+    def as_rank_0(objs, src=0, **kw):
+        if src == 1:
+            row = next(sent)
+            if row is KeyboardInterrupt:
+                raise KeyboardInterrupt
+            objs[0] = row
+
+    dist.broadcast_object_list.side_effect = as_rank_0
+    with (
+        mock.patch.dict(sys.modules, nixl),
+        recorded_rows(probe, rank=0) as rows,
+        mock.patch.object(probe.signal, "signal"),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        probe.main(["--gpu-label", "H100", *cells])
+    assert [(r.table, r.key["tokens"]) for r in rows] == [
+        ("kv_transfer/H100_nixl.csv", 16),
+        ("kv_transfer/H100_nixl.csv", 1024),
+    ]
+
+
 def test_moe_records_each_point_as_it_is_timed_so_a_crash_keeps_them():
     moe = import_without_torch("moe")
     argv = ["--gpu-label", "H100", "--geometries", "qwen3-30b-a3b", "--tp", "1", "--tokens", "1,2,4"]

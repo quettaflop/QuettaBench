@@ -80,9 +80,13 @@ KV_ROWS = [
 ]
 
 
+KV_SENT = iter(KV_ROWS)
+
+
 def broadcast_object_list(objs, src=0, **kw):
+    """Rank 1 hands rank 0 its rows: one per cell as measured, or all at once at the end in the base tree."""
     if src == 1:
-        objs[0] = [dict(r) for r in KV_ROWS]
+        objs[0] = dict(next(KV_SENT)) if objs[0] is None else [dict(r) for r in KV_ROWS]
 
 
 dist.broadcast_object_list.side_effect = broadcast_object_list
@@ -204,7 +208,8 @@ BATCHES = [
         ("collective", ["--hidden", "4096", "--layers", "32", "--ops", "all_reduce,all_gather"]),
         ("vllm_allreduce", []),
         ("reparallel", ["--switches", "2:1", "4:8", "--weights-gb", "1", "3"]),
-        ("kv_transfer", []),
+        # The cells of KV_ROWS, in the order the probe measures them.
+        ("kv_transfer", ["--kv-heads-per-rank", "2", "1", "--layouts", "runs8", "contig", "--tokens", "16", "1024"]),
     ],
     [
         ("gemm", ["--graph", *PAIRS]),
