@@ -163,7 +163,7 @@ def test_a_killed_probe_run_leaves_its_tables_out(tmp_path: Path) -> None:
 def test_a_second_run_into_one_dir_is_refused(tmp_path: Path) -> None:
     out = tmp_path / "h100" / "raw.jsonl.gz"
     with mock.patch.object(sys, "argv", ["probe", "--out-raw", str(out)]):
-        run_recorded(lambda argv: None, "serving_decode_grid", file_flag="--out-raw")
+        run_recorded(lambda argv: out.write_text("{}\n"), "serving_decode_grid", file_flag="--out-raw")
         first = (out.parent / "run.json").read_text()
         main = mock.Mock()
         with pytest.raises(SystemExit, match="already exists"):
@@ -1135,12 +1135,18 @@ def test_no_tables_found_writes_no_manifest(tmp_path: Path) -> None:
     assert not dest.exists()
 
 
-def test_a_run_that_measured_no_rows_writes_no_table(tmp_path: Path) -> None:
+def test_a_run_that_measured_no_rows_for_a_table_writes_no_table(tmp_path: Path) -> None:
+    # The later run ends ok on a row in another table; its empty gemm table neither resets nor replaces the first's.
     results, dest = tmp_path / "results", tmp_path / "out"
     probe_run(results, "gemm", {GEMM: GEMM_ROW}, 0)
-    probe_run(results, "gemm", {GEMM: "M,N,K,us\r\n"}, 1)
+    probe_run(results, "gemm", {GEMM: "M,N,K,us\r\n", "graph/gemm/H100_fp8.csv": "M,N,K,us\r\n2,2,2,7\r\n"}, 1)
+    later = results / "probes" / "H100" / "gemm" / run_id(T0 + timedelta(seconds=1)) / "run.json"
+    assert json.loads(later.read_text())["run_status"]["status"] == "ok"
     export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert tree(dest / "kernel_data") == {"graph/gemm/H100.csv": "M,N,K,us\n1,1,1,5\n"}
+    assert tree(dest / "kernel_data") == {
+        "graph/gemm/H100.csv": "M,N,K,us\n1,1,1,5\n",
+        "graph/gemm/H100_fp8.csv": "M,N,K,us\n2,2,2,7\n",
+    }
 
 
 def test_unparsable_probe_args_stop_the_export_naming_the_run(tmp_path: Path) -> None:

@@ -24,6 +24,7 @@ from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCf
 from quettabench.engines import launcher
 from quettabench.engines.base import LaunchSpec
 from quettabench.metrics.results import RunStopped
+from quettabench.probes.base import ProbeRow, emit
 from quettabench.workloads.sessions import TrajectorySessionTrace
 from tests.contracts import helpers
 from tests.golden._harness import REPO
@@ -853,6 +854,13 @@ class NsysWindowRun(unittest.TestCase):
         shared.stop.assert_not_called()
 
 
+def measuring_probe():
+    """A probe module whose main records one row, as every probe run that measured something does."""
+    probe = mock.Mock()
+    probe.main.side_effect = lambda argv: emit(ProbeRow("fake", "fake/A100.csv", {"n": 1}, {"us": 2.0}, "eager"))
+    return probe
+
+
 class ProbeMode(unittest.TestCase):
     def setUp(self):
         patch = mock.patch.dict(os.environ, {}, clear=True)
@@ -869,6 +877,7 @@ class ProbeMode(unittest.TestCase):
             if "--bad" in argv:
                 raise SystemExit("fake: unrecognized arguments: --bad")
             printed.append(sys.stdout.getvalue())
+            emit(ProbeRow("fake", "fake/A100.csv", {"n": 1}, {"us": 2.0}, "eager"))
 
         probe = mock.Mock()
         probe.main.side_effect = main
@@ -887,7 +896,7 @@ class ProbeMode(unittest.TestCase):
 
     def test_probe_gets_its_flags_and_the_run_dir(self):
         run = {"mode": {"mode": "probe", "probe": "fake", "probe_args": "--gpu-label A100 --wide"}}
-        probe = mock.Mock()
+        probe = measuring_probe()
         with (
             scratch_configs("gemm-a100", run) as (path, td),
             mock.patch.dict(sys.modules, {"quettabench.probes.fake": probe}),
@@ -899,12 +908,25 @@ class ProbeMode(unittest.TestCase):
         probe.main.assert_called_once_with(argv)
         self.assertEqual(doc["summary"], {"probe": "fake", "argv": argv})
 
+    def test_a_probe_run_that_records_nothing_fails(self):
+        run = {"mode": {"mode": "probe", "probe": "fake", "probe_args": "--gpu-label A100"}}
+        with (
+            scratch_configs("p", run) as (path, td),
+            mock.patch.dict(sys.modules, {"quettabench.probes.fake": mock.Mock()}),
+        ):
+            out, exit_msg = qbench("run", str(path), "--allow-unverified", "--results-dir", str(td / "results"))
+            status = json.loads((td / "results" / "p" / "run.json").read_text())["run_status"]
+        self.assertEqual(exit_msg, "1")
+        why = "fake: the run recorded no rows and wrote no output of its own, so it measured nothing"
+        self.assertIn(f"FAILED p (failed): {why}", out)
+        self.assertEqual(status, {"status": "failed", "reason": why})
+
     def test_probe_runs_on_the_runs_gpus(self):
         seen = []
 
         def import_probe(name):
             seen.append(os.environ.get("CUDA_VISIBLE_DEVICES"))
-            return mock.Mock()
+            return measuring_probe()
 
         for hardware, idle, gpus in (({"visible_devices": "2,3"}, None, "2,3"), ({}, "5", "5")):
             run = {"mode": {"mode": "probe", "probe": "fake"}, "hardware": hardware}
@@ -936,7 +958,7 @@ class ProbeMode(unittest.TestCase):
         )
         with (
             scratch_configs("p", run) as (path, td),
-            mock.patch.dict(sys.modules, {"quettabench.probes.fake": mock.Mock()}),
+            mock.patch.dict(sys.modules, {"quettabench.probes.fake": measuring_probe()}),
         ):
             out = td / "results" / "p"
             (out / "gemm").mkdir(parents=True)
@@ -954,7 +976,7 @@ class ProbeMode(unittest.TestCase):
             prof = profiler.profile(out, ["cost"], gpu_cost_hr=1.0)
         self.assertIn("already holds a run; pass --overwrite", refused)
         self.assertIsNone(exit_msg)
-        self.assertEqual(left, ["requests.jsonl", "run.json"])
+        self.assertEqual(left, ["requests.jsonl", "rows.jsonl", "run.json"])
         self.assertEqual(rows, "")
         self.assertEqual(doc["summary"]["probe"], "fake")
         self.assertNotIn("metrics", prof)

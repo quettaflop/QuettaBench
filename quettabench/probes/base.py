@@ -135,8 +135,21 @@ def record_dir(name: str, argv: list[str], file_flag: str | None = None) -> Path
     return out_root(known, name)
 
 
+# The files a probe run's writer makes itself.
+RUN_RECORD = ("run.json", "requests.jsonl")
+
+
+def nothing_measured(name: str, run_dir: Path) -> str | None:
+    """Why a probe run cannot end ok: it left neither rows nor a file of its own (moe --routing's dump, a serving
+    probe's output) in its run dir. None when it measured something."""
+    if all(p.name in RUN_RECORD for p in Path(run_dir).iterdir()):
+        return f"{name}: the run recorded no rows and wrote no output of its own, so it measured nothing"
+    return None
+
+
 def run_recorded(main, name: str, file_flag: str | None = None, now: datetime | None = None) -> None:
-    """An exception marks the run failed (aborted on Ctrl-C) and is re-raised."""
+    """An exception marks the run failed (aborted on Ctrl-C) and is re-raised, as does a run that measured
+    nothing."""
     global _WRITER
     now = now or datetime.now(timezone.utc)
     argv = sys.argv[1:] if file_flag else ["--run-id", run_id(now), *sys.argv[1:]]
@@ -160,6 +173,8 @@ def run_recorded(main, name: str, file_flag: str | None = None, now: datetime | 
     _WRITER = writer
     try:
         primary = main(argv)
+        if run_dir is not None and primary is not False and (why := nothing_measured(name, run_dir)):
+            raise SystemExit(why)
     except BaseException as e:
         status, reason = exit_status(e)
         raise

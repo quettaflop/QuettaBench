@@ -381,6 +381,8 @@ def run_probe(cfg, out):
             except SystemExit as e:
                 if e.code not in (None, 0):
                     writer.stop(None, "failed", f"{cfg.mode.probe} exited: {e}", 1)
+        if why := probes_base.nothing_measured(cfg.mode.probe, out):
+            writer.stop(None, "failed", why, 1)
     except BaseException as e:
         writer.fail(e)
         raise

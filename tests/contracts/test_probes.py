@@ -56,6 +56,11 @@ def recorded(argv, main, name="gemm", **kw):
         return raised, doc, [str(p.relative_to(td)) for p in found]
 
 
+def measures(argv):
+    """A probe main that records one row."""
+    emit(ProbeRow("gemm", "gemm/H100.csv", {"M": 1, "N": 2, "K": 3}, {"latency_us": 4.5}, "eager"))
+
+
 class DecodeGridCells(unittest.TestCase):
     def test_cells_that_match_no_lattice_cell_are_refused_before_the_launch(self):
         from quettabench.probes import serving_decode_grid
@@ -117,7 +122,7 @@ def test_grid_counts_long_choice():
 class RunRecorded(unittest.TestCase):
     def test_ok_run_records_probe_and_argv(self):
         argv = ["--gpu-label", "H100", "--out", "<TD>", "--wide"]
-        raised, doc, files = recorded(argv, lambda argv: None)
+        raised, doc, files = recorded(argv, measures)
         self.assertIsNone(raised)
         self.assertEqual(files, [f"gemm/{RUN}/run.json"])
         self.assertEqual(doc["run_status"], {"status": "ok", "reason": None})
@@ -133,6 +138,28 @@ class RunRecorded(unittest.TestCase):
         _, doc, _ = recorded(argv, lambda argv: None)
         self.assertNotIn("sk-live", json.dumps(doc))
         self.assertEqual(doc["summary"]["argv"][-3:], ["--api-key", "REDACTED", "--hf-token=REDACTED"])
+
+    def test_a_run_that_records_nothing_fails_unless_it_wrote_a_file_of_its_own(self):
+        raised, doc, _ = recorded(["--gpu-label", "H100", "--out", "<TD>"], lambda argv: None)
+        self.assertIsInstance(raised, SystemExit)
+        self.assertEqual(
+            doc["run_status"],
+            {
+                "status": "failed",
+                "reason": "SystemExit: gemm: the run recorded no rows and wrote no output of its own, so it measured "
+                "nothing",
+            },
+        )
+
+        def dump(argv):
+            # moe --routing writes a safetensors dump, not rows, into its run dir.
+            ap = argparse.ArgumentParser()
+            probes_base.add_output_args(ap)
+            (out_root(ap.parse_args(argv), "moe_routing") / "layer3.safetensors").write_bytes(b"x")
+
+        raised, doc, _ = recorded(["--gpu-label", "H100", "--out", "<TD>"], dump, name="moe_routing")
+        self.assertIsNone(raised)
+        self.assertEqual(doc["run_status"], {"status": "ok", "reason": None})
 
     def test_failure_is_recorded_and_raised(self):
         def boom(argv):
@@ -224,7 +251,7 @@ class RunRecorded(unittest.TestCase):
             for i, fails in enumerate((False, True)):
                 with mock.patch.object(sys, "argv", argv), contextlib.suppress(RuntimeError):
                     run_recorded(
-                        mock.Mock(side_effect=RuntimeError("x") if fails else None),
+                        mock.Mock(side_effect=RuntimeError("x") if fails else measures),
                         "gemm",
                         now=NOW + timedelta(seconds=i),
                     )
@@ -302,7 +329,7 @@ def test_probe_main_takes_argv_and_run_mode_decides(name):
     assert len(fn.args.defaults) == 1 and fn.args.defaults[0].value is None, name
     source = (PROBES / f"{name}.py").read_text()
     with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ):
-        fake = mock.Mock()
+        fake = mock.Mock(main=mock.Mock(side_effect=measures))
         with mock.patch.dict(sys.modules, {f"quettabench.probes.{name}": fake}):
             if "init_process_group" in source or "init_distributed_environment" in source:
                 with pytest.raises(ConfigError, match="torchrun"):
