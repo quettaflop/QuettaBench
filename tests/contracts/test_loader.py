@@ -404,12 +404,19 @@ class LoaderRules(unittest.TestCase):
         self.assertEqual(configs[0].origins["engine.tp"], "run")
 
     def test_matrix_points_with_one_run_name_are_refused(self):
-        for matrix in (
-            {"engine.tp": [1, 1]},
-            {"engine.port": [1], "mode.load": ["closed"], "hardware.world": [8, "8"]},
+        with self.assertRaisesRegex(ConfigError, "points share run_name"):
+            self.load({"matrix": {"engine.tp": [1, 1]}})
+        with self.assertRaisesRegex(ConfigError, "hardware.world must be a number, got '8'"):
+            self.load({"matrix": {"engine.port": [1], "mode.load": ["closed"], "hardware.world": [8, "8"]}})
+
+    def test_a_value_of_the_wrong_type_is_refused_at_load(self):
+        for item, message in (
+            ("mode.duration_s=1e3", "mode.duration_s must be a number, got '1e3'"),
+            ("engine.prefix_caching=disabled", "engine.prefix_caching must be true or false"),
+            ("engine.tp=two", "engine.tp must be a number"),
         ):
-            with self.subTest(matrix), self.assertRaisesRegex(ConfigError, "points share run_name"):
-                self.load({"matrix": matrix})
+            with self.subTest(item), self.assertRaisesRegex(ConfigError, message):
+                self.one({}, [item])
 
     def test_one_engine_flag_is_set_inside_its_extra_block(self):
         run = {"engine": {"extra": {"vllm": {"language_model_only": True, "max_num_seqs": 8}}}}

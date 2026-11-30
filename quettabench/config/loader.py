@@ -4,6 +4,7 @@ import itertools
 import re
 import shutil
 import subprocess
+import typing
 from pathlib import Path
 
 import yaml
@@ -60,7 +61,7 @@ UNSET_OK = ("engine.max_running", "engine.prefill_chunk_tokens", "engine.graph_m
 # At most 200 chars (clear_run_dir's sibling name must fit in 255), no trailing '.'.
 RUN_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9_-])?")
 RESERVED_RUN_NAMES = ("probes", "compare", "baselines")
-# None is no bound.
+# Inclusive (low, high) bounds, None for none; a third value True excludes the low bound itself.
 RANGES = {
     "mode.concurrency": (1, None),
     "engine.max_running": (1, None),
@@ -297,6 +298,16 @@ def _validate(values, origins, allow_unverified, where):
     for path, allowed in CHOICES.items():
         if values[path] not in allowed:
             raise ConfigError(f"{where}: unknown {path.rsplit('.', 1)[-1]} {values[path]!r}; use {_one_of(allowed)}")
+    for path, hint in ((f"{s}.{n}", t) for s, cls in SECTIONS.items() for n, t in typing.get_type_hints(cls).items()):
+        value = values.get(path)
+        # An optional field's annotation is `float | None`: its kind is the scalar type beside None.
+        kinds = [t for t in (bool, int, float) if t is hint or t in typing.get_args(hint)]
+        if value is None or not kinds:
+            continue
+        # yaml reads `1e3` and quoted numbers as strings, and any non-empty string is true.
+        if isinstance(value, bool) != (kinds[0] is bool) or not isinstance(value, (int, float)):
+            kind = "true or false" if kinds[0] is bool else "a number"
+            raise ConfigError(f"{where}: {path} must be {kind}, got {value!r}")
     for path, (low, high) in RANGES.items():
         if values[path] is None and path in UNSET_OK:
             continue
