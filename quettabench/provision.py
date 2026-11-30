@@ -1,6 +1,7 @@
 """Idempotent GPU-box provisioning; unresolved items print `MISSING: <what>`, exit 1."""
 
 import argparse
+import json
 import os
 import shlex
 import shutil
@@ -172,17 +173,32 @@ def bench_binary(plan, name, bench, prov, qs):
             "hardware.provision.quettaserve_repo, or hardware.provision.quettaserve_dir to a "
             "QuettaServe checkout"
         )
-    plan.act(
-        ["cargo", "test", "-p", crate, "--test", test, "--release", "--no-run"], f"{name}: cargo build failed", cwd=qs
-    )
-    built = sorted(
-        (p for p in (qs / "target/release/deps").glob(f"{test}-*") if p.suffix not in (".d", ".o")),
-        key=lambda p: p.stat().st_mtime,
-    )
+    argv = [
+        "cargo",
+        "test",
+        "-p",
+        crate,
+        "--test",
+        test,
+        "--release",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    ]
+    plan.log(f"+ {shlex.join(argv)}")
+    done = subprocess.run(argv, cwd=qs, text=True, stdout=subprocess.PIPE, check=False)
+    built = None
+    for message in (json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")):
+        if message.get("reason") == "compiler-message":
+            print(message["message"].get("rendered") or "", file=sys.stderr, end="")
+        # The binary cargo says it built, never an older one left in target/.
+        elif message.get("reason") == "compiler-artifact" and message["target"]["name"] == test:
+            built = message.get("executable") or built
+    if done.returncode:
+        return plan.need(f"{name}: cargo build failed")
     if not built:
-        return plan.need(f"{name}: no {test} binary after build")
-    plan.log(f"{name}: built {built[-1]}")
-    return str(built[-1])
+        return plan.need(f"{name}: cargo built no {test} test binary")
+    plan.log(f"{name}: built {built}")
+    return built
 
 
 def run(plan, name, cfg, py, qs):
