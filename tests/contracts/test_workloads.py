@@ -40,7 +40,7 @@ from quettabench.workloads.arrival import (
     rebase_arrivals,
 )
 from quettabench.workloads.base import Request, request_digest, workload_hash
-from quettabench.workloads.grid import GridTrace, clone_ids
+from quettabench.workloads.grid import GridTrace, clone_ids, take
 from quettabench.workloads.live import (
     PROFILES,
     TOKEN_ID_HIGH,
@@ -1839,6 +1839,23 @@ class AgentxLoader(unittest.TestCase):
         self.assertEqual(len(root), 2)
         kept = trace.subagents_of(root[0].session_id)
         self.assertEqual([(s.source_agent_id, s.join_before_turn) for s in kept], [("join", None)])
+
+
+class TraceGridPrompts(unittest.TestCase):
+    def test_only_recorded_ids_fill_a_cell(self):
+        rows = [{"prompt_len": 8, "prompt_token_ids": [1, 2]}]
+        with self.assertRaisesRegex(ValueError, "at least 3 tokens"):
+            take(rows, 1, 3)
+        rows.append({"prompt_len": 4, "prompt_token_ids": [3, 4, 5, 6]})
+        self.assertEqual(take(rows, 2, 3), ([[3, 4, 5], [3, 4, 5]], True))
+
+    def test_a_trace_grid_refuses_rows_without_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "prompts.jsonl"
+            path.write_text('{"prompt_len": 3}\n')
+            self.assertEqual(RealTrace.from_jsonl(path).requests()[0].prompt_len, 3)
+            with self.assertRaisesRegex(ValueError, "recorded prompt_token_ids"):
+                RealTrace.from_jsonl(path, require_token_ids=True)
 
 
 if __name__ == "__main__":
