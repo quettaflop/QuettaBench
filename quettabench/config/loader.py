@@ -77,6 +77,7 @@ RANGES = {
     # vLLM takes a fraction in (0, 1] (config/cache.py:216).
     "engine.gpu_util": (0, 1, True),
     "engine.kv_cache_tokens": (1, None),
+    "mode.duration_s": (0, None),
     "engine.max_running": (1, None),
     "engine.prefill_chunk_tokens": (1, None),
     "engine.graph_max_batch": (1, None),
@@ -501,6 +502,14 @@ def _validate(values, origins, allow_unverified, sidecar, where):
             f"{where}: engine.max_running={running} is below mode.concurrency={values['mode.concurrency']}: the "
             "server would queue the rest and the run would time the queue; raise max_running or lower concurrency"
         )
+    if values["mode.duration_s"] and values["mode.grid"] is None:
+        if values["workload.kind"] != "sessions":
+            raise ConfigError(f"{where}: mode.duration_s replays sessions until a deadline; this source has none")
+        if values["mode.load"] != "closed" or values["workload.pacing"] != "per-session":
+            raise ConfigError(
+                f"{where}: mode.duration_s gives each agent plays until a deadline, which needs mode.load=closed and "
+                "workload.pacing=per-session"
+            )
     if values["mode.goodput_sweep"] and (
         values["mode.load"] != "open" or not (values["mode.sla_ttft_ms"] or values["mode.sla_tpot_ms"])
     ):

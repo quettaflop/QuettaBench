@@ -934,7 +934,7 @@ class Sessions(unittest.TestCase):
         def salts_and_hash():
             trace, driver = recorded_trace(5, 2), TimedDriver(last_turn=1)
             with mock.patch.object(serve, "MIN_RECYCLED_WINDOW_S", 0.0):
-                summary, _ = run(trace, driver, ModeCfg(concurrency=4, warmup=0, duration_s=0.05))
+                summary, _ = run(trace, driver, ModeCfg(concurrency=4, warmup=0, duration_s=0.15))
             tags = {m[0]["content"][:18] for m, _, _ in driver.sent if len(m) == 1}
             return tags, summary.sections["workload"]["plan_hash"], summary.sections["plays"]["salt_run"]
 
@@ -951,7 +951,7 @@ class Sessions(unittest.TestCase):
             trace, driver = recorded_trace(5, 2), TimedDriver(last_turn=1)
             with tempfile.TemporaryDirectory() as td, mock.patch.object(serve, "MIN_RECYCLED_WINDOW_S", 0.0):
                 summary, _ = run(
-                    trace, driver, ModeCfg(concurrency=4, warmup=0, duration_s=0.05), WorkloadCfg(salt_run=salt_run), td
+                    trace, driver, ModeCfg(concurrency=4, warmup=0, duration_s=0.15), WorkloadCfg(salt_run=salt_run), td
                 )
                 rows = [json.loads(line) for line in (Path(td) / "requests.jsonl").read_text().splitlines()]
             digests = {(r["session_id"], r["turn_index"]): r["planned_digest"] for r in rows}
@@ -972,7 +972,7 @@ class Sessions(unittest.TestCase):
             summary, _ = run(trace, TimedDriver(last_turn=1), mode, WorkloadCfg(seed=seed))
             return summary.sections["workload"], summary.sections["plays"]["plays"], freeze(trace).plan_hash
 
-        short, long_, other_seed = recycled(0.03), recycled(0.06), recycled(0.03, seed=1)
+        short, long_, other_seed = recycled(0.15), recycled(0.3), recycled(0.15, seed=1)
         self.assertNotEqual(short[1], long_[1])  # the deadline let a different number of plays start
         self.assertNotEqual(short[0]["expected"], long_[0]["expected"])
         self.assertEqual(short[0]["plan_hash"], long_[0]["plan_hash"])
@@ -1008,7 +1008,7 @@ class Sessions(unittest.TestCase):
                 pass
             return real(plan, key)
 
-        mode = ModeCfg(concurrency=4, warmup=0, duration_s=0.05)
+        mode = ModeCfg(concurrency=4, warmup=0, duration_s=0.15)
         with (
             tempfile.TemporaryDirectory() as td,
             mock.patch.object(plan_class, "digest", digest),
@@ -1029,7 +1029,7 @@ class Sessions(unittest.TestCase):
         trace, driver = recorded_trace(5, 2), Salts(last_turn=1)
         driver.seen = []
         source = {(r.session_id, r.turn): json.dumps(r.messages) for r in trace.requests()}
-        mode = ModeCfg(concurrency=4, warmup=0, duration_s=0.05)
+        mode = ModeCfg(concurrency=4, warmup=0, duration_s=0.15)
         summary, _ = run(trace, driver, mode, WorkloadCfg(salt="cache_salt"))
         plays = summary.sections["plays"]
         self.assertEqual(plays["salt"], "cache_salt")
@@ -1048,11 +1048,11 @@ class Sessions(unittest.TestCase):
     def test_a_recycled_replay_counts_plays_per_stratum(self):
         trace = recorded_trace(5, 2)
         trace.stratum_of = {s: "long" if s % 2 else "short" for s in range(5)}
-        summary, _ = run(trace, TimedDriver(last_turn=1), ModeCfg(concurrency=2, warmup=0, duration_s=0.05))
+        summary, _ = run(trace, TimedDriver(last_turn=1), ModeCfg(concurrency=2, warmup=0, duration_s=0.15))
         by_stratum = summary.sections["plays"]["plays_by_stratum"]
         self.assertEqual(sum(by_stratum.values()), summary.sections["plays"]["plays"])
         self.assertEqual(set(by_stratum), {"long", "short"})
-        # 50 ms is far short of a recycled window's 300 s floor: no steady numbers, and the reason says why.
+        # 150 ms is far short of a recycled window's 300 s floor: no steady numbers, and the reason says why.
         self.assertIn("a recycled window needs at least 300 s", summary.sections["steady"]["reason"])
 
     def test_a_recycled_window_waits_for_the_last_agents_own_first_play(self):
@@ -1072,7 +1072,7 @@ class Sessions(unittest.TestCase):
     def test_the_dispatcher_tells_the_window_which_agent_played_each_session(self):
         # Per-session and recycled runs both hand steady_section a session-to-agent map covering every session,
         # with one entry per agent, so the window opens on each agent's own first play.
-        for mode in (ModeCfg(concurrency=3, warmup=0), ModeCfg(concurrency=3, warmup=0, duration_s=0.05)):
+        for mode in (ModeCfg(concurrency=3, warmup=0), ModeCfg(concurrency=3, warmup=0, duration_s=0.15)):
             with (
                 self.subTest(recycled=mode.duration_s > 0),
                 mock.patch.object(serve, "steady_section", wraps=serve.steady_section) as spy,
@@ -1082,12 +1082,6 @@ class Sessions(unittest.TestCase):
             sessions = spy.call_args.args[1]
             self.assertEqual(set(agent_of), set(sessions))
             self.assertEqual(set(agent_of.values()), {0, 1, 2})
-
-    def test_a_recycled_replay_refuses_a_trace_that_fills_replies_live(self):
-        trace = session_trace()
-        trace.live_replies = True
-        with self.assertRaisesRegex(ConfigError, "needs recorded replies"):
-            run(trace, FakeDriver(), ModeCfg(concurrency=2, warmup=0, duration_s=0.05))
 
     def test_a_recycled_replay_ends_when_no_request_succeeds_any_more(self):
         # A dead server fails each request at once and the agent draws the next play at once; eight failures in a row
@@ -1388,7 +1382,7 @@ class Sessions(unittest.TestCase):
         driver = TimedDriver(last_turn=1)
         driver.fail = lambda r: (r.session_id, r.turn) == ("2#0", 0)
         summary, out = run(
-            recorded_trace(5, 2), driver, ModeCfg(concurrency=4, warmup=0, duration_s=0.08, min_success_rate=0.5)
+            recorded_trace(5, 2), driver, ModeCfg(concurrency=4, warmup=0, duration_s=0.15, min_success_rate=0.5)
         )
         w = summary.sections["workload"]
         self.assertTrue(w["match"])
@@ -1824,6 +1818,31 @@ class ServerStall(unittest.TestCase):
         url = f"http://127.0.0.1:{server.server_port}/v1/completions"
         return HttpDriver("completions", url=url, model="m", timeout=5)
 
+    def test_a_run_that_stops_raises_its_reason_for_the_matrix_instead_of_exiting(self):
+        """The stall, the deadline and a client error each end the run through RunWriter.stop, which raises
+        RunStopped: a matrix records the point and runs the next one."""
+
+        class SlowDriver(FakeDriver):
+            async def send(self, request, **kw):
+                await asyncio.sleep(0.4)
+                return await super().send(request, **kw)
+
+        stalled = self.driver(chunks=1, gap_s=0.0, hang=True)
+        cases = (
+            (single_trace(4), stalled, ModeCfg(concurrency=2, warmup=0, stall_abort_s=0.3), "failed"),
+            (recorded_trace(5, 2), SlowDriver(), ModeCfg(concurrency=2, warmup=0, duration_s=0.2), "aborted"),
+            (single_trace(6), ClientErrors.Buggy(bad_send=1), ModeCfg(concurrency=1, warmup=0), "aborted"),
+        )
+        for trace, driver, mode, status in cases:
+            with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+                writer = RunWriter(td, config(mode))
+                with self.subTest(status=status), self.assertRaises(RunStopped) as stop:
+                    serve.run(trace, driver, mode, writer)
+                recorded = json.loads((Path(td) / "run.json").read_text())["run_status"]
+            self.assertEqual((stop.exception.status, stop.exception.code), (status, 1))
+            self.assertEqual(recorded, {"status": status, "reason": str(stop.exception)})
+            self.assertTrue(str(stop.exception).startswith("ABORT: "))
+
     def test_a_server_that_goes_quiet_ends_the_run_failed_naming_the_stall(self):
         driver = self.driver(chunks=1, gap_s=0.0, hang=True)
         mode = ModeCfg(concurrency=2, warmup=0, stall_abort_s=0.3)
@@ -1868,6 +1887,25 @@ class ServerStall(unittest.TestCase):
         self.assertIsInstance(summary, serve.Summary, out)
         self.assertNotIn("stalled", out)
         self.assertEqual([r.success for r in summary.rows], [True] * 4)
+
+
+class FirstPlaysPastTheDeadline(unittest.TestCase):
+    def test_a_recycled_run_whose_first_plays_have_not_ended_stops_at_the_deadline(self):
+        class SlowDriver(FakeDriver):
+            async def send(self, request, **kw):
+                await asyncio.sleep(0.4)
+                return await super().send(request, **kw)
+
+        mode = ModeCfg(concurrency=2, warmup=0, duration_s=0.2)
+        with tempfile.TemporaryDirectory() as td:
+            started = time.perf_counter()
+            code, out = run(recorded_trace(5, 2), SlowDriver(), mode, results_dir=td)
+            took = time.perf_counter() - started
+            status = json.loads((Path(td) / "run.json").read_text())["run_status"]
+        self.assertEqual(code, 1)
+        self.assertLess(took, 0.6)  # the 0.2 s deadline, not the 0.8 s first plays' end
+        self.assertEqual(status["status"], "aborted")
+        self.assertIn("ABORT: 2 of 2 agents had not finished a first play at the 0.2 s deadline", status["reason"])
 
 
 class ClientErrors(unittest.TestCase):

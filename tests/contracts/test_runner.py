@@ -1448,6 +1448,23 @@ class PreLaunchRefusals(unittest.TestCase):
                 ):
                     runner.check_requests(cfg, trace)
 
+    def test_a_recycled_replay_of_a_trace_that_fills_replies_live_is_refused_before_launch(self):
+        run = {
+            "model": "llama31_8b",
+            "workload": {"kind": "sessions", "source": "chat-multiturn-short", "salt_run": "x"},
+            "mode": {"duration_s": 60, "concurrency": 2, "reset_prefix_cache": True, "timeout": 10000},
+        }
+        live = mock.Mock(live_replies=True, **{"sessions.return_value": [1, 2, 3]})
+        with (
+            scratch_configs("rec", run) as (path, _),
+            mock.patch.object(runner, "session_trace", return_value=live),
+        ):
+            (cfg,) = loader.load(path, ["engine.model=/w", "allow_unverified=true"], env={})
+            with self.assertRaisesRegex(ConfigError, "fills its replies from the engine"):
+                runner.profile_trace(cfg, runner.get_profile(cfg.workload.source))
+            live.live_replies = False
+            self.assertIs(runner.profile_trace(cfg, runner.get_profile(cfg.workload.source)), live)
+
 
 class ServerChecks(unittest.TestCase):
     """What a launched server shows before and after the measured pass: a failure line in its log stops the run

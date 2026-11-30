@@ -235,6 +235,10 @@ def profile_trace(cfg, profile):
                 f"{w.source}: {loaded} sessions cannot keep {cfg.mode.concurrency} agents busy at once; "
                 "lower mode.concurrency or widen the sample"
             )
+        if cfg.mode.duration_s and trace.live_replies:
+            raise ConfigError(
+                f"{w.source}: mode.duration_s replays recorded plays; this trace fills its replies from the engine"
+            )
         return trace
     trace = single_turn_trace(profile, w.seed)
     if (

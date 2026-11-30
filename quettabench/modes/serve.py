@@ -39,6 +39,7 @@ from ..metrics.summary import (
     annotate_request_observability,
     burst_recovery,
     first_error,
+    first_plays,
     percentile,
     print_multi_turn_summary,
     print_summary,
@@ -1758,15 +1759,15 @@ class SessionDispatcher:
     async def _recycled(self):
         """Recycled replay: agents draw salted plays until the deadline. A failed turn ends its play; a run in which
         DEAD_SERVER_STREAK requests (or one per agent, if more) failed in a row ends aborted, because a dead server
-        would otherwise have every agent drawing failed plays at full speed."""
-        if self.open_loop or self.pacing.pacing != "per-session":
-            raise ConfigError("mode.duration_s needs closed-loop, per-session pacing")
-        if self.trace.live_replies:
-            raise ConfigError("mode.duration_s needs recorded replies; this trace fills its replies from the engine")
+        would otherwise have every agent drawing failed plays at full speed. A run in which an agent has not
+        finished its first play by the deadline ends aborted there: its steady window opens only after the deadline,
+        so the drain would measure nothing. Its settings are refused before launch: the loader takes closed-loop,
+        per-session pacing only, and runner.profile_trace a trace with recorded replies."""
         n, agents, self.deadline_s = len(self.sessions), self.mode.concurrency, self.mode.duration_s
         print(
             f"  Recycled replay: {n} sessions in a cycle, {agents} agents for {self.deadline_s:g} s; a play started "
-            "before the deadline runs to its end, and every play carries its own salt"
+            "before the deadline runs to its end once every agent has finished a first play, and every play carries "
+            "its own salt"
         )
         self._print_waits()
         draws, indexes = itertools.count(), itertools.count()
@@ -1791,7 +1792,16 @@ class SessionDispatcher:
                         f"succeeds any more. Last error: {self.last_error}"
                     )
 
-        await gather_cancel_on_error(*(agent(a) for a in range(agents)))
+        async def first_plays_by_the_deadline():
+            await asyncio.sleep(max(0.0, self.deadline_s - elapsed()))
+            short = agents - len(first_plays(self.session_times, agents, self.agent_of))
+            if short:
+                raise RunAborted(
+                    f"ABORT: {short} of {agents} agents had not finished a first play at the {self.deadline_s:g} s "
+                    "deadline; the steady window would open after it, so the run stops there"
+                )
+
+        await gather_cancel_on_error(*(agent(a) for a in range(agents)), first_plays_by_the_deadline())
 
     async def _interleaved(self):
         for turn in range(self.max_turns):
