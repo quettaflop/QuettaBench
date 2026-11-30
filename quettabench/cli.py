@@ -15,6 +15,7 @@ SUBCOMMANDS = {
     "xval": "quettabench.xval",
     "export": "quettabench.export.quettasim",
     "fetch": "quettabench.workloads.traces",
+    "upload": "quettabench.upload",
 }
 
 

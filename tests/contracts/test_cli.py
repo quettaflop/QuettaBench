@@ -35,7 +35,7 @@ class Subcommands(unittest.TestCase):
             [sys.executable, "-m", "quettabench.cli"], cwd=REPO, capture_output=True, text=True, check=False
         )
         self.assertEqual(proc.returncode, 2)
-        self.assertIn("{run,profile,compare,xval,export,fetch}", proc.stdout)
+        self.assertIn("{run,profile,compare,xval,export,fetch,upload}", proc.stdout)
 
 
 ROOT = Path(__file__).resolve().parents[2]

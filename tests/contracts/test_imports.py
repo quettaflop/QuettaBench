@@ -42,7 +42,7 @@ def test_qbench_and_a_local_fetch_run_without_boto3(tmp_path):
     sidecar = helpers.publish_trace(tmp_path / "store", "t", [{"prompt_len": 8, "output_length": 2}], "jsonl")
     cached = tmp_path / "cache" / "qbench" / "traces" / sidecar["sha256"]
     code = (
-        NO_S3_SDK + "from quettabench import cli; "
+        NO_S3_SDK + "from quettabench import cli, upload; "
         "assert cli.main(['fetch', 't', '--root', sys.argv[1]]) == 0; "
         "cli.main(['fetch', 't', '--root', 's3://bucket'])"
     )
@@ -53,7 +53,7 @@ def test_qbench_and_a_local_fetch_run_without_boto3(tmp_path):
     assert proc.stdout.strip() == str(cached), proc.stderr
     assert proc.returncode == 1 and "an s3:// root needs boto3; pip install -e '.[s3]'" in proc.stderr, proc.stderr
     help_proc = fresh_import(NO_S3_SDK + "from quettabench import cli; cli.main(['--help'])")
-    assert help_proc.returncode == 0 and "fetch" in help_proc.stdout, help_proc.stderr
+    assert help_proc.returncode == 0 and "upload" in help_proc.stdout, help_proc.stderr
 
 
 def test_every_module_imports_alone():

@@ -234,8 +234,11 @@ The bucket, an `s3://` trace root:
 | prefix | contents |
 |---|---|
 | `traces/` | Trace payloads and `SHA256SUMS`. A sidecar at `traces/.qbench/<file>.json` records status. A retired payload can stay at its original path. |
-| `results/` | benchmark ground truth (synthetic_distributional, trace_replay, archived) |
-| `archive/` | earlier result snapshots |
+| `runs/<gpu>/<run>/` | Completed measurements. Failed attempts go under `archive/failed/<gpu>/` and partial ones under `archive/partial/<gpu>/`, or `archive/failed-no-gpu/` and `archive/partial-no-gpu/` when the GPU was unknown (an attached server's run names none), so the point's ok rerun takes its name here. |
+
+Run `qbench upload <run dir>...` on the box with bucket credentials. The catalog name comes from run.json and includes model, precision, parallelism (including DP), engine version, workload and concurrency. Failed and partial runs keep their status and an attempt name derived from the run name and full start timestamp. A malformed run is reported by directory and the batch continues.
+
+A normal run upload first creates its manifest claim under `.qbench-uploads/` with `If-None-Match: *`. A competitor that cannot create the claim stops before writing files. The final `run.json` publishes the run. After an interruption use `qbench upload --resume <run dir>`. The claim must match the local inventory, including the SHA256 of run.json. Resume verifies existing objects against that inventory and conditionally creates missing ones. A completed publication or conflicting bytes cause a refusal.
 
 ## Known open items
 

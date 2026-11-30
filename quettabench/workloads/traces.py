@@ -2,6 +2,7 @@
 and copied once per sha256 into the local trace cache. `qbench fetch` prints that copy's path."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -283,6 +284,42 @@ class S3Bucket(TraceSource):
             raise ConfigError(f"{self.url(key)}: no such trace file") from None
         with open(dest, "wb") as f:
             shutil.copyfileobj(body, f, 1 << 20)
+
+    def sha256(self, key) -> str | None:
+        """The sha256 of an object's bytes, read through once; None when there is no such object."""
+        try:
+            body = self.call("get_object", key)["Body"]
+        except self.client_error:
+            return None
+        digest = hashlib.sha256()
+        while chunk := body.read(1 << 20):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+    def create(self, key, body) -> None:
+        """Write a new object; one that is there already, or appears meanwhile, is refused by name (If-None-Match)."""
+        try:
+            self.call("put_object", key, Body=body, IfNoneMatch="*")
+        except self.client_error:
+            raise ConfigError(f"{self.url(key)} already exists; qbench upload never overwrites") from None
+
+    def versioned(self, key) -> tuple[bytes, str] | None:
+        """An object's bytes and the ETag that version carries; None when there is no such object."""
+        try:
+            got = self.call("get_object", key)
+        except self.client_error:
+            return None
+        return got["Body"].read(), got["ETag"]
+
+    def replace(self, key, body, etag) -> bool:
+        """Write key over the version etag names (If-Match), or create it when etag is None; False when another writer
+        changed it since that version was read."""
+        condition = {"IfNoneMatch": "*"} if etag is None else {"IfMatch": etag}
+        try:
+            self.call("put_object", key, Body=body, **condition)
+        except self.client_error:
+            return False
+        return True
 
 
 def main(argv=None) -> int:

@@ -68,6 +68,10 @@ compare *args:
 xval *args:
     {{python_bin}} -m quettabench.cli xval {{args}}
 
+upload *args:
+    {{python_bin}} -m quettabench.cli upload {{args}}
+
+# Any probe by module name: just probe gemm "--gpu-label <gpu> --ncu"
 test:
     python3 -m pytest tests -q
 
