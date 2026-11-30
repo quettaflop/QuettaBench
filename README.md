@@ -38,6 +38,7 @@ SGLang (`--set engine.name=sglang`, flags as of 0.5.22) runs as `python -m sglan
 
 Agent workloads (`mode: multi-turn` in `configs/workloads.yaml`) replay recorded agent sessions turn by turn, `mode.concurrency` agents at a time.
 `hardware.launcher: attach` measures a server you started, so another harness can measure the same server.
+A serve run ends failed when the launched server's log shows a failure line, before the measured pass or in it.
 The contract (every field, every withhold rule, the timing definitions) is in [docs/session-replay.md](docs/session-replay.md).
 
 ## Provisioning

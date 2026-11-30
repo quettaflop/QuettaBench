@@ -57,6 +57,7 @@ class Handle:
     backend: str = "cuda"
     nsys_report: str = ""  # the -o path of an nsys capture armed at launch
     devices: str = ""  # the GPUs it was started on, as CUDA_VISIBLE_DEVICES names them
+    log_read: int = 0  # bytes of server.log already read for failure lines (observe.log_failures)
     held_gpus: list = field(default_factory=list)  # GPUs an nsys server still held after stop()
 
     def stop(self, grace_s=30):

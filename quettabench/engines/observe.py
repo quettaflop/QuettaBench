@@ -1,6 +1,7 @@
 """What a running server actually got, as opposed to what the yaml asked for: its process's argv and environment,
-what it answers on /version and /v1/models, and the settings its startup log reports. Call observe_server() once the
-server is healthy; run.json keeps the result as provenance.server_observed."""
+the version it reports (version_url) and what it answers on /v1/models, and the settings its startup log reports and
+the lines in it that say it failed. Call observe_server() once the server is healthy; run.json keeps the result as
+provenance.server_observed."""
 
 import glob
 import os
@@ -81,6 +82,22 @@ SGLANG_LOG_SETTINGS: dict[str, tuple[Pattern, Callable]] = {
     "page_size": (r"'page_size': (\d+)", int),
 }
 LOG_SETTINGS = {"vllm": VLLM_LOG_SETTINGS, "sglang": SGLANG_LOG_SETTINGS}
+# Lines after which a server is not the engine its flags describe. SGLang 0.5.23: a manager process died ("Scheduler
+# hit an exception", srt/managers/scheduler.py:6372, and the tokenizer, detokenizer and data-parallel managers alike),
+# or a JIT kernel failed to build and a slower path took its place ("Failed to load JIT ... kernel", kernels/ops/).
+# vLLM 0.34.0: a worker or the engine core failed ("WorkerProc hit an exception.",
+# v1/executor/multiproc_executor.py:1223; "Worker proc %s died unexpectedly", :404-409; "EngineCore encountered a fatal
+# error.", v1/engine/core.py:1759, 3089), its CUDA kernel extension did not import ("Failed to import from
+# vllm._C_stable_libtorch", platforms/cuda.py:287-289), FlashInfer's kernels are off for want of a toolchain
+# (utils/flashinfer.py:107-112), or MNNVL collectives fell back to NCCL
+# (distributed/device_communicators/custom_all_reduce.py:430-434, 450-454).
+LOG_FAILURES = {
+    "sglang": re.compile(r"hit an exception|Failed to load JIT"),
+    "vllm": re.compile(
+        r"WorkerProc hit an exception|Worker proc \S+ died unexpectedly|EngineCore encountered a fatal error"
+        r"|Failed to import from vllm\._C|FlashInfer kernels are disabled|failed on at least one rank; falling back"
+    ),
+}
 # Lines a server prints once per engine (per data-parallel rank): every match, in order. SGLang prints no maximum
 # concurrency line.
 KV_TOKENS = {
@@ -129,6 +146,28 @@ def unmatched(engine, log, pool) -> list[str]:
     if fit and fit["pinned"] > fit["measured"]:
         off.append(f"the KV pool pinned, {fit['pinned']}, is over the {fit['measured']} the server's memory holds")
     return off
+
+
+def log_failures(path, adapter, start=0) -> tuple[list | None, int]:
+    """The server log's lines from byte start on that say the server failed (LOG_FAILURES), and the byte after the
+    last whole line read, where the next look starts; (None, start) when qbench knows no such lines for the engine or
+    cannot read the log."""
+    if adapter not in LOG_FAILURES:
+        return None, start
+    found, end = [], start
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            for raw in f:
+                if not raw.endswith(b"\n"):
+                    break  # still being written; the next look reads it whole
+                end += len(raw)
+                line = raw.decode("utf-8", "replace")
+                if LOG_FAILURES[adapter].search(line):
+                    found.append(line.strip())
+    except OSError:
+        return None, start
+    return found, end
 
 
 def listening_pid(port) -> int | None:

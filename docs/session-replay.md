@@ -52,6 +52,9 @@ The README has the short version. This file is the reference: what each field me
 - Loop lag and gc pauses are reported in `sections.client`; the stall bound and the mean-lag rule above are what withhold, a p99 lag over 5 ms is a note.
 - Only a run with no failed request is `ok`. Failure kinds: `connection_error` (the server or network dropped the connection), `http_error`, `server_error`, `malformed_stream` (a line that is not UTF-8 JSON of a stream chunk's shape), `incomplete_stream` (no `[DONE]`), `timeout`, `empty_reply` (no chunk its endpoint's TTFT rule counts as a token), `missing_usage` (a reply that did not report both `prompt_tokens` and `completion_tokens` in a usage block), `short_output` (another output length than planned, under `mode.exact_output_length`) and `not_sent`; the reason names each kind with its count.
 
+## A server that stops answering
+
+- A launched server whose startup log shows a failure line ends the run `failed` before it measures, the line in the reason, and one written during the measured pass fails the finished run (its `run.json` rewritten). A shared server's log is read from where the last look stopped, so each point answers for its own lines. The lines (`engines/observe.py` `LOG_FAILURES`, each cited to its source line): for SGLang 0.5.23 a manager that hit an exception, or a JIT kernel that failed to build and left a slower path in its place; for vLLM 0.34.0 a worker or the engine core that failed, a CUDA kernel extension that did not import, FlashInfer kernels off for want of a toolchain, or MNNVL collectives that fell back to NCCL.
 ## Workload identity
 
 - `workload.plan_hash` is frozen before anything is sent: the file's sha256, the sample, the session order, the play rule, and a digest of every planned request (messages, tools, max_tokens).

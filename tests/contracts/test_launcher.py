@@ -1112,6 +1112,51 @@ class ServerObserved(unittest.TestCase):
         self.assertEqual((got["graph_max_batch"], max(got["cudagraph_capture_sizes"])), (64, 128))
         self.assertEqual(capped["graph_max_batch"], 64)
 
+    def test_the_log_lines_that_say_the_server_failed(self):
+        # Built from the f-strings in SGLang 0.5.23: kernels/ops/layernorm/norm.py and managers/scheduler.py.
+        failing = (
+            "[2026-11-27 21:09:00 TP0] Failed to load JIT QK-Norm kernel: CUDA compiler and CUDA toolkit headers are "
+            "incompatible\n"
+            "[2026-11-27 21:18:00 TP0] Scheduler hit an exception: Traceback (most recent call last):\n"
+            '  File "scheduler.py", line 6360, in run_scheduler_process\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "server.log"
+            log.write_text(SGLANG_LOG + failing)
+            got, end = observe.log_failures(log, "sglang")
+            not_read = observe.log_failures(log, "quettaserve")
+            log.write_text(SGLANG_LOG)
+            clean = observe.log_failures(log, "sglang")[0]
+            gone = observe.log_failures(Path(td) / "gone.log", "sglang", 5)
+        self.assertEqual(got, failing.splitlines()[:2])
+        self.assertEqual(end, len((SGLANG_LOG + failing).encode()))
+        self.assertEqual((not_read, clean, gone), ((None, 0), [], (None, 5)))
+
+    def test_vllm_034s_failure_lines_are_read_and_its_benign_fallbacks_are_not(self):
+        # Built from the format strings vLLM v0.34.0 logs, at the lines observe.LOG_FAILURES cites.
+        failing = [
+            "(EngineCore_DP0 pid=7) ERROR 11-29 10:00:01 [multiproc_executor.py:1223] WorkerProc hit an exception.",
+            "ERROR 11-29 10:00:02 [multiproc_executor.py:404] Worker proc VllmWorker-0 died unexpectedly (exit code: "
+            "-9), shutting down executor.",
+            "(EngineCore_DP0 pid=7) ERROR 11-29 10:00:03 [core.py:1759] EngineCore encountered a fatal error.",
+            "WARNING 11-29 10:00:04 [cuda.py:287] Failed to import from vllm._C_stable_libtorch: ImportError('x')",
+            "WARNING 11-29 10:00:05 [flashinfer.py:107] FlashInfer kernels are disabled: flashinfer-cubin is not "
+            "installed and nvcc (CUDA_HOME, CUDA_PATH, PATH or /usr/local/cuda) or ninja (PATH) is missing.",
+            "WARNING 11-29 10:00:06 [custom_all_reduce.py:430] MNNVL multimem reduce-scatter symmetric-memory "
+            "allocation failed on at least one rank; falling back to NCCL.",
+        ]
+        benign = [
+            "WARNING 11-29 10:00:07 [cuda.py:902] NUMA detection failed, falling back to CPU-affinity-based detection",
+            "INFO 11-29 10:00:08 [cuda.py:400] Using FLASH_ATTN backend.",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "server.log"
+            log.write_text("".join(line + "\n" for line in benign + failing) + "ERROR half a li")
+            got, end = observe.log_failures(log, "vllm")
+            again = observe.log_failures(log, "vllm", end)
+        self.assertEqual(got, failing)
+        self.assertEqual(again, ([], end))  # the half-written last line waits for the next look
+
     def test_the_process_on_the_port_gives_its_argv_and_environment_with_secrets_redacted(self):
         port = free_port()
         code = f"import socket, time; s = socket.socket(); s.bind(('127.0.0.1', {port})); s.listen(); time.sleep(30)"

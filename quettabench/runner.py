@@ -484,6 +484,11 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
                 log=handle.results_dir / "server.log",
                 container=handle.container,
             )
+            observed["log_failures"] = new_log_failures(handle)
+            if observed["log_failures"]:
+                reason = f"ABORT: the server log shows a failure: {observed['log_failures'][0]}"
+                print(reason)
+                writer.stop(None, "failed", reason, 1)
             if cfg.engine.settings == "matched" and (
                 off := observe.unmatched(cfg.engine, observed["log"], adapter.logged_pool(cfg.engine, observed["log"]))
             ):
@@ -500,6 +505,10 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
             writer.provenance["nsys_window"] = window.record
             window.begin()
         serve.run(trace, driver, cfg.mode, writer, cfg.workload)
+        if isinstance(handle, launcher.Handle) and (late := new_log_failures(handle)):
+            reason = f"ABORT: the server log shows a failure after start-up: {late[0]}"
+            print(reason)
+            writer.fail_finished(reason)
     except BaseException:
         end_window(window, writer, out)
         if not shared:
@@ -520,6 +529,13 @@ def run_failed(out):
         return json.loads((out / "run.json").read_text())["run_status"]["status"] == "failed"
     except (OSError, ValueError, KeyError, TypeError):
         return False
+
+
+def new_log_failures(handle) -> list | None:
+    """The failure lines (observe.log_failures) the server's log gained since the last look, so a point on a shared
+    server answers only for its own."""
+    lines, handle.log_read = observe.log_failures(handle.results_dir / "server.log", handle.adapter, handle.log_read)
+    return lines
 
 
 def clear_run_dir(out, overwrite, results_dir):

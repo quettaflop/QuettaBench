@@ -1031,7 +1031,11 @@ class KeepGoing(unittest.TestCase):
 
 
 class ServerChecks(unittest.TestCase):
-    """How a run observes the server it starts, stops or reuses."""
+    """What a launched server shows before and after the measured pass: a failure line in its log stops the run
+    before it measures, one written during the pass fails the finished run, and an nsys server that keeps its GPUs
+    after stop fails the point; run.json says failed each time, so no rerun keeps it."""
+
+    LINE = "(EngineCore_DP0 pid=7) ERROR 11-29 10:00:00 [multiproc_executor.py:1223] WorkerProc hit an exception."
 
     def serve(self, startup="", during="", held=(), sets=(), observed=None):
         """Run llama on a never-contacted server whose log holds startup before the measured pass and gains during
@@ -1074,6 +1078,20 @@ class ServerChecks(unittest.TestCase):
             status = json.loads(run_json.read_text())["run_status"] if run_json.exists() else None
         return raised, status, measured_pass.called, stopped.call_count
 
+    def test_a_failure_line_in_the_server_log_stops_the_run_before_it_measures(self):
+        raised, status, ran, stops = self.serve(startup=self.LINE + "\n")
+        self.assertIsInstance(raised, RunStopped)
+        self.assertEqual(status, {"status": "failed", "reason": f"ABORT: the server log shows a failure: {self.LINE}"})
+        self.assertEqual((ran, stops), (False, 1))
+        self.assertEqual(self.serve(startup="INFO ready\n")[:3], (None, {"status": "ok", "reason": None}, True))
+
+    def test_a_failure_line_written_during_the_measured_pass_fails_the_finished_run(self):
+        raised, status, ran, stops = self.serve(startup="INFO ready\n", during=self.LINE + "\n")
+        why = f"ABORT: the server log shows a failure after start-up: {self.LINE}"
+        self.assertIsInstance(raised, RunStopped)
+        self.assertEqual(status, {"status": "failed", "reason": why})
+        self.assertEqual((ran, stops), (True, 1))
+
     def test_a_matched_run_whose_server_reports_other_settings_stops_before_it_measures(self):
         matched = [
             "engine.settings=matched",
@@ -1105,6 +1123,20 @@ class ServerChecks(unittest.TestCase):
         self.assertEqual(self.serve(sets=short, observed=at_10k)[1]["status"], "failed")
         held = {"log": {**at_10k["log"], "kv_cache_tokens": [815286]}}
         self.assertEqual(self.serve(sets=short, observed=held)[:3], ok)
+
+    def test_each_look_at_a_shared_servers_log_reads_only_what_it_gained(self):
+        # A point on a shared server answers for the lines written in its own pass, not an earlier point's.
+        with tempfile.TemporaryDirectory() as td:
+            handle = handle_at(None, td)
+            log = Path(td, "server.log")
+            log.write_text(self.LINE + "\nINFO first point done\n")
+            first = runner.new_log_failures(handle)
+            second = runner.new_log_failures(handle)
+            with log.open("a") as f:
+                f.write("INFO second point\n" + self.LINE.replace("pid=7", "pid=8") + "\nERROR half a li")
+            third = runner.new_log_failures(handle)
+        self.assertEqual((first, second), ([self.LINE], []))
+        self.assertEqual(third, [self.LINE.replace("pid=7", "pid=8")])
 
     def test_an_nsys_server_that_keeps_its_gpus_fails_the_point_in_its_run_json(self):
         raised, status, ran, stops = self.serve(held=["0 (40000 MiB used)"])
