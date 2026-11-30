@@ -254,6 +254,26 @@ def flatten(d, prefix="", skip=()):
             yield path, v
 
 
+# Config paths that decide only whether a run gives up, or where its trace's bytes come from (the sidecar pins them), so
+# they shape nothing a run that finished measured.
+OPERATIONAL = ("mode.stall_abort_s", "hardware.ready_timeout_s", "workload.trace_root")
+
+
+def config_diff(a, b, skip=()) -> list[str]:
+    """Name every dotted path two config dicts (run.json's, or Config.to_dict()) set differently, but the
+    OPERATIONAL ones and those under a path in skip. A path one of them lacks reads as the schema default, as a
+    run.json written before that setting existed ran at it; a path the schema does not know reads as None."""
+    fa, fb, defaults = dict(flatten(a)), dict(flatten(b)), default_values()
+    diffs = []
+    for p in sorted(fa.keys() | fb.keys()):
+        if p in OPERATIONAL or any(p == s or p.startswith(s + ".") for s in skip):
+            continue
+        va, vb = fa.get(p, defaults.get(p)), fb.get(p, defaults.get(p))
+        if va != vb:
+            diffs.append(f"{p}: {va!r} vs {vb!r}")
+    return diffs
+
+
 def default_values():
     out = {}
     for section, cls in SECTIONS.items():

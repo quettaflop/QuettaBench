@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml
 
 from quettabench.config import env_map
-from quettabench.config.schema import flatten, serving_style_compatible
+from quettabench.config.schema import config_diff, serving_style_compatible
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIGS = REPO / "configs"
@@ -963,15 +963,10 @@ def owned_by_engine(path):
     return any(path == p or path.startswith(p + ".") for p in ENGINE_OWNED)
 
 
-def setup_of(config) -> dict:
-    """The shared setup of a run's config dict (run.json's, or Config.to_dict()), one dotted path per value."""
-    return {p: v for p, v in flatten(config, skip=RUN_IDENTITY) if not owned_by_engine(p)}
-
-
 def setup_diff(a, b) -> list[str]:
-    """Name every setup path two configs set differently; a path one of them lacks counts."""
-    sa, sb = setup_of(a), setup_of(b)
-    return [f"{p}: {sa.get(p)!r} vs {sb.get(p)!r}" for p in sorted(set(sa) | set(sb)) if sa.get(p) != sb.get(p)]
+    """Name every path of the shared setup two configs set differently: all but what names the run or what an engine
+    owns (schema.config_diff)."""
+    return config_diff(a, b, skip=RUN_IDENTITY + ENGINE_OWNED)
 
 
 @dataclass(frozen=True)

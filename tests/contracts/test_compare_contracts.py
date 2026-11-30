@@ -1382,6 +1382,21 @@ class ServingTable(unittest.TestCase):
         b = {"engine": {"name": "sglang", "tp": 4, "image": "s", "extra": {"sglang": {"y": 2}}}, "run_name": "b"}
         self.assertEqual(compare.setup_diff(a, b), ["engine.tp: 8 vs 4"])
 
+    def test_a_run_from_before_a_setting_existed_reads_it_as_the_default(self):
+        # A run.json written before P1 lacks mode.pin_sampling, which it ran at its default, and mode.stall_abort_s,
+        # which only decides when a run gives up.
+        with tempfile.TemporaryDirectory() as td:
+            old, new = serving_run(td, "v"), serving_run(td, "s", "sglang")
+            doc = json.loads((new / "run.json").read_text())
+            doc["config"]["mode"].update(stall_abort_s=60.0, pin_sampling=False)
+            (new / "run.json").write_text(json.dumps(doc))
+            alike = serving(td, old, new).withheld
+            doc["config"]["mode"]["pin_sampling"] = True
+            (new / "run.json").write_text(json.dumps(doc))
+            pinned = serving(td, old, new).withheld
+        self.assertEqual(alike, {"vllm": [], "sglang": []})
+        self.assertEqual(pinned["sglang"], ["setup mode.pin_sampling: False vs True"])
+
     def test_each_ratio_is_how_many_times_better_than_the_first_run(self):
         with tempfile.TemporaryDirectory() as td:
             table = serving(td, serving_run(td, "v"), serving_run(td, "s", "sglang", ttft=80.0, tok_s=1200.0))
