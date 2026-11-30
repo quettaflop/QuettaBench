@@ -696,5 +696,44 @@ class BenchSha(unittest.TestCase):
         self.assertEqual(doc["provenance"]["bench_sha"], "7eea8ff")
 
 
+class RowFill(unittest.TestCase):
+    """fill_rows lands a value known only after the run on every row before run.json is written."""
+
+    def writer(self, td):
+        writer = results.RunWriter(Path(td) / "run1", config())
+        for i in range(3):
+            writer.append(result(i))
+        writer.fill_rows("planned_digest", {0: "a", 2: "c"})
+        return writer
+
+    def test_the_rows_are_rewritten_a_line_at_a_time(self):
+        read_text = Path.read_text
+
+        def never_whole(path, *args, **kw):
+            if path.name == "requests.jsonl":
+                raise AssertionError("requests.jsonl read whole: a long run's file runs to gigabytes")
+            return read_text(path, *args, **kw)
+
+        with tempfile.TemporaryDirectory() as td:
+            writer = self.writer(td)
+            with mock.patch.object(Path, "read_text", never_whole):
+                writer.finish({})
+            rows = [json.loads(x) for x in (Path(td) / "run1" / "requests.jsonl").read_text().splitlines()]
+            status = json.loads((Path(td) / "run1" / "run.json").read_text())["run_status"]
+        self.assertEqual([r.get("planned_digest") for r in rows], ["a", None, "c"])
+        self.assertEqual(status["status"], "ok")
+
+    def test_a_fill_that_cannot_be_written_still_leaves_a_run_json_that_says_so(self):
+        with tempfile.TemporaryDirectory() as td:
+            writer = self.writer(td)
+            (Path(td) / "run1" / "requests.jsonl.tmp").mkdir()  # the rewrite cannot open its file
+            writer.finish({})
+            status = json.loads((Path(td) / "run1" / "run.json").read_text())["run_status"]
+            rows = (Path(td) / "run1" / "requests.jsonl").read_text().splitlines()
+        self.assertEqual(status["status"], "failed")
+        self.assertIn("requests.jsonl write failed: [Errno 21] Is a directory", status["reason"])
+        self.assertEqual(len(rows), 3)  # the rows as streamed, untouched
+
+
 if __name__ == "__main__":
     unittest.main()
