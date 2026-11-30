@@ -1668,3 +1668,7 @@ def main(argv=None):
     gate = "BAND" if args.floor else "FIDELITY"
     if any(v in ("FAIL", "WITHHELD") for v in verdicts(report.agreement, gate)):
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
