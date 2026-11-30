@@ -117,6 +117,8 @@ The dispatch overhead is real and host-specific: GDN prefill's 8 tiny Triton sub
 
 `serving_stage_split` writes each (cached, new) cell's row as soon as it is measured. Every median in a row covers the same scored trials, and `frontend_residual_ms` is the median of each trial's TTFT less its own queue and prefill, not the difference of the three medians, which can come from different trials: a cell where one trial lacks a figure the others have (a reply with no output token, a `/metrics` scrape that failed) fails the run, and the rows before it stay in the CSV. A server metric missing from every trial leaves its column blank.
 
+`qbench profile --source frontend` times TPOT as serve does, (e2el - ttft) / (output tokens - 1) with e2el ending at the last chunk with choices and the server's `completion_tokens`, never a chunk count. A reply under two reported tokens has no TPOT and stays out of the decode fit; a sweep where no reply has one fails.
+
 ## Install
 
 The runner needs no GPU (`pip install -e .`). On a GPU host add the probe deps: `pip install -e ".[probe]"` (torch and vllm). Nsight Systems and the CUDA toolkit are system prerequisites. Pin torch and vllm to the versions your serving stack runs, or the kernel numbers will not match production.

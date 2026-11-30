@@ -26,6 +26,7 @@ from kernel_composed.types import FrontendParams
 
 from quettabench.engines import launcher
 from quettabench.engines.drivers import has_streamed_output
+from quettabench.metrics.summary import RequestResult, tpot_ms
 
 _SWEEP_PROMPTS = [128, 256, 512, 1024, 2048]
 _CONC_SWEEP = [1, 2, 5, 10, 20, 40]
@@ -33,7 +34,9 @@ _SAMPLES = 3  # Repeats per point, median taken.
 _DECODE_TOKENS = 64  # Enough output tokens for a stable TPOT.
 
 
-def _stream_once(base_url: str, model: str, prompt: str, out_tokens: int = 8) -> tuple[float, float, int]:
+def _stream_once(base_url: str, model: str, prompt: str, out_tokens: int = 8) -> tuple[float, float | None, int]:
+    """TTFT and TPOT in ms, timed as the completions driver times them, and the server's prompt token count. TPOT is
+    None when the server reported fewer than two output tokens, or no completion_tokens."""
     body = json.dumps(
         {
             "model": model,
@@ -47,28 +50,27 @@ def _stream_once(base_url: str, model: str, prompt: str, out_tokens: int = 8) ->
     req = urllib.request.Request(f"{base_url}/completions", data=body, headers={"Content-Type": "application/json"})
     t0 = time.perf_counter()
     first_at = None
-    n = 0
-    prompt_tokens = 0
+    last_at = t0
+    prompt_tokens = output_tokens = 0
     with launcher.urlopen(req) as r:
         for line in r:
-            if not line.startswith(b"data:") or b"[DONE]" in line:
+            data = line[5:].strip() if line.startswith(b"data:") else b""
+            if data in (b"", b"[DONE]"):
                 continue
-            payload = json.loads(line[5:])
-            usage = payload.get("usage")
-            if usage:  # The final usage-only chunk carries no token.
+            payload = json.loads(data)
+            if usage := payload.get("usage"):
                 prompt_tokens = int(usage.get("prompt_tokens", 0))
-                continue
+                output_tokens = int(usage.get("completion_tokens") or 0)
+            # A chunk with choices is a token event, its text empty or not, as the completions driver counts them.
             if not payload.get("choices"):
                 continue
-            now = time.perf_counter()
+            last_at = time.perf_counter()
             if first_at is None:
-                first_at = now
-            n += 1
-    last = time.perf_counter()
+                first_at = last_at
     assert first_at is not None
-    ttft_ms = (first_at - t0) * 1000.0
-    tpot_ms = ((last - first_at) / max(1, n - 1)) * 1000.0 if n > 1 else 0.0
-    return ttft_ms, tpot_ms, prompt_tokens
+    # The reply ends at its last chunk with choices; the usage chunk, [DONE] and the close come after.
+    timed = RequestResult(success=True, ttft=first_at - t0, e2el=last_at - t0, output_tokens=output_tokens)
+    return (first_at - t0) * 1000.0, tpot_ms(timed), prompt_tokens
 
 
 def _linfit(xs: list[float], ys: list[float]) -> tuple[float, float]:
@@ -85,7 +87,7 @@ def _linfit(xs: list[float], ys: list[float]) -> tuple[float, float]:
 def _concurrency_sweep(a, cost, model):
     """Herds of unique ~512-token prompts."""
 
-    def herd(c: int) -> list[tuple[float, float, int]]:
+    def herd(c: int) -> list[tuple[float, float | None, int]]:
         prompts = [_prompt(512) for _ in range(c)]
         with ThreadPoolExecutor(max_workers=c) as ex:
             return list(ex.map(lambda pr: _stream_once(a.base_url, a.model, pr), prompts))
@@ -181,16 +183,25 @@ def frontend_probe(a):
         tt, tp_, ptoks = zip(
             *[_stream_once(a.base_url, a.model, _prompt(p), out_tokens=_DECODE_TOKENS) for _ in range(_SAMPLES)]
         )
-        ttft, tpot, ptok = st.median(tt), st.median(tp_), int(st.median(ptoks))
+        ttft, ptok = st.median(tt), int(st.median(ptoks))
+        # A reply without a TPOT stays out of the decode fit.
+        tpots = [t for t in tp_ if t is not None]
+        tpot = st.median(tpots) if tpots else None
         compute_prefill = cost.prefill_step_ms([ptok])
         compute_decode = cost.decode_step_ms([ptok])
         y_ttft.append(ttft - compute_prefill)
         X.append(float(ptok))
-        step_resid.append(tpot - compute_decode)
+        if tpot is not None:
+            step_resid.append(tpot - compute_decode)
+        tpot_text = "n/a" if tpot is None else f"{tpot:6.2f}ms"
         print(
             f"  p={ptok:5d}  ttft={ttft:8.1f}ms (compute {compute_prefill:7.1f})  "
-            f"tpot={tpot:6.2f}ms (compute {compute_decode:5.2f})",
+            f"tpot={tpot_text} (compute {compute_decode:5.2f})",
             flush=True,
+        )
+    if not step_resid:
+        raise RuntimeError(
+            "no sweep reply had a TPOT: each reported fewer than two output tokens, or no completion_tokens"
         )
     intercept, slope = _linfit(X, y_ttft)
     floor, rate_n = max(0.0, intercept), max(0.0, slope)

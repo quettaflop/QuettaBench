@@ -2,8 +2,11 @@
 
 import argparse
 import ast
+import asyncio
 import contextlib
 import importlib
+import io
+import itertools
 import json
 import sqlite3
 import sys
@@ -13,12 +16,18 @@ import types
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
+from unittest.mock import MagicMock
+
+import pytest
 
 from quettabench import profiler
-from quettabench.metrics import results
+from quettabench.engines import drivers
+from quettabench.metrics import results, summary as metrics
 from quettabench.profiling import energy_cost_accuracy, engine_side
 from tests.contracts import helpers
+from tests.contracts.helpers import Reply
 
 LABELS0 = (("engine", "0"), ("model_name", "m"))
 
@@ -543,6 +552,77 @@ class ClientSideFirstToken(unittest.TestCase):
     def test_a_pd_proxy_reply_with_no_output_has_no_ttft(self):
         got = client_read(lambda c: c.chat_stream("http://stub", "m", "hi", "r"), helpers.CHAT_ROLE_THEN_OUTPUT[:1])
         self.assertIsNone(got["client_ttft_ms"])
+
+    def test_frontend_counts_a_first_chunk_that_also_carries_usage(self):
+        ttft, _, prompt_tokens = client_read(
+            lambda c: c._stream_once("http://stub", "m", "hi"), helpers.COMPLETIONS_USAGE_THEN_TEXT
+        )
+        self.assertAlmostEqual(ttft, 300.0)
+        self.assertEqual(prompt_tokens, 3)
+
+
+def frontend(monkeypatch):
+    for name in QUETTASIM_MODULES:
+        monkeypatch.setitem(sys.modules, name, MagicMock())
+    from quettabench.profiling import client_side
+
+    return client_side
+
+
+def test_frontend_matches_driver_on_identical_completed_stream(monkeypatch):
+    clock = [0.0]
+    probe = frontend(monkeypatch)
+    frames = [
+        (0.1, {"choices": [{"text": "a"}]}),
+        (0.3, {"choices": [{"text": "bcde"}], "usage": {"completion_tokens": 5, "prompt_tokens": 3}}),
+        (0.8, {"choices": [], "usage": {"completion_tokens": 5, "prompt_tokens": 3}}),
+        (0.9, None),
+    ]
+    monkeypatch.setattr(probe, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    monkeypatch.setattr(drivers, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    monkeypatch.setattr(probe.launcher, "urlopen", lambda *a, **kw: Reply(clock, frames))
+    probe_ttft, probe_tpot, prompt_tokens = probe._stream_once("http://stub", "m", "hi")
+    clock[0] = 0.0
+    session = SimpleNamespace(post=lambda *a, **kw: Reply(clock, frames))
+    ref = asyncio.run(drivers._stream_completions(session, "http://stub", "m", [], 5, prompt_token_ids=[1, 2, 3]))
+    assert ref.success and prompt_tokens == 3
+    assert (probe_ttft, probe_tpot) == pytest.approx((ref.ttft * 1000, metrics.tpot_ms(ref)))
+
+
+class FrontendTpot(unittest.TestCase):
+    """The frontend probe's TPOT is serve's, (e2el - ttft) / (output tokens - 1) on the server's count."""
+
+    def test_no_tpot_without_two_reported_output_tokens(self):
+        one_token = [(0.1, {"choices": [{"text": "a"}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}})]
+        no_count = [(0.1, {"choices": [{"text": "a"}]}), (0.3, {"choices": [{"text": "b"}]})]
+        for frames in (one_token, no_count):
+            with self.subTest(frames=frames):
+                _, tpot, _ = client_read(lambda c: c._stream_once("http://stub", "m", "hi"), frames)
+                self.assertIsNone(tpot)
+
+    def sweep(self, tpots):
+        """frontend_probe over replies that cycle through tpots, against 1 ms of predicted prefill and 0.5 of decode."""
+        replies = itertools.cycle([(10.0, t, 128) for t in tpots])
+        cost = types.SimpleNamespace(prefill_step_ms=lambda tokens: 1.0, decode_step_ms=lambda tokens: 0.5)
+        argv = ["--gpu-label", "g", "--model", "m", "--model-yaml", "m.yaml", "--device-yaml", "d.yaml"]
+        with (
+            client_side_without_quettasim() as client,
+            mock.patch.multiple(
+                client,
+                _stream_once=lambda *a, **kw: next(replies),
+                KernelComposedCost=lambda *a, **kw: cost,
+                dataclasses=types.SimpleNamespace(replace=lambda gpu, **kw: gpu),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            return client.frontend_probe(client.frontend_parser().parse_args([*argv, "--skip-concurrency"]))
+
+    def test_the_decode_fit_leaves_out_replies_without_a_tpot(self):
+        self.assertEqual(self.sweep([None, 2.5, 2.5])["serving"]["kernel_step_overhead_ms"], 2.0)
+
+    def test_a_sweep_with_no_tpot_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "no sweep reply had a TPOT"):
+            self.sweep([None])
 
 
 FAKE_SMI = str(Path(__file__).with_name("fake_nvidia_smi.py"))
