@@ -836,13 +836,12 @@ class TraceWorkloads(unittest.TestCase):
                 {"ttft_ms": 20.0, "tpot_ms": 7.0, "out_tokens": 3},
             ],
             wall_s=2.0,
-            method="nearest",
         )
         self.assertEqual(s["n"], 3)
         self.assertEqual(s["ttft_ms"]["p50"], 20.0)
-        self.assertEqual(s["ttft_ms"]["p99"], 30.0)
-        self.assertEqual(s["tpot_ms"]["p50"], 5.0)
-        self.assertEqual(s["tpot_ms"]["p90"], 7.0)
+        self.assertAlmostEqual(s["ttft_ms"]["p99"], 29.8)
+        self.assertEqual(s["tpot_ms"]["p50"], 6.0)
+        self.assertEqual(s["tpot_ms"]["p90"], 6.8)
         self.assertAlmostEqual(s["tok_s"], 3.5)
 
 

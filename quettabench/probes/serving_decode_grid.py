@@ -104,10 +104,12 @@ def prompt_token_ids(cell_b: int, nominal_t: int, req_idx: int, n_tokens: int) -
     return [rng.randrange(TOKEN_ID_LO, TOKEN_ID_HI) for _ in range(n_tokens)]
 
 
-def _p99(vals: list[float]) -> float:
-    if not vals:
+def upper_rank_p99(lags: list[float]) -> float:
+    """The lag gate's p99, the upper of the two samples a linear p99 falls between: summarize_cell's 2 ms limit was set
+    on it. The 0.999999 rounds up past a float's error at a whole index."""
+    if not lags:
         return 0.0
-    s = sorted(vals)
+    s = sorted(lags)
     return s[min(len(s) - 1, int(0.99 * (len(s) - 1) + 0.999999))]
 
 
@@ -191,7 +193,7 @@ async def _run_shard(
         await sampler
         gc.enable()
         gc.collect()
-    lag_p99 = round(_p99(lag), 3)
+    lag_p99 = round(upper_rank_p99(lag), 3)
     for r in results:
         r["lag_p99_ms"] = lag_p99
         out.append(r)

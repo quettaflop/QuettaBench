@@ -566,7 +566,10 @@ class Sessions(unittest.TestCase):
         # p99 is the stall although it is one sample in 200.
         samples = [(0.0, 0.0)] * 199 + [(0.0, 1.0)]
         lag = serve.loop_lag_ms(samples)
-        self.assertEqual({k: v for k, v in lag.items() if k != "mean"}, {"50": 0.0, "99": 1000.0, "max": 1000.0})
+        self.assertEqual(
+            {k: v for k, v in lag.items() if k != "mean"},
+            {"50": 0.0, "99": 1000.0, "max": 1000.0, "method": "time-weighted upper rank"},
+        )
         self.assertAlmostEqual(lag["mean"], 1000 * 1.01 / 3.0, places=6)
         self.assertIsNone(serve.loop_lag_ms([]))
 
@@ -1393,7 +1396,7 @@ class Sections(unittest.TestCase):
         self.assertTrue(tail(out, "SLA_SUMMARY verdict=FAIL bound=ttft_p99 ttft_p99=1.0/0.5"))
         self.assertTrue(tail(out, "BURST_SUMMARY peak_ttft_p99=1.0 recovery_s=na target_ms=0.5"))
         doc = summary.to_dict()
-        self.assertEqual([doc[k]["percentile_method"] for k in ("serve", "sla", "burst")], ["nearest"] * 3)
+        self.assertEqual([doc[k]["percentile_method"] for k in ("serve", "sla", "burst")], ["linear"] * 3)
         self.assertEqual(doc["percentile_method"], "linear")
         summary, out = run_sections(single_trace(4), FakeDriver(), ModeCfg(warmup=0, concurrency=4))
         self.assertNotIn("sla", summary.sections)

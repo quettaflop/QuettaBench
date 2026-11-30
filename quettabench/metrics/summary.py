@@ -15,6 +15,10 @@ ITL_COALESCED_MS = 0.05
 ITL_COALESCED_WARN_FRAC = 0.01
 # A chunk_tokens entry for a chunk the server sent no count on; the series is an array, which holds no None.
 NO_COUNT = -1
+# Request and latency percentiles interpolate linearly between the two nearest ranks, numpy's default, as vllm bench
+# serve computes them (np.percentile, benchmarks/serve.py:786-806 in v0.34.0), and each of their sections states it.
+# The client loop-lag gates keep the statistic their limits were set on.
+PERCENTILE_METHOD = "linear"
 
 
 @dataclass
@@ -271,6 +275,7 @@ class BenchmarkSummary:
     server_cached_tokens: int | None = None
     server_cache_hit_rate: float | None = None
 
+    percentile_method: str = PERCENTILE_METHOD
     mean_ttft_ms: float = 0.0
     median_ttft_ms: float = 0.0
     p90_ttft_ms: float = 0.0
@@ -363,19 +368,10 @@ def _inflight_halves(results) -> tuple[float, float]:
     return mean_over(t0, tm), mean_over(tm, t1)
 
 
-PERCENTILE_METHODS = ("nearest", "linear")
-
-
-def percentile(values, p: float, method: str) -> float:
-    """Percentile by nearest rank (what the summary publishes) or by linear interpolation."""
-    if method not in PERCENTILE_METHODS:
-        raise ValueError(f"unknown percentile method {method!r}; expected one of {PERCENTILE_METHODS}")
+def percentile(values, p: float) -> float:
+    """0.0 for no values, as vllm bench serve reads them (`np.percentile(values or 0, p)`)."""
     sorted_data = sorted(values)
     n = len(sorted_data)
-    if method == "nearest":
-        if not n:
-            raise ValueError("nearest-rank percentile of no values")
-        return sorted_data[min(n - 1, max(0, math.ceil(p * n / 100) - 1))]
     if not n:
         return 0.0
     idx = (p / 100) * (n - 1)
@@ -387,8 +383,8 @@ def percentile(values, p: float, method: str) -> float:
     return sorted_data[lo] * (1 - frac) + sorted_data[hi] * frac
 
 
-def pcts(values, method: str) -> dict:
-    return {f"p{q}": percentile(values, q, method) for q in (50, 90, 95, 99)}
+def pcts(values) -> dict:
+    return {f"p{q}": percentile(values, q) for q in (50, 90, 95, 99)}
 
 
 # Idle longer than this inside the window means an agent waited for an arrival, not a handover between sessions.
@@ -548,14 +544,14 @@ def ttft_ms_summary(results) -> dict | None:
     ttfts = [r.ttft * 1000 for r in results if r.success and r.ttft is not None]
     if not ttfts:
         return None
-    return {"n": len(ttfts), **{p: percentile(ttfts, p, "nearest") for p in (50, 90, 99)}}
+    return {"n": len(ttfts), **{p: percentile(ttfts, p) for p in (50, 90, 99)}}
 
 
 def mix_stats(values) -> dict | None:
     """Summarize one workload-mix field."""
     if not values:
         return None
-    return {**{f"p{p}": percentile(values, p, "nearest") for p in (10, 50, 90)}, "mean": sum(values) / len(values)}
+    return {**{f"p{p}": percentile(values, p) for p in (10, 50, 90)}, "mean": sum(values) / len(values)}
 
 
 def workload_mix(results, inside, done_ids, stratum_of=None) -> dict:
@@ -726,7 +722,7 @@ def steady_section(
             "output_tok_s": width_weighted(rates, widths),
             "requests_in_flight": {k: v for k, v in width_weighted(inflight, widths).items() if k != "cv"},
         },
-        percentile_method="nearest",
+        percentile_method=PERCENTILE_METHOD,
     )
     series = {
         "ttft_ms": [r.ttft * 1000 for r in inside if r.ttft is not None],
@@ -736,8 +732,8 @@ def steady_section(
         "chunk_gap_ms": [t * 1000 for r in inside for t in (r.itl or [])],
     }
     for name, values in series.items():
-        w[name] = {p: percentile(values, p, "nearest") for p in (50, 90, 99)} if values else None
-    # AgentX's interactivity: 1 / its p90 inter-token latency, which is per request.
+        w[name] = {p: percentile(values, p) for p in (50, 90, 99)} if values else None
+    # Interactivity: 1000 / TPOT p90, the tokens a second nine requests in ten decode at or faster.
     tpot = w["tpot_ms"]
     w["interactivity_p90_tok_s"] = 1000 / tpot[90] if tpot and tpot[90] > 0 else None
     w["workload_mix"] = workload_mix(results, inside, done_ids, stratum_of)
@@ -750,7 +746,7 @@ def steady_ttfts(indexed_ttfts, concurrency: int) -> list | None:
     return rest if len(rest) >= concurrency else None
 
 
-def summarize_serve(records, wall_s: float, method: str, closed_concurrency: int = 0) -> dict:
+def summarize_serve(records, wall_s: float, closed_concurrency: int = 0) -> dict:
     """closed_concurrency > 0 adds steady-state TTFT percentiles; records then carry their dispatch index."""
     if not records:
         raise ValueError("no completed requests")
@@ -759,16 +755,16 @@ def summarize_serve(records, wall_s: float, method: str, closed_concurrency: int
     toks = sum(r["out_tokens"] for r in records)
     out = {
         "n": len(records),
-        "percentile_method": method,
-        "ttft_ms": pcts(ttft, method),
-        "tpot_ms": pcts(tpot, method) if tpot else None,
+        "percentile_method": PERCENTILE_METHOD,
+        "ttft_ms": pcts(ttft),
+        "tpot_ms": pcts(tpot) if tpot else None,
         "tpot_rule": TPOT_RULE,
         "req_s": len(records) / wall_s if wall_s > 0 else 0.0,
         "tok_s": toks / wall_s if wall_s > 0 else 0.0,
     }
     if closed_concurrency:
         steady = steady_ttfts(((r["index"], r["ttft_ms"]) for r in records), closed_concurrency)
-        out["steady_ttft_ms"] = pcts(steady, method) if steady else None
+        out["steady_ttft_ms"] = pcts(steady) if steady else None
     return out
 
 
@@ -812,7 +808,7 @@ def burst_recovery(records, sla_ttft_ms, window_s: float = 5.0):
     buckets: dict[int, list[float]] = {}
     for r in rs:
         buckets.setdefault(int((r["arrival_s"] - t0) // window_s), []).append(r["ttft_ms"])
-    p99 = {w: percentile(v, 99, "nearest") for w, v in buckets.items()}
+    p99 = {w: percentile(v, 99) for w, v in buckets.items()}
     peak_w = max(p99, key=lambda w: p99[w])
     for w in sorted(p99):
         if w > peak_w and p99[w] <= sla_ttft_ms:
@@ -936,33 +932,33 @@ def aggregate(
     if ttfts:
         summary.mean_ttft_ms = statistics.mean(ttfts)
         summary.median_ttft_ms = statistics.median(ttfts)
-        summary.p90_ttft_ms = percentile(ttfts, 90, "linear")
-        summary.p99_ttft_ms = percentile(ttfts, 99, "linear")
+        summary.p90_ttft_ms = percentile(ttfts, 90)
+        summary.p99_ttft_ms = percentile(ttfts, 99)
         # Single-turn runs only: a session run's request index is session-major, not dispatch order, and its
         # steady numbers come from steady_section.
         steady = steady_ttfts(steady_pairs, concurrency) if load_mode == "closed-loop" and not by_session else None
         if steady:
             summary.steady_median_ttft_ms = statistics.median(steady)
-            summary.steady_p99_ttft_ms = percentile(steady, 99, "linear")
+            summary.steady_p99_ttft_ms = percentile(steady, 99)
 
     if tpots:
         summary.mean_tpot_ms = statistics.mean(tpots)
         summary.median_tpot_ms = statistics.median(tpots)
-        summary.p90_tpot_ms = percentile(tpots, 90, "linear")
-        summary.p99_tpot_ms = percentile(tpots, 99, "linear")
+        summary.p90_tpot_ms = percentile(tpots, 90)
+        summary.p99_tpot_ms = percentile(tpots, 99)
 
     if itls:
         summary.mean_itl_ms = statistics.mean(itls)
         summary.median_itl_ms = statistics.median(itls)
-        summary.p90_itl_ms = percentile(itls, 90, "linear")
-        summary.p99_itl_ms = percentile(itls, 99, "linear")
+        summary.p90_itl_ms = percentile(itls, 90)
+        summary.p99_itl_ms = percentile(itls, 99)
         summary.itl_coalesced_frac = sum(t < ITL_COALESCED_MS for t in itls) / len(itls)
 
     if e2els:
         summary.mean_e2el_ms = statistics.mean(e2els)
         summary.median_e2el_ms = statistics.median(e2els)
-        summary.p90_e2el_ms = percentile(e2els, 90, "linear")
-        summary.p99_e2el_ms = percentile(e2els, 99, "linear")
+        summary.p90_e2el_ms = percentile(e2els, 90)
+        summary.p99_e2el_ms = percentile(e2els, 99)
 
     if reported_input > 0:
         summary.server_cached_tokens = reported_cached
@@ -976,6 +972,7 @@ class TurnSummary:
     turn_index: int
     num_requests: int = 0
     successful: int = 0
+    percentile_method: str = PERCENTILE_METHOD
     mean_ttft_ms: float = 0.0
     median_ttft_ms: float = 0.0
     p90_ttft_ms: float = 0.0
@@ -1068,8 +1065,8 @@ def aggregate_per_turn(results_by_turn: dict[int, list]) -> list[TurnSummary]:
         if ttfts:
             ts.mean_ttft_ms = statistics.mean(ttfts)
             ts.median_ttft_ms = statistics.median(ttfts)
-            ts.p90_ttft_ms = percentile(ttfts, 90, "linear")
-            ts.p99_ttft_ms = percentile(ttfts, 99, "linear")
+            ts.p90_ttft_ms = percentile(ttfts, 90)
+            ts.p99_ttft_ms = percentile(ttfts, 99)
         if tpots:
             ts.mean_tpot_ms = statistics.mean(tpots)
             ts.median_tpot_ms = statistics.median(tpots)

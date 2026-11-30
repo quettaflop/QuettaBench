@@ -10,6 +10,8 @@ import unittest
 from array import array
 from pathlib import Path
 
+import numpy as np
+
 from quettabench.config.schema import Config, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.metrics.results import RunWriter
 from quettabench.metrics.step_fit import fit, fit_run, ms_at_eval
@@ -57,41 +59,37 @@ SINGLE = [42.0]
 ARANGE = [float(i) for i in range(1000)]
 
 TABLE = [
-    (SINGLE, {50: (42.0, 42.0), 90: (42.0, 42.0), 95: (42.0, 42.0), 99: (42.0, 42.0)}),
-    (TWO, {50: (10.0, 15.0), 90: (20.0, 19.0), 95: (20.0, 19.5), 99: (20.0, 19.900000000000002)}),
-    (TIES, {50: (2.0, 2.0), 90: (3.0, 2.6), 95: (3.0, 2.8), 99: (3.0, 2.96)}),
-    (SEVEN, {50: (7.0, 7.0), 90: (13.0, 11.8), 95: (13.0, 12.399999999999999), 99: (13.0, 12.879999999999999)}),
-    (ARANGE, {50: (499.0, 499.5), 90: (899.0, 899.1), 95: (949.0, 949.05), 99: (989.0, 989.01)}),
+    (SINGLE, {50: 42.0, 90: 42.0, 95: 42.0, 99: 42.0}),
+    (TWO, {50: 15.0, 90: 19.0, 95: 19.5, 99: 19.900000000000002}),
+    (TIES, {50: 2.0, 90: 2.6, 95: 2.8, 99: 2.96}),
+    (SEVEN, {50: 7.0, 90: 11.8, 95: 12.399999999999999, 99: 12.879999999999999}),
+    (ARANGE, {50: 499.5, 90: 899.1, 95: 949.05, 99: 989.01}),
 ]
 
 
 class PercentileTest(unittest.TestCase):
-    def test_report_table_both_methods(self):
+    def test_report_table(self):
         for values, by_p in TABLE:
-            for p, (nearest, linear) in by_p.items():
+            for p, expected in by_p.items():
                 with self.subTest(n=len(values), p=p):
-                    self.assertEqual(percentile(values, p, "nearest"), nearest)
-                    self.assertEqual(percentile(values, p, "linear"), linear)
+                    self.assertEqual(percentile(values, p), expected)
+
+    def test_numpy_default_as_vllm_bench_serve_computes_it(self):
+        for values, by_p in TABLE:
+            for p in by_p:
+                with self.subTest(n=len(values), p=p):
+                    self.assertAlmostEqual(percentile(values, p), float(np.percentile(values, p)), places=9)
 
     def test_pcts_maps_the_four_quantiles(self):
         for values, by_p in TABLE:
-            for method, col in (("nearest", 0), ("linear", 1)):
-                self.assertEqual(pcts(values, method), {f"p{p}": v[col] for p, v in by_p.items()})
+            self.assertEqual(pcts(values), {f"p{p}": v for p, v in by_p.items()})
 
-    def test_empty(self):
-        self.assertEqual(percentile([], 99, "linear"), 0.0)
-        with self.assertRaisesRegex(ValueError, "no values"):
-            percentile([], 50, "nearest")
-        with self.assertRaises(ValueError):
-            pcts([], "nearest")
+    def test_no_values_reads_zero_as_vllm_does(self):
+        # vllm bench serve passes `values or 0` to np.percentile.
+        self.assertEqual(percentile([], 99), 0.0)
 
     def test_input_order_does_not_matter(self):
-        self.assertEqual(percentile(SEVEN, 90, "nearest"), percentile(sorted(SEVEN), 90, "nearest"))
-        self.assertEqual(percentile(SEVEN, 90, "linear"), percentile(sorted(SEVEN), 90, "linear"))
-
-    def test_unknown_method_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "unknown percentile method"):
-            percentile([1.0], 50, "midpoint")
+        self.assertEqual(percentile(SEVEN, 90), percentile(sorted(SEVEN), 90))
 
 
 class ServeSummaryTest(unittest.TestCase):
@@ -101,29 +99,25 @@ class ServeSummaryTest(unittest.TestCase):
         {"ttft_ms": 20.0, "tpot_ms": 7.0, "out_tokens": 3},
     ]
 
-    def test_nearest(self):
-        s = summarize_serve(self.RECORDS, 2.0, method="nearest")
+    def test_percentiles_are_linear_and_say_so(self):
+        s = summarize_serve(self.RECORDS, 2.0)
         self.assertEqual(s["n"], 3)
-        self.assertEqual(s["ttft_ms"], {"p50": 20.0, "p90": 30.0, "p95": 30.0, "p99": 30.0})
-        # Two TPOTs: the nearest-rank median is the lower one.
-        self.assertEqual(s["tpot_ms"], {"p50": 5.0, "p90": 7.0, "p95": 7.0, "p99": 7.0})
+        self.assertEqual(s["percentile_method"], "linear")
+        self.assertEqual(s["ttft_ms"], {"p50": 20.0, "p90": 28.0, "p95": 29.0, "p99": 29.799999999999997})
+        # Two TPOTs: the median lies halfway between them.
+        self.assertEqual(s["tpot_ms"], {"p50": 6.0, "p90": 6.8, "p95": 6.8999999999999995, "p99": 6.9799999999999995})
         self.assertEqual(s["tpot_rule"], "(e2el - ttft) / (n - 1)")
         self.assertEqual(s["req_s"], 1.5)
         self.assertEqual(s["tok_s"], 3.5)
 
-    def test_linear_is_the_callers_choice(self):
-        s = summarize_serve(self.RECORDS, 2.0, method="linear")
-        self.assertEqual(s["ttft_ms"]["p50"], 20.0)
-        self.assertEqual(s["tpot_ms"]["p50"], 6.0)
-
     def test_no_tpot_and_zero_wall(self):
-        s = summarize_serve([{"ttft_ms": 1.0, "tpot_ms": None, "out_tokens": 1}], 0.0, "nearest")
+        s = summarize_serve([{"ttft_ms": 1.0, "tpot_ms": None, "out_tokens": 1}], 0.0)
         self.assertIsNone(s["tpot_ms"])
         self.assertEqual((s["req_s"], s["tok_s"]), (0.0, 0.0))
 
     def test_no_records_raises(self):
         with self.assertRaisesRegex(ValueError, "no completed requests"):
-            summarize_serve([], 1.0, "nearest")
+            summarize_serve([], 1.0)
 
 
 class TpotTest(unittest.TestCase):
@@ -155,17 +149,17 @@ class SteadyTtftTest(unittest.TestCase):
         records = [
             {"ttft_ms": 100.0 if i < 2 else 10.0, "tpot_ms": None, "out_tokens": 1, "index": i} for i in range(6)
         ]
-        s = summarize_serve(records, 1.0, "nearest", closed_concurrency=2)
+        s = summarize_serve(records, 1.0, closed_concurrency=2)
         self.assertEqual(s["ttft_ms"]["p99"], 100.0)
         self.assertEqual(s["steady_ttft_ms"], {"p50": 10.0, "p90": 10.0, "p95": 10.0, "p99": 10.0})
 
     def test_too_few_left_is_none(self):
         records = [{"ttft_ms": 1.0, "tpot_ms": None, "out_tokens": 1, "index": i} for i in range(5)]
-        self.assertIsNone(summarize_serve(records, 1.0, "nearest", closed_concurrency=3)["steady_ttft_ms"])
+        self.assertIsNone(summarize_serve(records, 1.0, closed_concurrency=3)["steady_ttft_ms"])
 
     def test_open_load_has_no_steady_key(self):
         records = [{"ttft_ms": 1.0, "tpot_ms": None, "out_tokens": 1}]
-        self.assertNotIn("steady_ttft_ms", summarize_serve(records, 1.0, "nearest"))
+        self.assertNotIn("steady_ttft_ms", summarize_serve(records, 1.0))
 
     def test_helper_counts_by_dispatch_index(self):
         self.assertEqual(steady_ttfts([(0, 9.0), (3, 1.0), (2, 2.0), (4, 3.0)], 2), [1.0, 2.0, 3.0])
@@ -227,9 +221,9 @@ class BurstRecoveryTest(unittest.TestCase):
         recs = [{"arrival_s": t, "ttft_ms": 9000.0} for t in range(0, 10)]
         self.assertEqual(burst_recovery(recs, 1000.0, 5.0), (None, 9000.0))
 
-    def test_bucket_p99_is_nearest_rank(self):
+    def test_bucket_p99_is_linear(self):
         recs = [{"arrival_s": 0.0, "ttft_ms": float(v)} for v in range(1, 11)]
-        self.assertEqual(burst_recovery(recs, 1.0, 5.0), (None, 10.0))
+        self.assertEqual(burst_recovery(recs, 1.0, 5.0), (None, 9.91))
 
     def test_no_records_or_no_sla(self):
         self.assertEqual(burst_recovery([], 1000.0), (None, None))
@@ -933,14 +927,16 @@ class TestOpenLoopUnits(unittest.TestCase):
         b = [row(2, 0, 0.0, 2.0, 50, None), row(2, 1, 2.0, 5.0, 150, 100)]
         mix = workload_mix(a + b, a + b, [1, 2], {1: "short", 2: "long"})
         self.assertEqual(mix["requests"], 5)
-        self.assertEqual(mix["input_tokens"], {"p10": 50, "p50": 150, "p90": 300, "mean": 160.0})
+        self.assertEqual(mix["input_tokens"], {"p10": 70.0, "p50": 150.0, "p90": 260.0, "mean": 160.0})
         self.assertEqual(mix["output_tokens"], {"p10": 10, "p50": 10, "p90": 10, "mean": 10.0})
         # Uncached 100, 50, 50 and 50; the row without a server count is left out.
-        self.assertEqual(mix["uncached_prefill_tokens"], {"p10": 50, "p50": 50, "p90": 100, "mean": 62.5})
+        self.assertEqual(mix["uncached_prefill_tokens"], {"p10": 50.0, "p50": 50.0, "p90": 85.0, "mean": 62.5})
         waits = mix["tool_wait_s"]
-        for stat, want in (("p10", 0.0), ("p50", 0.2), ("p90", 0.5), ("mean", 0.7 / 3)):
+        for stat, want in (("p10", 0.04), ("p50", 0.2), ("p90", 0.44), ("mean", 0.7 / 3)):
             self.assertAlmostEqual(waits[stat], want)
-        self.assertEqual(mix["session_turns"], {"p10": 2, "p50": 2, "p90": 3, "mean": 2.5})
+        turns = mix["session_turns"]
+        for stat, want in (("p10", 2.1), ("p50", 2.5), ("p90", 2.9), ("mean", 2.5)):
+            self.assertAlmostEqual(turns[stat], want)
         self.assertEqual(mix["plays_by_stratum"], {"short": 1, "long": 1})
 
     def test_a_last_bin_under_half_a_bin_folds_into_the_one_before(self):
@@ -969,9 +965,11 @@ class TestOpenLoopUnits(unittest.TestCase):
             next(r for r in rows if (r.session_id, r.turn_index) == (sid, turn)).ttft = ttft
         s = steady_section(rows, times, concurrency=2, bin_s=4.0)
         # The first sessions' turn 0 on the cold cache: 300 ms and 500 ms.
-        self.assertEqual(s["first_turn_ttft_ms"], {"n": 2, 50: 300.0, 90: 500.0, 99: 500.0})
+        self.assertEqual(s["first_turn_ttft_ms"], {"n": 2, 50: 400.0, 90: 480.0, 99: 498.0})
         # Sent before the window opened at 3 s: S0's and S1's three turns, 10 ms apart from the two cold ones.
-        self.assertEqual(s["ramp"]["ttft_ms"], {"n": 6, 50: 10.0, 90: 500.0, 99: 500.0})
+        ramp = s["ramp"]["ttft_ms"]
+        self.assertEqual((ramp["n"], ramp[50], ramp[90]), (6, 10.0, 400.0))
+        self.assertAlmostEqual(ramp[99], 490.0)
         self.assertEqual(s["ttft_ms"][99], 10.0)
         # Without a window there is no ramp, but the first turns still count.
         short = {sid: t for sid, t in times.items() if sid < 4}
@@ -995,7 +993,7 @@ class TestOpenLoopUnits(unittest.TestCase):
                 times[sid], agent_of[sid] = (t, t, t + 0.005), agent
                 sid += 1
         s = steady_section(rows, times, concurrency=4, agent_of=agent_of)
-        self.assertEqual(s["first_turn_ttft_ms"], {"n": 4, 50: 100.0, 90: 300.0, 99: 300.0})
+        self.assertEqual(s["first_turn_ttft_ms"], {"n": 4, 50: 150.0, 90: 270.0, 99: 297.0})
         self.assertEqual(steady_section(rows, times, concurrency=4)["first_turn_ttft_ms"][99], 1.0)
 
     def test_the_window_takes_a_request_by_its_send_not_its_slot_grant(self):

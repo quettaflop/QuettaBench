@@ -163,3 +163,7 @@ Run `python3 -m pytest tests/golden -q`. `QBENCH_GOLDEN_REGEN=1` rewrites the fi
 2026-10-12: no fixture changed. `RunWriter` writes `requests.jsonl` rows on one background thread in append order, so a slow disk never blocks the event loop; a hard kill keeps every row already written, which is every row older than a few milliseconds, and a failed row write marks the run failed.
 
 2026-10-19: `mooncake_readers.json` gains `file_sha256` in each reader's `source_meta`, the sha256 of the file a single-turn trace replayed, so a run names the exact file and a path source can be met against the manifest; no value moved.
+
+2026-11-29: `percentiles.json` loses the nearest-rank columns `compare_pct` and `compare_pcts`: qbench keeps one percentile method, linear interpolation as `vllm bench serve` computes it with `np.percentile`. `pcts` now holds the linear values `metrics_percentile` already held; no linear value moved.
+
+2026-11-29: `aggregate_summary.json` gains `percentile_method: linear`, which the summary now states itself instead of serve stamping it on afterwards; no value moved.

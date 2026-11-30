@@ -1,18 +1,12 @@
 {
  "arange_1000": {
-  "compare_pct": {
-   "p50": 499.0,
-   "p90": 899.0,
-   "p95": 949.0,
-   "p99": 989.0
-  },
-  "compare_pcts": {
-   "p50": 499.0,
-   "p90": 899.0,
-   "p95": 949.0,
-   "p99": 989.0
-  },
   "metrics_percentile": {
+   "p50": 499.5,
+   "p90": 899.1,
+   "p95": 949.05,
+   "p99": 989.01
+  },
+  "pcts": {
    "p50": 499.5,
    "p90": 899.1,
    "p95": 949.05,
@@ -20,29 +14,13 @@
   }
  },
  "empty": {
-  "compare_pct": {
-   "p50": {
-    "error": "ValueError",
-    "message": "nearest-rank percentile of no values"
-   },
-   "p90": {
-    "error": "ValueError",
-    "message": "nearest-rank percentile of no values"
-   },
-   "p95": {
-    "error": "ValueError",
-    "message": "nearest-rank percentile of no values"
-   },
-   "p99": {
-    "error": "ValueError",
-    "message": "nearest-rank percentile of no values"
-   }
-  },
-  "compare_pcts": {
-   "error": "ValueError",
-   "message": "nearest-rank percentile of no values"
-  },
   "metrics_percentile": {
+   "p50": 0.0,
+   "p90": 0.0,
+   "p95": 0.0,
+   "p99": 0.0
+  },
+  "pcts": {
    "p50": 0.0,
    "p90": 0.0,
    "p95": 0.0,
@@ -50,19 +28,13 @@
   }
  },
  "seven": {
-  "compare_pct": {
-   "p50": 7.0,
-   "p90": 13.0,
-   "p95": 13.0,
-   "p99": 13.0
-  },
-  "compare_pcts": {
-   "p50": 7.0,
-   "p90": 13.0,
-   "p95": 13.0,
-   "p99": 13.0
-  },
   "metrics_percentile": {
+   "p50": 7.0,
+   "p90": 11.8,
+   "p95": 12.399999999999999,
+   "p99": 12.879999999999999
+  },
+  "pcts": {
    "p50": 7.0,
    "p90": 11.8,
    "p95": 12.399999999999999,
@@ -70,19 +42,13 @@
   }
  },
  "single": {
-  "compare_pct": {
-   "p50": 42.0,
-   "p90": 42.0,
-   "p95": 42.0,
-   "p99": 42.0
-  },
-  "compare_pcts": {
-   "p50": 42.0,
-   "p90": 42.0,
-   "p95": 42.0,
-   "p99": 42.0
-  },
   "metrics_percentile": {
+   "p50": 42.0,
+   "p90": 42.0,
+   "p95": 42.0,
+   "p99": 42.0
+  },
+  "pcts": {
    "p50": 42.0,
    "p90": 42.0,
    "p95": 42.0,
@@ -90,19 +56,13 @@
   }
  },
  "ties": {
-  "compare_pct": {
-   "p50": 2.0,
-   "p90": 3.0,
-   "p95": 3.0,
-   "p99": 3.0
-  },
-  "compare_pcts": {
-   "p50": 2.0,
-   "p90": 3.0,
-   "p95": 3.0,
-   "p99": 3.0
-  },
   "metrics_percentile": {
+   "p50": 2.0,
+   "p90": 2.6,
+   "p95": 2.8,
+   "p99": 2.96
+  },
+  "pcts": {
    "p50": 2.0,
    "p90": 2.6,
    "p95": 2.8,
@@ -110,19 +70,13 @@
   }
  },
  "two": {
-  "compare_pct": {
-   "p50": 10.0,
-   "p90": 20.0,
-   "p95": 20.0,
-   "p99": 20.0
-  },
-  "compare_pcts": {
-   "p50": 10.0,
-   "p90": 20.0,
-   "p95": 20.0,
-   "p99": 20.0
-  },
   "metrics_percentile": {
+   "p50": 15.0,
+   "p90": 19.0,
+   "p95": 19.5,
+   "p99": 19.900000000000002
+  },
+  "pcts": {
    "p50": 15.0,
    "p90": 19.0,
    "p95": 19.5,

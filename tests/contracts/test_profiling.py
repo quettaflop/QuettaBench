@@ -344,15 +344,16 @@ class SoftmaxFamilies(unittest.TestCase):
         self.assertIn("topk_sigmoid", families["softmax (MoE routing)"]["note"])
         self.assertNotIn("note", families["softmax (standalone)"])
 
-    def test_per_call_percentiles_are_nearest_rank_over_every_call_in_the_family(self):
+    def test_per_call_percentiles_are_linear_over_every_call_in_the_family(self):
         families, out = self.summary(steps=2)
         standalone = families["softmax (standalone)"]
-        self.assertEqual(out["per_call_percentile_method"], "nearest")
+        self.assertEqual(out["per_call_percentile_method"], "linear")
         self.assertAlmostEqual(standalone["total_ms"], 0.0055)
         self.assertAlmostEqual(standalone["ms_per_step"], 0.00275)
         self.assertAlmostEqual(standalone["us_per_call_mean"], 0.55)
-        self.assertAlmostEqual(standalone["us_per_call_p50"], 0.5)
-        self.assertAlmostEqual(standalone["us_per_call_p99"], 1.0)
+        # Calls of 0.1 to 1.0 us in steps of 0.1.
+        self.assertAlmostEqual(standalone["us_per_call_p50"], 0.55)
+        self.assertAlmostEqual(standalone["us_per_call_p99"], 0.991)
         self.assertAlmostEqual(standalone["share_pct"], 100.0 * 5500 / 7950)
 
     def test_a_subtracted_window_has_no_per_call_percentiles(self):

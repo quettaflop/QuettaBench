@@ -10,7 +10,7 @@ from pathlib import Path
 
 from quettabench.engines import launcher
 from quettabench.metrics.results import write_atomic
-from quettabench.metrics.summary import counter_total, parse_prometheus, percentile
+from quettabench.metrics.summary import PERCENTILE_METHOD, counter_total, parse_prometheus, percentile
 
 # vLLM renamed gpu_prefix_cache_* to prefix_cache_*; the old names are still read.
 # (hits, queries) in tokens. SGLang's pair counts each finished request's prompt and its cached part, every cache tier
@@ -102,8 +102,6 @@ FAMILY_NOTES = {
     "softmax (MoE routing)": "topkGating also runs topk_sigmoid routing; its short name does not say which",
     "KDA / attention (fused)": "softmax runs inside these kernels with no kernel boundary, so it has no time here",
 }
-# Per-call percentiles are nearest-rank, as the serve summary publishes.
-PER_CALL_PERCENTILE = "nearest"
 
 
 def _merged(intervals):
@@ -120,8 +118,8 @@ def per_call(count, total_ns, durations_ns):
     """A family's per-call figures; a subtracted window has no calls of its own, so no percentiles."""
     p50 = p99 = None
     if durations_ns:
-        p50 = percentile(durations_ns, 50, PER_CALL_PERCENTILE) / 1e3
-        p99 = percentile(durations_ns, 99, PER_CALL_PERCENTILE) / 1e3
+        p50 = percentile(durations_ns, 50) / 1e3
+        p99 = percentile(durations_ns, 99) / 1e3
     return {
         "calls": count,
         "total_ms": total_ns / 1e6,
@@ -285,7 +283,7 @@ def kernel_summary(results_dir, steps, window=None, subtract=None, top=25, gap_u
         "steps": n,
         "launches_per_step": sum(c for c, _ in kernels.values()) / n,
         "kernel_ms_per_step": total_ns / 1e6 / n,
-        "per_call_percentile_method": PER_CALL_PERCENTILE,
+        "per_call_percentile_method": PERCENTILE_METHOD,
         "families": [
             {
                 "family": f,

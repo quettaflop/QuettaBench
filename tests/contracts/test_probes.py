@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import asyncio
 import contextlib
 import dataclasses
 import importlib
@@ -48,6 +49,27 @@ def recorded(argv, main, name="gemm", **kw):
         found = sorted(Path(td).rglob("run.json"))
         doc = json.loads(found[0].read_text()) if found else None
         return raised, doc, [str(p.relative_to(td)) for p in found]
+
+
+class DecodeGridCells(unittest.TestCase):
+    def test_a_shards_loop_lag_p99_is_the_upper_rank_its_gate_was_set_on(self):
+        # summarize_cell's 2 ms limit was set on the upper of the two samples a linear p99 falls between (9.91 here).
+        from quettabench.probes import serving_decode_grid
+
+        async def sampled(stop, out):
+            out.extend(float(v) for v in range(1, 11))
+            await stop.wait()
+
+        async def stream(*args):
+            return [0.0, 0.01]
+
+        spec = {"req": 0, "prompt_tokens": 4, "osl": 2, "nominal_T": 8, "cell_b": 1}
+        with (
+            mock.patch.object(serving_decode_grid, "_loop_lag_sampler", sampled),
+            mock.patch.object(serving_decode_grid, "_stream_once", stream),
+        ):
+            (row,) = asyncio.run(serving_decode_grid._run_shard([spec], 1, "k", "m", "ignore_eos", None))
+        self.assertEqual(row["lag_p99_ms"], 10.0)
 
 
 class RunRecorded(unittest.TestCase):

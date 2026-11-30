@@ -26,6 +26,7 @@ from ..metrics.results import goodput_probe_line, grid_event_line, print_grid_ta
 from ..metrics.step_fit import GIB, fit, fit_run
 from ..metrics.summary import (
     MIN_RECYCLED_WINDOW_S,
+    PERCENTILE_METHOD,
     SPEC_NOT_TOTALLED,
     BenchmarkSummary,
     acceptance,
@@ -82,11 +83,9 @@ class Summary:
     reason: str | None = None
 
     def to_dict(self):
-        """aggregate and per_turn percentiles are linear; serve/sla/burst nearest-rank."""
-        core = {**self.core.to_dict(), "percentile_method": "linear"} if self.core else {}
-        out = {**core, **self.sections}
+        out = {**(self.core.to_dict() if self.core else {}), **self.sections}
         if self.turns:
-            out["per_turn"] = [{**t.to_dict(), "percentile_method": "linear"} for t in self.turns]
+            out["per_turn"] = [t.to_dict() for t in self.turns]
         return out
 
 
@@ -274,6 +273,11 @@ LOOP_LAG_LIMIT_MS = 5.0
 GC_FREEZE_INTERVAL_S = 1.0
 
 
+# Loop-lag percentiles are not linear: each is the first sample, in order, whose wall time brings the total to that
+# share. The lag gates' limits were set on them.
+LOOP_LAG_METHOD = "time-weighted upper rank"
+
+
 def loop_lag_ms(samples) -> dict | None:
     """Loop lag percentiles for the client section and the window gates, each sample weighted by the wall time it
     spans so a 1 s stall weighs 1 s rather than one sample."""
@@ -291,7 +295,7 @@ def loop_lag_ms(samples) -> dict | None:
         return spans[-1][0] * 1000
 
     mean = sum(lag * w for lag, w in spans) / total * 1000
-    return {"50": at(0.5), "99": at(0.99), "max": spans[-1][0] * 1000, "mean": mean}
+    return {"50": at(0.5), "99": at(0.99), "max": spans[-1][0] * 1000, "mean": mean, "method": LOOP_LAG_METHOD}
 
 
 class _Timespec(ctypes.Structure):
@@ -487,7 +491,7 @@ def client_stall_reasons(pairs, client) -> list[str]:
     worst = None
     for name, (measured, corrected) in bounds.items():
         for p in BOUND_PERCENTILES:
-            m, c = percentile(measured, p, "linear"), percentile(corrected, p, "linear")
+            m, c = percentile(measured, p), percentile(corrected, p)
             share = (m - c) / m if m > 0 else 0.0
             if share > LATENCY_BIAS_LIMIT and (worst is None or share > worst[0]):
                 worst = (share, name, p, m, c)
@@ -506,7 +510,7 @@ def mean_lag_reasons(lag, ttfts_ms) -> list[str]:
     chunk late by that."""
     if not lag or not ttfts_ms:
         return []
-    p50, mean = percentile(ttfts_ms, 50, "linear"), lag.get("mean")
+    p50, mean = percentile(ttfts_ms, 50), lag.get("mean")
     if p50 > 0 and mean is not None and mean > LATENCY_BIAS_LIMIT * p50:
         return [
             f"client event loop late by {lag['mean']:.2f} ms on average, over {LATENCY_BIAS_LIMIT:.0%} of TTFT p50 "
@@ -730,7 +734,7 @@ def summary_sections(pairs, duration, mode, server_spec_decode=None, sessions=Fa
         return out
     # In a session run C caps agents, not requests in flight, and request indexes are not dispatch order.
     closed = mode.concurrency if mode.load == "closed" and not sessions else 0
-    s = out["serve"] = summarize_serve(records, duration, "nearest", closed)
+    s = out["serve"] = summarize_serve(records, duration, closed)
     if withheld:
         s.update(ttft_ms=None, tpot_ms=None, **({"steady_ttft_ms": None} if "steady_ttft_ms" in s else {}))
     if mode.sla_ttft_ms or mode.sla_tpot_ms:
@@ -756,7 +760,7 @@ def summary_sections(pairs, duration, mode, server_spec_decode=None, sessions=Fa
             "peak_ttft_p99": peak,
             "recovery_s": recovery,
             "target_ms": mode.sla_ttft_ms,
-            "percentile_method": "nearest",
+            "percentile_method": PERCENTILE_METHOD,
         }
     return out
 
@@ -803,7 +807,7 @@ def sweep(trace, driver, mode, writer, workload, request_id, plan):
         section = {"max_req_s": None, "speed": None, "fail_bound": fail_bound, "probes": probes}
         if not identity(plan, out.executed, plan.planned_keys(out.executed))["match"]:
             return out, {**section, "iterations": len(probes) + 1}
-        s = summarize_serve(serve_records(out.pairs, True), out.duration, "nearest")
+        s = summarize_serve(serve_records(out.pairs, True), out.duration)
         failed = failed_count(out.pairs)
         stalled = not failed and client_stall_reasons(out.pairs, out.client)
         bound = ["client_stall"] if stalled else sla_verdict(s, mode.sla_ttft_ms, mode.sla_tpot_ms, failed)

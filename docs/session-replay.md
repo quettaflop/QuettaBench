@@ -75,6 +75,6 @@ The README has the short version. This file is the reference: what each field me
 - TTFT ends at the first chunk with choices; E2EL ends at the last chunk, the finish chunk included (vllm bench serve's rule). AIPerf starts at the first chunk with content, so it skips an empty role chunk.
 - The usage chunk, `[DONE]` and the close come after, in `stream_closed_s`.
 - `server_cache_hit_rate` is the engine's reported cached-token share (vLLM: `--enable-prompt-tokens-details`). The per-turn `cache_hit_rate` is the ceiling an ideal cache could reach, not a hit.
-- Percentiles are nearest-rank: the ceil(p/100 * n)-th value.
+- Percentiles interpolate linearly between the two nearest ranks, numpy's default, as `vllm bench serve` computes them (`np.percentile`, `benchmarks/serve.py:786-806` at v0.34.0), and each request and latency section states `percentile_method: linear`; the client loop-lag distribution keeps its own method (Validity, above). A run.json written before 29 Nov states `nearest` in its serve, steady, sla and burst sections; compare does not rank it against a linear run, and its per-request rows give either method.
 - TPOT is (e2el - ttft) / (output tokens - 1), none under 2 tokens (vllm bench serve's rule); the serve section states it as `tpot_rule` beside its `percentile_method` (run.json schema 2).
 - Every row of `requests.jsonl` carries its raw events on the run clock (`sent_at_ms`, `ttft_ms`, `itl_ms`, `stream_closed_ms`, `completed_at_ms`), so any timeline can be rebuilt.
