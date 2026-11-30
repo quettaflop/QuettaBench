@@ -914,6 +914,10 @@ class InProcessDriver(Driver):
     def tokenizer(self):
         return self.llm().get_tokenizer()
 
+    @property
+    def score_dtype(self):
+        return getattr(getattr(getattr(self._llm, "llm_engine", None), "model_config", None), "dtype", None)
+
     def generate(self, prompts, max_tokens):
         """Greedy, ignoring EOS, so every prompt decodes exactly max_tokens."""
         from vllm import SamplingParams
@@ -937,7 +941,9 @@ class InProcessDriver(Driver):
         """return_outputs="logits" scores instead and times nothing."""
         if return_outputs == "logits":
             outs = self.score([r.prompt_token_ids for r in requests])
-            for r, out in zip(requests, outs):
+            for r, out in zip(requests, outs, strict=True):
+                if out.prompt_token_ids != r.prompt_token_ids:
+                    raise ValueError("vLLM scored other prompt token ids than were sent")
                 yield RequestResult(
                     success=True,
                     input_tokens=r.prompt_len,
@@ -996,6 +1002,10 @@ class ReferenceDriver(Driver):
     def __init__(self, spec):
         self.spec = spec
         self._model = None
+
+    @property
+    def score_dtype(self):
+        return getattr(self._model, "dtype", None)
 
     @property
     def version(self):

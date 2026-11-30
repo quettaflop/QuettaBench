@@ -925,25 +925,224 @@ class Logit(unittest.TestCase):
         rows = compare.logit([logit_row(0, [5, 9], [0, 0], [-0.1, -0.2])], ref)
         self.assertEqual(rows[-1]["verdict"], "FAIL")
 
+    def test_the_logprob_delta_p95_is_the_linear_percentile(self):
+        ours = [logit_row(0, [5, 6, 7, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -10.4])]
+        self.assertAlmostEqual(compare.logit(ours, REF)[-1]["delta_p95"], 8.5)
+
+    def test_missing_prompts_or_positions_are_withheld(self):
+        other = [logit_row(1, [5, 6, 7, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -0.4])]
+        short = [logit_row(0, [5, 6], [0, 0], [-0.1, -0.2])]
+        for ours in (other, short, [*REF, *other]):
+            with self.subTest(ours=ours):
+                self.assertEqual(compare.logit(ours, REF)[-1]["verdict"], "WITHHELD")
+
 
 class Band(unittest.TestCase):
     ONE_FLIP = [logit_row(0, [5, 9, 7, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -0.4])]
     TWO_FLIPS = [logit_row(0, [1, 9, 7, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -0.4])]
 
     def test_inside_the_worst_floor_run_passes(self):
-        row = compare.band(self.ONE_FLIP, REF, [REF, self.TWO_FLIPS])
+        row = compare.band_counts(self.ONE_FLIP, REF, [REF, self.TWO_FLIPS])
         self.assertEqual((row["flips"], row["floor_flips"], row["verdict"]), (1, [0, 2], "PASS"))
         self.assertEqual(
-            compare.render_agreement([row]), ["BAND verdict=PASS flips=1 floor=2 floor_runs=0,2 positions=4"]
+            compare.render_agreement([row]), ["BAND verdict=PASS flips=1 floor=2 floor_flips=0,2 positions=4"]
         )
 
     def test_above_the_floor_fails(self):
-        row = compare.band(self.TWO_FLIPS, REF, [self.ONE_FLIP])
-        self.assertEqual(row["verdict"], "FAIL")
+        self.assertEqual(compare.band_counts(self.TWO_FLIPS, REF, [self.ONE_FLIP])["verdict"], "FAIL")
 
     def test_different_position_counts_are_withheld(self):
         short = [logit_row(0, [5, 6], [0, 0], [-0.1, -0.2])]
-        self.assertEqual(compare.band(self.ONE_FLIP, REF, [short])["verdict"], "WITHHELD")
+        self.assertEqual(compare.band_counts(self.ONE_FLIP, REF, [short])["verdict"], "WITHHELD")
+
+    def test_rows_without_run_records_are_withheld(self):
+        runs = [compare.ScoredRun(name, {}, rows) for name, rows in (("ours", self.ONE_FLIP), ("anchor", REF))]
+        self.assertEqual(compare.band(*runs, [compare.ScoredRun("floor", {}, REF)])["verdict"], "WITHHELD")
+
+
+class FidelityCoverage(unittest.TestCase):
+    """compare's verdicts on run dirs: every prompt and position present, the run's own plan, one checkpoint."""
+
+    PARENT, CHILD = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def run_dir(self, name, prompts=("first", "second"), positions=2, status="ok", version="test", *,
+                plan=("first", "second"), engine="vllm", dtype="bfloat16", observed=None, checkpoint=PARENT,
+                layers=None, derivation=None):  # fmt: skip
+        path = self.root / name
+        path.mkdir()
+        run = {
+            "config": {
+                "engine": {"name": engine, "tp": 1, "dtype": dtype, "layers": layers},
+                "grid": {"cells": [[3, 2]]},
+                "mode": {"return_outputs": "logits"},
+            },
+            "provenance": {
+                "started": f"2026-11-28T00:00:00.{len(list(self.root.iterdir())):06d}+00:00",
+                "finished": "2026-11-29T00:00:00+00:00",
+                "engine_version": version,
+                "scored_checkpoint": checkpoint,
+                "scored_derivation": derivation,
+            },
+            "run_status": {"status": status},
+            "summary": {"grid": {"events": [], "score_plan": {"3x2": list(plan)}, "score_dtype": observed or dtype}},
+        }
+        (path / "run.json").write_text(json.dumps(run))
+        scores = {"argmax": [1] * positions, "top2_gap": [1.0] * positions, "logprob": [-0.5] * positions}
+        if engine == "reference":
+            scores["cuda_matmul_precision"] = "ieee"
+        cell = {"ctx": 3, "bs": 2, "tp": 1, "phase": "logits"}
+        rows = ({"success": True, "sent_digest": p, "cell": cell, "logits": scores} for p in prompts)
+        (path / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return str(path)
+
+    def edit_rows(self, path, edit):
+        f = Path(path) / "requests.jsonl"
+        rows = [json.loads(line) for line in f.read_text().splitlines()]
+        edit(rows)
+        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def verdicts(self, args, exit_code):
+        out = self.root / "report.json"
+        with mock.patch("builtins.print"):
+            try:
+                compare.main([*args, "--json", str(out)])
+                code = 0
+            except SystemExit as stop:
+                code = stop.code
+        self.assertEqual(code, exit_code)
+        return [r["verdict"] for r in json.loads(out.read_text())["agreement"] if "verdict" in r]
+
+    def anchor(self, name="anchor", **kw):
+        return self.run_dir(name, engine="reference", dtype="float32", **kw)
+
+    def test_full_evidence_passes(self):
+        cut = {"parent": self.PARENT, "child": self.CHILD, "layers": 13}
+        ours = self.run_dir("ours", dtype="auto", observed="bfloat16", checkpoint=self.CHILD, derivation=cut)
+        floor = self.run_dir("floor", engine="reference", layers=13)
+        self.assertEqual(self.verdicts([ours, self.anchor(layers=13), "--floor", floor], 0), ["PASS", "PASS"])
+
+    def test_missing_evidence_on_either_side_withholds(self):
+        good = self.run_dir("good")
+        for name, kw in (
+            ("position", {"positions": 1}),
+            ("prompt", {"prompts": ["first"]}),
+            ("failed", {"status": "failed"}),
+            ("version", {"version": None}),
+        ):
+            bad = self.run_dir(name, **kw)
+            for pair in ([bad, good], [good, bad], [bad, bad]):
+                with self.subTest(name=name, pair=pair):
+                    self.assertEqual(self.verdicts(pair, 1), ["WITHHELD"])
+
+    def test_invalid_scores_withhold(self):
+        good = self.run_dir("good")
+        for field, value in (("argmax", None), ("top2_gap", -1), ("logprob", float("nan"))):
+            bad = self.run_dir(field)
+            self.edit_rows(bad, lambda rows, f=field, v=value: rows[0]["logits"][f].__setitem__(0, v))
+            with self.subTest(field=field):
+                self.assertEqual(self.verdicts([bad, good], 1), ["WITHHELD"])
+
+    def test_each_run_must_score_its_own_plan_in_order(self):
+        for label, sent in (("repeat", ["first", "first"]), ("swap", ["second", "first"])):
+            ours = self.run_dir(f"{label}-ours", prompts=sent)
+            floor = self.run_dir(f"{label}-floor", engine="reference", prompts=sent)
+            with self.subTest(label=label):
+                args = [ours, self.anchor(f"{label}-anchor", prompts=sent), "--floor", floor]
+                self.assertEqual(self.verdicts(args, 1), ["WITHHELD", "WITHHELD"])
+        clone = ["first", "first"]
+        ours = self.run_dir("clone", prompts=clone, plan=clone)
+        anchor = self.anchor("clone-anchor", prompts=clone, plan=clone)
+        floor = self.run_dir("clone-floor", engine="reference", prompts=clone, plan=clone)
+        self.assertEqual(self.verdicts([ours, anchor, "--floor", floor], 0), ["PASS", "PASS"])
+
+    def test_wrong_floor_engine_is_reported_before_missing_matmul_precision(self):
+        ours, anchor, floor = self.run_dir("ours"), self.anchor(), self.run_dir("vllm-floor")
+        self.assertEqual(self.verdicts([ours, anchor, "--floor", floor], 1), ["PASS", "WITHHELD"])
+        band = json.loads((self.root / "report.json").read_text())["agreement"][-1]
+        self.assertIn("a floor must be a reference run", band["reason"])
+
+    def test_every_floor_must_match_the_anchor_and_the_candidate(self):
+        ours, anchor = self.run_dir("ours"), self.anchor()
+        first = self.run_dir("first", engine="reference")
+        for field, value in (
+            ("checkpoint", self.CHILD),
+            ("checkpoint", None),
+            ("dtype", "float16"),
+            ("observed", "float32"),
+            ("engine", "vllm"),
+            ("layers", 4),
+            ("version", "other"),
+            ("prompts", ["first", "third"]),
+            ("status", "failed"),
+        ):
+            floor = self.run_dir(f"floor-{field}-{value}", **{"engine": "reference", field: value})
+            with self.subTest(field=field, value=value):
+                self.assertEqual(
+                    self.verdicts([ours, anchor, "--floor", first, "--floor", floor], 1), ["PASS", "WITHHELD"]
+                )
+
+    def test_the_anchor_and_the_candidates_dtype_must_be_known(self):
+        floor = self.run_dir("floor", engine="reference")
+        ours, anchor = self.run_dir("ours"), self.anchor()
+        for name, args in (
+            ("unresolved", [self.run_dir("unresolved", dtype="auto"), anchor]),
+            ("wrong-role", [ours, self.run_dir("wrong-role", dtype="float32")]),
+            ("wrong-precision", [ours, self.run_dir("wrong-precision", engine="reference")]),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.verdicts([*args, "--floor", floor], 1), ["PASS", "WITHHELD"])
+        legacy = self.anchor("legacy", checkpoint=None)
+        self.assertEqual(self.verdicts([ours, legacy, "--floor", floor], 1), ["WITHHELD", "WITHHELD"])
+
+    def test_a_cut_dir_stands_for_its_parent_only_through_its_own_lineage(self):
+        anchor, floor = self.anchor(layers=13), self.run_dir("floor", engine="reference", layers=13)
+        for n, lineage in enumerate(
+            (
+                None,
+                {"parent": self.PARENT, "child": self.PARENT, "layers": 13},
+                {"parent": self.PARENT, "child": self.CHILD, "layers": 12},
+            )
+        ):
+            ours = self.run_dir(f"cut-{n}", checkpoint=self.CHILD, derivation=lineage)
+            with self.subTest(lineage=lineage):
+                self.assertEqual(self.verdicts([ours, anchor, "--floor", floor], 1), ["WITHHELD", "WITHHELD"])
+
+    def test_positive_log_probability_withholds_a_floor(self):
+        ours, anchor = self.run_dir("ours"), self.anchor()
+        floor = self.run_dir("floor", engine="reference")
+        self.edit_rows(floor, lambda rows: rows[0]["logits"]["logprob"].__setitem__(0, 1))
+        self.assertEqual(self.verdicts([ours, anchor, "--floor", floor], 1), ["PASS", "WITHHELD"])
+        self.assertEqual(self.verdicts([floor, anchor], 1), ["WITHHELD"])
+
+    def test_explicit_pt_cannot_reuse_a_legacy_checkpoint_claim(self):
+        ours, anchor = self.run_dir("ours"), self.anchor()
+        floor = self.run_dir("floor", engine="reference")
+        record = Path(ours, "run.json")
+        run = json.loads(record.read_text())
+        for key in ("load_format", "load-format"):
+            with self.subTest(key=key):
+                run["config"]["engine"]["extra"] = {"vllm": {key: "pt"}}
+                record.write_text(json.dumps(run))
+                self.assertEqual(self.verdicts([ours, anchor, "--floor", floor], 1), ["WITHHELD", "WITHHELD"])
+                report = json.loads((self.root / "report.json").read_text())
+                self.assertTrue(
+                    all("load_format=pt" in row["reason"] for row in report["agreement"] if "verdict" in row)
+                )
+
+    def test_band_report_names_the_floor_for_each_flip_count(self):
+        ours, anchor = self.run_dir("ours"), self.anchor()
+        floor1, floor2 = (self.run_dir(k, engine="reference") for k in ("first", "second"))
+        self.edit_rows(floor1, lambda rows: rows[0]["logits"]["argmax"].__setitem__(0, 2))
+        self.assertEqual(self.verdicts([ours, anchor, "--floor", floor1, "--floor", floor2], 0), ["PASS", "PASS"])
+        band = json.loads((self.root / "report.json").read_text())["agreement"][-1]
+        self.assertEqual(band["floor_flips"], [1, 0])
+        self.assertEqual([f["path"] for f in band["floor_runs"]], [floor1, floor2])
+        self.assertTrue(all(f["finished"] == "2026-11-29T00:00:00+00:00" for f in band["floor_runs"]))
 
 
 NOW = calendar.timegm(time.strptime("2026-09-21T14:13:20Z", "%Y-%m-%dT%H:%M:%SZ")) + 2.5 * 86400

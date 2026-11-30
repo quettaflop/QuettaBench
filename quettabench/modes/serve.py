@@ -904,6 +904,10 @@ def identity(plan, executed, planned, not_sent=()) -> dict:
 def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     if mode.grid:
         record, steps, rows = run_grid(trace, driver, writer.cfg, writer)
+        if "score_plan" in record:
+            # The dtype the scoring model loaded in; compare's BAND holds floors to it.
+            dtype = getattr(driver, "score_dtype", None)
+            record["score_dtype"] = None if dtype is None else str(dtype).removeprefix("torch.")
         summary = Summary(None, rows, sections={"grid": record})
         writer.finish(summary.to_dict(), steps=steps)
         return summary
@@ -1210,8 +1214,6 @@ def measure_cell(driver, writer, mode, steps, prompts, cell):
             token_ids=lambda r: r.generated_token_ids[:TEXT_TOKENS],
             text=lambda r: r.generated_text,
         )
-    if mode.return_outputs == "logits":
-        score(driver, writer, prompts, cell)
     batch(max(steps), "warm")
     out = []
     for attempt in range(mode.fit_attempts):
@@ -1225,13 +1227,18 @@ def measure_cell(driver, writer, mode, steps, prompts, cell):
     return out
 
 
-def score(driver, writer, prompts, cell):
+def score(driver, writer, prompts, cell, record):
+    """The cell's prompt digests go into record's score_plan before the driver sees the requests; each row carries the
+    digest of what was scored, so compare catches a prompt the driver repeated or swapped."""
     requests = [Request(ids, len(ids)) for ids in prompts]
-    for r in driver.run(
+    record.setdefault("score_plan", {})[f"{cell['ctx']}x{cell['bs']}"] = [sent_digest(r) for r in requests]
+    results = driver.run(
         requests, cell={**cell, "step_point": None, "phase": "logits", "attempt": None}, return_outputs="logits"
-    ):
-        r.excluded_from_summary = True
-        writer.append(r)
+    )
+    for request, result in zip(requests, results, strict=True):
+        result.excluded_from_summary = True
+        result.sent_digest = sent_digest(request)
+        writer.append(result)
 
 
 def score_grid(trace, driver, cfg, writer):
@@ -1244,7 +1251,7 @@ def score_grid(trace, driver, cfg, writer):
             record["events"].append(event)
             print(grid_event_line(record, event), flush=True)
         else:
-            score(driver, writer, trace.cell_prompts(ctx, bs)[0], {"ctx": ctx, "bs": bs, "tp": cfg.engine.tp})
+            score(driver, writer, trace.cell_prompts(ctx, bs)[0], {"ctx": ctx, "bs": bs, "tp": cfg.engine.tp}, record)
     return record, None, []
 
 
@@ -1327,7 +1334,10 @@ def run_grid(trace, driver, cfg, writer):
             if cycled:
                 run["events"].append({"event": "cycled", "ctx": ctx, "bs": bs})
                 shown = print_grid_tag_lines(run, shown)
-            cell_rows = measure_cell(driver, writer, mode, steps, prompts, {"ctx": ctx, "bs": bs, "tp": engine.tp})
+            cell = {"ctx": ctx, "bs": bs, "tp": engine.tp}
+            if mode.return_outputs == "logits":
+                score(driver, writer, prompts, cell, run)
+            cell_rows = measure_cell(driver, writer, mode, steps, prompts, cell)
             rows += cell_rows
             (step,) = fit_run(cell_rows, eval_pos, kv_bytes_per_token, engine.weights_gib)
             run["events"].append({"event": "result", "ctx": ctx, "bs": bs, "step": step})

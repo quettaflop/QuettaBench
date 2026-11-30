@@ -1386,6 +1386,28 @@ class Halves(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exceeds the checkpoint's 4 layers"):
                 deep.model()
 
+    def test_the_score_plan_is_frozen_before_the_driver_sees_a_request(self):
+        def repeat(requests, **kwargs):
+            requests[1].prompt_token_ids = requests[0].prompt_token_ids
+            return [RequestResult(success=True), RequestResult(success=True)]
+
+        writer, record = mock.Mock(), {}
+        serve.score(mock.Mock(run=repeat), writer, PROMPTS, LOGITS_CELL, record)
+        first, second = record["score_plan"]["5x2"]
+        self.assertNotEqual(first, second)
+        self.assertEqual([c.args[0].sent_digest for c in writer.append.call_args_list], [first, first])
+
+    def test_vllm_must_score_the_prompt_it_was_sent(self):
+        with compare_path(stubs=True):
+            fresh_import("vllm")
+            driver = InProcessDriver(LaunchSpec(adapter="vllm", engine_kwargs={"model": "m"}))
+            first, _ = driver.score(PROMPTS)
+            with (
+                mock.patch.object(driver, "score", return_value=[first, first]),
+                self.assertRaisesRegex(ValueError, "other prompt token ids"),
+            ):
+                list(driver.run(requests(), cell=LOGITS_CELL, return_outputs="logits"))
+
     def test_summaries_line_up(self):
         with compare_path(stubs=True):
             ours, ref = self.vllm_rows(), self.reference_rows()
@@ -1404,6 +1426,38 @@ class Halves(unittest.TestCase):
 
 
 class Recipe(unittest.TestCase):
+    def test_config_named_weights_withhold_fidelity_with_the_recorded_reason(self):
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td, "weights")
+            model.mkdir()
+            (model / "config.json").write_text(json.dumps({**DENSE_CONFIG, "transformers_weights": "alt.safetensors"}))
+            (model / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "one.safetensors"}}))
+            (model / "one.safetensors").write_bytes(b"vllm")
+            (model / "alt.safetensors").write_bytes(b"transformers")
+            for engine in ("vllm", "reference"):
+                sets = [
+                    "mode.grid=smoke",
+                    "mode.return_outputs=logits",
+                    f"engine.model={model}",
+                    f"engine.name={engine}",
+                    "engine.dtype=bfloat16",
+                    f"run_name={engine}",
+                ]
+                run = run_grid_cli(
+                    grid_argv("llama", *(arg for s in sets for arg in ("--set", s)), "--results-dir", td), {}
+                )
+                self.assertIsNone(run["exit"])
+                provenance = json.loads(Path(td, engine, "run.json").read_text())["provenance"]
+                self.assertIsNone(provenance["scored_checkpoint"])
+                self.assertIn("transformers_weights", provenance["scored_checkpoint_why"])
+            report = Path(td, "report.json")
+            with mock.patch("builtins.print"), self.assertRaises(SystemExit) as stop:
+                compare.main([str(Path(td, "vllm")), str(Path(td, "reference")), "--json", str(report)])
+            self.assertEqual(stop.exception.code, 1)
+            agreement = json.loads(report.read_text())["agreement"]
+            self.assertEqual(compare.verdicts(agreement, "FIDELITY"), ["WITHHELD"])
+            self.assertIn("transformers_weights", next(r["reason"] for r in agreement if r.get("check") == "FIDELITY"))
+
     def test_run_run_compare_is_fidelity_and_band_pass(self):
         with tempfile.TemporaryDirectory() as td:
             model = Path(td, "weights")
@@ -1413,8 +1467,8 @@ class Recipe(unittest.TestCase):
             sets = ["--set", "mode.grid=smoke", "--set", f"engine.model={model}", "--set", "engine.dtype=bfloat16"]
             for name, extra in (
                 ("ours", ["--set", "mode.return_outputs=logits"]),
-                ("ref", ["--set", "engine.name=reference"]),
-                ("truncated", ["--set", "engine.name=reference", "--set", "engine.layers=2"]),
+                ("ref", ["--set", "engine.name=reference", "--set", "engine.dtype=float32"]),
+                ("floor", ["--set", "engine.name=reference"]),
             ):
                 run = run_grid_cli(
                     grid_argv("llama", *sets, *extra, "--set", f"run_name={name}", "--results-dir", td), {}
@@ -1429,14 +1483,14 @@ class Recipe(unittest.TestCase):
                         str(Path(td, "ours")),
                         str(Path(td, "ref")),
                         "--floor",
-                        str(Path(td, "truncated")),
+                        str(Path(td, "floor")),
                         "--json",
                         str(Path(td, "x.json")),
                     ]
                 )
         self.assertIn("SUMMARY positions=99 argmax_agree=99 (100.00%)", out.getvalue())
         self.assertIn("FIDELITY verdict=PASS hard_disagreements=0", out.getvalue())
-        self.assertIn("BAND verdict=PASS flips=0 floor=0 floor_runs=0 positions=99", out.getvalue())
+        self.assertIn("BAND verdict=PASS flips=0 floor=0 floor_flips=0 positions=99", out.getvalue())
 
 
 RUNS = REPO / "configs" / "runs"

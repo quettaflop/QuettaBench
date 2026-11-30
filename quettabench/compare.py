@@ -4,6 +4,7 @@ import argparse
 import calendar
 import dataclasses
 import json
+import math
 import re
 import statistics
 import sys
@@ -17,6 +18,7 @@ import yaml
 from quettabench.config import env_map
 from quettabench.config.schema import MATCHED, config_diff, serving_style_compatible
 from quettabench.engines.launcher import LAUNCH_TOKEN
+from quettabench.metrics.summary import percentile
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIGS = REPO / "configs"
@@ -558,16 +560,25 @@ def greedy(ours_rows, theirs_rows):
     return rows
 
 
+def withheld_row(check, reason) -> dict:
+    return {"kind": "withheld", "check": check, "verdict": "WITHHELD", "reason": reason}
+
+
 def logit(ours_rows, theirs_rows):
     a, b = returned(ours_rows, "logits"), returned(theirs_rows, "logits")
-    keys = sorted(set(a) & set(b))
-    if not keys:
+    if not a and not b:
         return []
+    if a.keys() != b.keys():
+        return [withheld_row("FIDELITY", "the runs scored different prompts")]
     rows, total, agree, near_tie, deltas = [], 0, 0, 0, []
-    for key in keys:
+    for key in sorted(a):
         ours, ref = a[key], b[key]
-        for pos in range(min(len(ours["argmax"]), len(ref["argmax"]))):
+        n = len(ref.get("argmax") or ())
+        if not n or any(len(s.get(f) or ()) != n for s in (ours, ref) for f in ("argmax", "top2_gap", "logprob")):
+            return [withheld_row("FIDELITY", f"{key}: the runs scored different positions")]
+        for pos in range(n):
             total += 1
+            deltas.append(abs(ours["logprob"][pos] - ref["logprob"][pos]))
             if ours["argmax"][pos] == ref["argmax"][pos]:
                 agree += 1
             elif ref["top2_gap"][pos] <= NEAR_TIE_GAP:
@@ -583,8 +594,6 @@ def logit(ours_rows, theirs_rows):
                         "ours": ours["argmax"][pos],
                     }
                 )
-            if pos < len(ours["logprob"]) and pos < len(ref["logprob"]):
-                deltas.append(abs(ours["logprob"][pos] - ref["logprob"][pos]))
     hard = len(rows)
     deltas.sort()
     rows.append(
@@ -594,10 +603,10 @@ def logit(ours_rows, theirs_rows):
             "argmax_agree": agree,
             "near_tie_flips": near_tie,
             "hard_disagreements": hard,
-            "delta_mean": sum(deltas) / len(deltas) if deltas else None,
-            "delta_p95": deltas[int(0.95 * len(deltas))] if deltas else None,
-            "delta_max": deltas[-1] if deltas else None,
-            "verdict": "SKIP" if not total else "PASS" if hard == 0 else "FAIL",
+            "delta_mean": sum(deltas) / len(deltas),
+            "delta_p95": percentile(deltas, 95),
+            "delta_max": deltas[-1],
+            "verdict": "PASS" if hard == 0 else "FAIL",
         }
     )
     return rows
@@ -606,16 +615,195 @@ def logit(ours_rows, theirs_rows):
 def flips(rows, anchor_rows):
     """(positions, argmax flips) against anchor_rows."""
     summary = logit(rows, anchor_rows)
-    if not summary:
+    if not summary or summary[-1]["kind"] != "logit_summary":
         return 0, 0
     return summary[-1]["positions"], summary[-1]["positions"] - summary[-1]["argmax_agree"]
 
 
-def band(ours_rows, anchor_rows, floor_runs):
+# A checkpoint a logits run can be held to: a local checkpoint's sha256 or a Hugging Face commit.
+VERIFIED_CHECKPOINT = re.compile(r"sha256:[0-9a-f]{64}|hub:[^@]+@[0-9a-f]{40}")
+SCORE_DTYPES = {"float32": "fp32", "float": "fp32", "bfloat16": "bf16", "float16": "fp16", "half": "fp16"}
+
+
+def check_scores(logits, n, cell):
+    """ValueError unless logits holds n finite scores and token ids per field."""
+    if not isinstance(logits, dict) or n < 1:
+        raise ValueError(f"{cell}: no scored positions")
+    if any(not isinstance(logits.get(f), list) or len(logits[f]) != n for f in ("argmax", "top2_gap", "logprob")):
+        raise ValueError(f"{cell}: expected {n} scored positions per prompt")
+    if any(type(t) is not int or t < 0 for t in logits["argmax"]):
+        raise ValueError(f"{cell}: an argmax is not a token id")
+    if any(type(v) not in (int, float) or not math.isfinite(v) for f in ("top2_gap", "logprob") for v in logits[f]):
+        raise ValueError(f"{cell}: a score is not a finite number")
+    if any(gap < 0 for gap in logits["top2_gap"]):
+        raise ValueError(f"{cell}: a negative top-two gap")
+    if any(v > 0 for v in logits["logprob"]):
+        raise ValueError(f"{cell}: a positive log probability")
+
+
+@dataclass
+class ScoredRun:
+    """A run dir read for FIDELITY and BAND; run is empty when the dir has no run.json."""
+
+    path: str
+    run: dict
+    rows: list
+
+    @classmethod
+    def read(cls, path):
+        f = Path(path) / "run.json"
+        return cls(str(path), json.loads(f.read_text()) if f.is_file() else {}, read_rows(path))
+
+    @property
+    def config(self) -> dict:
+        return self.run.get("config") or {}
+
+    @property
+    def engine(self) -> dict:
+        return self.config.get("engine") or {}
+
+    @property
+    def provenance(self) -> dict:
+        return self.run.get("provenance") or {}
+
+    @property
+    def identity(self) -> dict:
+        """The recorded run and its location, including when reading an archived copy."""
+        return {
+            "path": self.path,
+            "run_name": self.config.get("run_name"),
+            "started": self.provenance.get("started"),
+            "finished": self.provenance.get("finished"),
+        }
+
+    @property
+    def grid(self) -> dict:
+        return (self.run.get("summary") or {}).get("grid") or {}
+
+    @property
+    def scored(self) -> bool:
+        """Set up to score logits, or holding scores."""
+        return (
+            (self.config.get("mode") or {}).get("return_outputs") == "logits"
+            or self.engine.get("name") == "reference"
+            or any(r.get("logits") is not None for r in self.rows)
+        )
+
+    @property
+    def dtype(self) -> str | None:
+        return SCORE_DTYPES.get(self.grid.get("score_dtype") or "")
+
+    def coverage(self) -> tuple:
+        """(tp, each grid cell's scored prompt digests in order); ValueError when anything is missing or malformed."""
+        if (self.run.get("run_status") or {}).get("status") != "ok":
+            raise ValueError("the run did not finish ok")
+        if why := not_comparable(self.run):
+            raise ValueError(why)
+        extra = (self.engine.get("extra") or {}).get("vllm") or {}
+        if self.engine.get("name") == "vllm" and any(
+            str(extra.get(key)).lower() == "pt" for key in ("load_format", "load-format")
+        ):
+            raise ValueError("vLLM load_format=pt lacks a verified Transformers checkpoint")
+        if not (self.provenance.get("engine_version") or self.provenance.get("engine_sha")):
+            raise ValueError("engine version and commit are both unknown")
+        grid = self.config.get("grid") or {}
+        skipped = {tuple(c) for c in grid.get("cells_over_maxlen", ())}
+        scored: dict[tuple, list] = {tuple(c): [] for c in grid.get("cells", ()) if tuple(c) not in skipped}
+        if not scored:
+            raise ValueError("no grid cell to score")
+        tp = self.engine.get("tp", 1)
+        for row in self.rows:
+            cell = row.get("cell") or {}
+            if cell.get("phase") != "logits":
+                if row.get("logits") is not None:
+                    raise ValueError("scores outside the logits phase")
+                continue
+            key = cell.get("ctx"), cell.get("bs")
+            if key not in scored or cell.get("tp") != tp:
+                raise ValueError(f"scores for {key[0]}x{key[1]} at tp={cell.get('tp')}, not a cell of this grid")
+            ctx, bs = cell["ctx"], cell["bs"]
+            if row.get("success") is not True or not row.get("sent_digest"):
+                raise ValueError(f"{ctx}x{bs}: a prompt failed or has no sent digest")
+            check_scores(row.get("logits"), ctx - 1, f"{ctx}x{bs}")
+            scored[key].append(row["sent_digest"])
+        for (ctx, bs), digests in scored.items():
+            if len(digests) != bs:
+                raise ValueError(f"{ctx}x{bs}: {len(digests)} of {bs} prompts scored")
+        if self.grid.get("score_plan") != {f"{ctx}x{bs}": d for (ctx, bs), d in scored.items()}:
+            raise ValueError("the scored prompts are not this run's score plan, in order")
+        return tp, scored
+
+    def checkpoints(self) -> set:
+        """(checkpoint, layers) pairs the scores stand for; a layer-cut dir with its lineage also stands for the
+        parent cut at that many layers."""
+        loaded = self.provenance.get("scored_checkpoint")
+        if not isinstance(loaded, str) or not VERIFIED_CHECKPOINT.fullmatch(loaded):
+            return set()
+        layers = self.engine.get("layers")
+        pairs = {(loaded, layers)}
+        lineage = self.provenance.get("scored_derivation")
+        if layers is None and isinstance(lineage, dict) and lineage.get("child") == loaded:
+            parent, cut = lineage.get("parent"), lineage.get("layers")
+            if isinstance(parent, str) and VERIFIED_CHECKPOINT.fullmatch(parent) and type(cut) is int and cut > 0:
+                pairs.add((parent, cut))
+        return pairs
+
+
+def fidelity_blocker(runs) -> str | None:
+    """Why the runs' scores cannot be compared: each must be complete and score its own plan, all must score the same
+    prompts, and all must have scored one verified checkpoint. None when they can."""
+    first, coverage, shared = runs[0], None, None
+    for r in runs:
+        try:
+            mine = r.coverage()
+        except ValueError as err:
+            return f"{r.path}: {err}"
+        if coverage is not None and mine != coverage:
+            return f"{r.path}: scored other cells or prompts than {first.path}"
+        coverage = mine
+        checkpoints = r.checkpoints()
+        if not checkpoints:
+            why = r.provenance.get("scored_checkpoint_why") or "no verified checkpoint"
+            return f"{r.path}: {why}"
+        shared = checkpoints if shared is None else shared & checkpoints
+        if not shared:
+            return f"{r.path}: scored another checkpoint or layer cut than {first.path}"
+    return None
+
+
+def floor_blocker(candidate, anchor, floors) -> str | None:
+    """Why the floor runs cannot bound the candidate: the anchor must be a float32 reference of a verified checkpoint,
+    and every floor that same reference at the candidate's dtype. None when they can."""
+    dtype = candidate.dtype
+    if dtype is None:
+        return f"{candidate.path}: the scoring dtype is unknown"
+    if anchor.engine.get("name") != "reference" or anchor.dtype != "fp32":
+        return f"{anchor.path}: the anchor must be a float32 reference run"
+    checkpoint, version = anchor.provenance.get("scored_checkpoint"), anchor.provenance.get("engine_version")
+    if not isinstance(checkpoint, str) or not VERIFIED_CHECKPOINT.fullmatch(checkpoint):
+        return f"{anchor.path}: the anchor has no verified checkpoint"
+    if not version:
+        return f"{anchor.path}: the anchor's reference version is unknown"
+    for floor in floors:
+        if floor.engine.get("name") != "reference" or floor.dtype != dtype:
+            return f"{floor.path}: a floor must be a reference run at the candidate's dtype {dtype}"
+        if (floor.provenance.get("scored_checkpoint"), floor.engine.get("layers")) != (
+            checkpoint,
+            anchor.engine.get("layers"),
+        ):
+            return f"{floor.path}: checkpoint or layer cut differs from the anchor's"
+        theirs = floor.provenance.get("engine_version"), floor.provenance.get("engine_sha")
+        if theirs != (version, anchor.provenance.get("engine_sha")):
+            return f"{floor.path}: reference version differs from the anchor's"
+    return None
+
+
+def band_counts(ours_rows, anchor_rows, floor_runs) -> dict:
     """Ours' flips at most the worst floor run's; withheld if positions differ."""
     positions, ours = flips(ours_rows, anchor_rows)
     floors = [flips(rows, anchor_rows) for rows in floor_runs]
-    comparable = positions > 0 and all(p == positions for p, _ in floors)
+    if not positions or not floors or any(p != positions for p, _ in floors):
+        return withheld_row("BAND", "the scored positions do not line up with the anchor")
     worst = max(f for _, f in floors)
     return {
         "kind": "band",
@@ -623,8 +811,17 @@ def band(ours_rows, anchor_rows, floor_runs):
         "flips": ours,
         "floor_flips": [f for _, f in floors],
         "floor": worst,
-        "verdict": "WITHHELD" if not comparable else "PASS" if ours <= worst else "FAIL",
+        "verdict": "PASS" if ours <= worst else "FAIL",
     }
+
+
+def band(candidate, anchor, floors) -> dict:
+    """BAND of the candidate against the anchor and floor ScoredRuns, withheld unless every run is complete and all
+    scored the same prompts of one checkpoint."""
+    reason = fidelity_blocker([anchor, candidate, *floors]) or floor_blocker(candidate, anchor, floors)
+    row = withheld_row("BAND", reason) if reason else band_counts(candidate.rows, anchor.rows, [f.rows for f in floors])
+    row["floor_runs"] = [floor.identity for floor in floors]
+    return row
 
 
 def compare_runs(ours_rows, theirs_rows):
@@ -635,7 +832,9 @@ def render_agreement(rows):
     lines = []
     for r in rows:
         kind = r["kind"]
-        if kind == "greedy":
+        if kind == "withheld":
+            lines.append(f"{r['check']} verdict=WITHHELD: {r['reason']}")
+        elif kind == "greedy":
             lines.append(f"AGREE {r['prefix']:2d}/{r['of']} tokens ({r['match_pct']:5.1f}%) | {r['request']}")
         elif kind == "greedy_summary":
             lines.append(
@@ -667,7 +866,7 @@ def render_agreement(rows):
         elif kind == "band":
             lines.append(
                 f"BAND verdict={r['verdict']} flips={r['flips']} floor={r['floor']} "
-                f"floor_runs={','.join(map(str, r['floor_flips']))} "
+                f"floor_flips={','.join(map(str, r['floor_flips']))} "
                 f"positions={r['positions']}"
             )
     return lines
@@ -1310,11 +1509,27 @@ def pair_paths(ours, theirs, values, allow=False, floors=()):
         runs = [json.loads(f.read_text()) for f in files if f.is_file()]
         if len(runs) == 2 and not any((r.get("summary") or {}).get("grid") for r in runs):
             report.server_diff = server_parity(*runs)
-        ours_rows, theirs_rows = read_rows(ours), read_rows(theirs)
-        report.agreement = compare_runs(ours_rows, theirs_rows)
-        if floors:
-            report.agreement.append(band(ours_rows, theirs_rows, [read_rows(f) for f in floors]))
+        report.agreement = agreement(ours, theirs, floors)
     return report
+
+
+def agreement(ours, theirs, floors=()) -> list:
+    """Greedy and FIDELITY rows of ours against the reference theirs, and BAND against the floor runs. Scores are
+    compared only between complete runs of one plan and one checkpoint; otherwise the verdict is WITHHELD."""
+    candidate, reference = ScoredRun.read(ours), ScoredRun.read(theirs)
+    if not (floors or candidate.scored or reference.scored):
+        return compare_runs(candidate.rows, reference.rows)
+    reason = fidelity_blocker([reference, candidate])
+    rows = [withheld_row("FIDELITY", reason)] if reason else compare_runs(candidate.rows, reference.rows)
+    if floors:
+        rows.append(band(candidate, reference, [ScoredRun.read(f) for f in floors]))
+    return rows
+
+
+def verdicts(rows, check) -> list:
+    """The verdicts rows give for check, FIDELITY or BAND."""
+    kind = {"FIDELITY": "logit_summary", "BAND": "band"}[check]
+    return [r["verdict"] for r in rows if r["kind"] == kind or r.get("check") == check]
 
 
 def read_side(path, values):
@@ -1382,5 +1597,5 @@ def main(argv=None):
     out.write_text(json.dumps(doc, indent=2) + "\n")
     if not report.rows and not report.agreement and not serving:
         sys.exit("no overlapping (ctx, bs, tp) points")
-    if any(r["kind"] in ("logit_summary", "band") and r["verdict"] == "FAIL" for r in report.agreement):
+    if any(v in ("FAIL", "WITHHELD") for check in ("FIDELITY", "BAND") for v in verdicts(report.agreement, check)):
         sys.exit(1)

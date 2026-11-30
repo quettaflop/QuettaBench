@@ -165,11 +165,23 @@ qbench run configs/runs/llama.yaml --set mode.grid=smoke --set engine.name=refer
 qbench compare results/llama-logits results/llama-reference
 ```
 
-FIDELITY passes only with zero hard disagreements (an argmax flip where the reference's top-2 gap is not a near tie). deepseek has no transformers reference; its correctness comes from the engine's own batch gates.
+FIDELITY passes only with zero hard disagreements. A flip with a reference top-two gap of 0.125 or less counts as a near tie. The first two checks establish eligibility. If any fails, FIDELITY is WITHHELD (exit 1 without a floor).
+
+- Both runs finished ok, recorded an engine version or commit, and scored the same prompts in their own planned order at every position. Every true-token log probability must be nonpositive.
+- Both runs scored the same verified checkpoint, identified by a local directory's SHA-256 or a pinned Hugging Face commit. Explicit vLLM `load_format=pt` withholds FIDELITY even for an older record claiming a verified checkpoint.
+
+Both scorers need a canonical safetensors checkpoint. Use one local directory or the same pinned Hub commit. The directory must contain a built-in `config.json` and either a single `model.safetensors` or an index that names exactly the top-level safetensors shards and assigns every tensor to its actual shard. Nested `.safetensors`, `.bin`, `.pt`, `.pth`, and `.gguf` weights withhold scoring except in the top-level `original/` directory. Hugging Face local-download metadata can coexist with the checkpoint. Alternate weights, adapter configs, config redirects, remote-code mappings, and vLLM loader or config overrides withhold the identity. A nonempty `VLLM_MODEL_REDIRECT_PATH` in the shell or `engine.env` also withholds vLLM scoring. Enabling `VLLM_USE_MODELSCOPE` (`1` or `true`) withholds vLLM scoring for Hub IDs. vLLM supports `auto` and `safetensors`. Of the extra in-process options, only `load_format` and `served_model_name` can be used for a verified score.
+
+For a Hub ID, download the full snapshot first. The Hub client must have its file inventory for that commit in the cache under `$HF_HOME/hub` (or its default Hub cache). Every listed file must be present at its recorded size, including files outside the weight index. A partial cache or a client without cached-tree support withholds the gate. The run records the reason in `provenance.scored_checkpoint_why`.
+
+deepseek has no transformers reference. Its correctness comes from the engine's own batch gates.
 
 ### Truncated-model verification
 
-A model cut to its first N layers cannot be checked on a free-running greedy chain: bf16 rounding flips its router within a few steps. The check is teacher-forced logits against a float32 reference anchor, passing when the engine's argmax flips are no more than the reference's own at the engine's dtype (the noise floor). `engine.layers=N` cuts the reference (and sets the QuettaServe batch_bench's `<P>_LAYERS`); vLLM loads a checkpoint dir cut the same way as `engine.model`, built by `data/truncate_checkpoint.py`, whose `qbench-lineage.json` records the parent and the cut. Kimi-K3 cuts made by that tool retain `auto_map`, so the scoring loader cannot attest those cuts. The commands below apply to canonical cuts with built-in model code. `qbench compare <ours> <anchor> --floor <run>` prints the BAND line:
+A model cut to its first N layers cannot be checked on a free-running greedy chain: bf16 rounding flips its router within a few steps. The check is teacher-forced logits against a float32 reference anchor, passing when the engine's argmax flips are no more than the reference's own at the engine's dtype (the noise floor). `engine.layers=N` cuts the reference (and sets the QuettaServe batch_bench's `<P>_LAYERS`); vLLM loads a checkpoint dir cut the same way as `engine.model`, built by `data/truncate_checkpoint.py`, whose `qbench-lineage.json` records the parent and the cut. Kimi-K3 cuts made by that tool retain `auto_map`, so FIDELITY and BAND always return WITHHELD for them. The commands below apply to canonical cuts with built-in model code. `qbench compare <ours> <anchor> --floor <run>` prints the BAND line. It passes when the engine flips no more argmaxes than the worst floor over the whole grid. BAND is WITHHELD if any of these checks fails.
+
+- The candidate, anchor and every floor satisfy the two FIDELITY eligibility checks above, including nonpositive true-token log probabilities and the vLLM `load_format=pt` rule.
+- The anchor is a float32 reference. Each floor runs the same reference version, checkpoint and layer cut at the candidate's dtype.
 
 ```
 qbench run <run>.yaml --set mode.return_outputs=logits --set engine.model=<cut dir> --set run_name=truncated-vllm

@@ -1,5 +1,7 @@
 """CPU stand-in for the part of vLLM a grid run touches; generate() runs on a fake clock."""
 
+import types
+
 __version__ = "0.0.0+stub"
 
 CALLS = []
@@ -63,9 +65,10 @@ def _prompt_logprobs(ids, k):
 
 
 class _RequestOutput:
-    def __init__(self, token_ids, prompt_logprobs=None):
+    def __init__(self, token_ids, prompt_logprobs=None, prompt_token_ids=None):
         self.outputs = [_Completion(token_ids)]
         self.prompt_logprobs = prompt_logprobs
+        self.prompt_token_ids = prompt_token_ids
 
 
 def run_batch(prompts, sampling_params):
@@ -75,12 +78,16 @@ def run_batch(prompts, sampling_params):
     n = sampling_params.max_tokens
     CLOCK.now += generate_seconds(prompt_len, len(prompts), n, CLOCK.generate_calls)
     k = sampling_params.kwargs.get("prompt_logprobs")
-    return [_RequestOutput(list(range(n)), k and _prompt_logprobs(p["prompt_token_ids"], k)) for p in prompts]
+    return [
+        _RequestOutput(list(range(n)), k and _prompt_logprobs(p["prompt_token_ids"], k), list(p["prompt_token_ids"]))
+        for p in prompts
+    ]
 
 
 class LLM:
     def __init__(self, **kwargs):
         CALLS.append(("LLM", kwargs))
+        self.llm_engine = types.SimpleNamespace(model_config=types.SimpleNamespace(dtype=kwargs.get("dtype")))
 
     def generate(self, prompts, sampling_params, use_tqdm=True):
         return run_batch(prompts, sampling_params)
