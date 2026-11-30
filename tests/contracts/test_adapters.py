@@ -82,7 +82,7 @@ class KwargsMatchGridFit(unittest.TestCase):
 
 class ServerArgv(unittest.TestCase):
     def test_llama_is_the_vllm_serve_argv(self):
-        spec = engine_spec_for("llama")
+        spec = engine_spec_for("llama", sets=["hardware.backend=cuda"])
         self.assertEqual(
             list(spec.server_argv),
             [
@@ -126,7 +126,7 @@ class ServerArgv(unittest.TestCase):
         self.assertNotIn("--kv-cache-dtype", engine_spec_for("llama").server_argv)
 
     def test_provisioned_venv_runs_its_own_vllm(self):
-        spec = engine_spec_for("llama", sets=["hardware.provision.py=/venv/bin/python3"])
+        spec = engine_spec_for("llama", sets=["hardware.backend=cuda", "hardware.provision.py=/venv/bin/python3"])
         self.assertEqual(list(spec.server_argv[:2]), ["/venv/bin/vllm", "serve"])
 
     def test_h200_campaign_flags(self):
@@ -546,7 +546,7 @@ class SharedSchedulerLimits(unittest.TestCase):
 
 class SglangArgv(unittest.TestCase):
     def test_llama_is_the_sglang_launch_server_argv(self):
-        spec = sglang_spec()
+        spec = sglang_spec("hardware.backend=cuda")
         self.assertEqual(
             list(spec.server_argv),
             [
@@ -653,7 +653,12 @@ class SglangArgv(unittest.TestCase):
         self.assertEqual(flag_value(argv, "--host"), "0.0.0.0")
 
     def test_the_provisioned_python_runs_sglang_and_nsys_prefixes_it(self):
-        spec = sglang_spec("hardware.provision.py=/venv/bin/python3", "engine.instrumentation=nsys", "run_name=r1")
+        spec = sglang_spec(
+            "hardware.backend=cuda",
+            "hardware.provision.py=/venv/bin/python3",
+            "engine.instrumentation=nsys",
+            "run_name=r1",
+        )
         self.assertEqual(list(spec.server_argv[:3]), ["nsys", "profile", "-t"])
         self.assertEqual(list(spec.server_argv[8:11]), ["/venv/bin/python3", "-m", "sglang.launch_server"])
 

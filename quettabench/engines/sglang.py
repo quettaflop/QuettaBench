@@ -1,5 +1,7 @@
 """SGLang adapter: one field table gives the `python -m sglang.launch_server` argv (flags as of SGLang 0.5.23)."""
 
+from pathlib import Path
+
 from quettabench.config.schema import ConfigError
 from quettabench.engines.base import (
     EngineAdapter,
@@ -7,6 +9,7 @@ from quettabench.engines.base import (
     UnsupportedField,
     extra_fragments,
     flag,
+    managed_cpu_server,
     nsys_argv,
     register,
     unless,
@@ -72,6 +75,7 @@ FIELDS = {
 
 # Every flag the table and translate can set, whether or not this run's value emits one: engine.extra may not set
 # them (law 5). quantization belongs to engine.quant, which SGLang reads from the checkpoint.
+CPU_FLAGS = frozenset({"device"})
 TABLE_FLAGS = frozenset(
     {
         "model_path",
@@ -155,20 +159,40 @@ class SglangAdapter(EngineAdapter):
         argv = [a for name, to_argv in FIELDS.items() for a in to_argv(getattr(engine, name))]
         if engine.ep:
             argv += ["--ep-size", str(engine.tp)]
+        env = {str(k): str(v) for k, v in engine.env.items()}
+        module = ["-m", SERVER_MODULE]
+        cpu_flags: frozenset[str] = frozenset()
+        if managed_cpu_server(cfg):
+            if env.get("SGLANG_PLATFORM"):
+                raise UnsupportedField(
+                    "sglang", f"env.SGLANG_PLATFORM={env['SGLANG_PLATFORM']}", "use the native platform for CPU serving"
+                )
+            argv += ["--device", "cpu"]
+            env.update(SGLANG_USE_CPU_ENGINE="1", SGLANG_PLATFORM="")
+            module = [str(Path(__file__).resolve().parents[1] / "sglang_cpu.py")]
+            cpu_flags = CPU_FLAGS
         if cfg.hardware.launcher == "docker":
             # SGLang binds 127.0.0.1 by default, which a container's published port does not reach.
             argv += ["--host", "0.0.0.0"]
         argv += SERVER_FLAGS
         taken = {a[2:].replace("-", "_") for a in argv if a.startswith("--")}
-        extra_argv, _ = extra_fragments("sglang", extra, taken | TABLE_FLAGS)
+        extra_argv, _ = extra_fragments("sglang", extra, taken | TABLE_FLAGS | cpu_flags, protected=cpu_flags)
+        if cpu_flags and any(
+            "--use-ray".startswith(arg.partition("=")[0].replace("_", "-"))
+            for arg in extra_argv
+            if arg.startswith("--")
+        ):
+            raise UnsupportedField(
+                "sglang", "extra.sglang.use_ray", "SGLang Ray reserves a GPU for each CPU server rank"
+            )
         py = cfg.hardware.provision.get("py") or "python3"
-        server = [py, "-m", SERVER_MODULE, *argv, *extra_argv]
+        server = [py, *module, *argv, *extra_argv]
         if engine.instrumentation == "nsys":
             server = nsys_argv(cfg, run_dir) + server
         return LaunchSpec(
             adapter=self.name,
             server_argv=tuple(server),
-            env={str(k): str(v) for k, v in engine.env.items()},
+            env=env,
             health_path="/health",
             served_name=str(extra.get("served_model_name") or engine.model),
             single_served_name=True,

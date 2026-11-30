@@ -12,6 +12,7 @@ from quettabench.engines.base import (
     flag,
     kw,
     kw_when,
+    managed_cpu_server,
     nothing,
     nsys_argv,
     register,
@@ -212,7 +213,12 @@ class VllmAdapter(EngineAdapter):
             env[API_KEY_ENV] = str(extra["api_key"])
         py = cfg.hardware.provision.get("py")
         vllm_bin = str(Path(py).with_name("vllm")) if py else "vllm"
-        server = [vllm_bin, SERVER_CMD, engine.model, *argv, *SERVER_FLAGS, *extra_argv]
+        executable = [vllm_bin]
+        if managed_cpu_server(cfg):
+            # v0.31 and v0.34 honor the target. Earlier builds can still resolve an accelerator.
+            env["VLLM_TARGET_DEVICE"] = "cpu"
+            executable = [py or "python3", str(Path(__file__).resolve().parents[1] / "vllm_cpu.py")]
+        server = [*executable, SERVER_CMD, engine.model, *argv, *SERVER_FLAGS, *extra_argv]
         if engine.instrumentation == "nsys":
             server = nsys_argv(cfg, run_dir) + server
         return LaunchSpec(

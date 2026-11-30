@@ -110,7 +110,7 @@ def nothing(v):
 SCALARS = (str, int, float, bool)
 
 
-def extra_fragments(engine, extra, taken):
+def extra_fragments(engine, extra, taken, protected=()):
     """Extra scalars as flags after the table's; api_key never goes on argv, the adapter puts it in the env or refuses
     it. A key that reaches a flag the table sets is refused: the flag, a field inside it (vLLM's dotted
     --compilation-config.cudagraph_mode) or a prefix of it, which both engines' argparse expands to the flag (neither
@@ -125,6 +125,12 @@ def extra_fragments(engine, extra, taken):
         if key == "api_key":
             continue
         owned = any(flag.startswith(key.split(".")[0]) for flag in taken)
+        # argparse accepts --option=value and an option-shaped scalar as a separate token.
+        if protected:
+            candidates = [key]
+            if isinstance(value, str) and value.startswith("--"):
+                candidates.append(value[2:].replace("-", "_"))
+            owned |= any(flag.startswith(token.partition("=")[0]) for token in candidates for flag in protected)
         if not isinstance(value, SCALARS) or owned:
             raise UnsupportedField(
                 engine, f"extra.{engine}.{key}", "a table field" if owned else "value must be a scalar"
@@ -192,3 +198,13 @@ def get(name):
         known = sorted(n for n, a in _ADAPTERS.items() if a.benchmarked)
         raise ValueError(f"unknown engine {name!r}; known: {', '.join(known)}")
     return _ADAPTERS[name]
+
+
+def managed_cpu_server(cfg):
+    """Only HTTP servers qbench starts, including grids served over HTTP."""
+    return (
+        cfg.hardware.backend == "cpu"
+        and cfg.mode.mode != "probe"
+        and cfg.hardware.launcher != "attach"
+        and get(cfg.engine.name).needs_server(cfg)
+    )

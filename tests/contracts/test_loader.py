@@ -32,6 +32,15 @@ GRIDS = {"grids": {"toy": [[100, 1], [1024, 8], [4000, 1]]}, "step_points": [60,
 
 
 class LoaderRules(unittest.TestCase):
+    def test_cpu_server_ignores_inherited_gpu_count_while_cuda_refuses(self):
+        config = Path(__file__).resolve().parents[2] / "configs/runs/llama.yaml"
+        env = {"CUDA_VISIBLE_DEVICES": "0"}
+        point = ["engine.tp=2", "mode.grid=null"]
+        (cfg,) = load(config, [*point, "hardware.backend=cpu"], env=env)
+        self.assertEqual(cfg.engine.tp, 2)
+        with self.assertRaisesRegex(ConfigError, "names 1 GPUs"):
+            load(config, [*point, "hardware.backend=cuda"], env=env)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -340,12 +349,14 @@ class LoaderRules(unittest.TestCase):
 
     def test_pinned_gpus_too_few_for_the_engine_are_refused_at_load(self):
         with self.assertRaisesRegex(ConfigError, r"visible_devices=3 names 1 GPUs; the engine runs on 2"):
-            self.load({"engine": {"tp": 2}, "hardware": {"visible_devices": "3"}})
+            self.load({"engine": {"tp": 2}, "hardware": {"backend": "cuda", "visible_devices": "3"}})
         with self.assertRaisesRegex(ConfigError, "names 2 GPUs; the engine runs on 4"):
-            self.load({"engine": {"tp": 2, "pp": 2}, "hardware": {"visible_devices": "4,5"}})
-        self.assertEqual(self.one({"engine": {"tp": 2}, "hardware": {"visible_devices": "1,0"}}).engine.tp, 2)
+            self.load({"engine": {"tp": 2, "pp": 2}, "hardware": {"backend": "cuda", "visible_devices": "4,5"}})
+        self.assertEqual(
+            self.one({"engine": {"tp": 2}, "hardware": {"backend": "cuda", "visible_devices": "1,0"}}).engine.tp, 2
+        )
         # An attached server holds its own GPUs.
-        attached = {"engine": {"tp": 2}, "hardware": {"visible_devices": "3", "launcher": "attach"}}
+        attached = {"engine": {"tp": 2}, "hardware": {"backend": "cuda", "visible_devices": "3", "launcher": "attach"}}
         self.assertEqual(self.one(attached).hardware.visible_devices, "3")
 
     def test_workload_profile_turns_on_prefix_caching(self):

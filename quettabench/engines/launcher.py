@@ -314,6 +314,8 @@ def visible_env(backend, devices):
 
 def device_flags(backend, gpus):
     """From each vendor's vLLM container docs."""
+    if backend == "cpu":
+        return ["--runtime=runc"]
     if backend == "rocm":
         # vLLM's ROCm install guide (v0.30.0)
         return [
@@ -533,6 +535,7 @@ def docker_env(spec, cfg):
         **spec.env,
         **{k: v for k, v in hw.collective.items() if v},
         **({"HF_HOME": hw.hf_home} if hw.hf_home else {}),
+        **(env_map.cpu_server_env(spec.env) if hw.backend == "cpu" else {}),
     }
 
 
@@ -544,6 +547,11 @@ def docker_argv(spec, cfg, gpus, results_dir):
     model = spec.engine_kwargs.get("model") or cfg.engine.model
     if model and Path(model).is_absolute() and not any(Path(model).is_relative_to(m) for m in [*mounts, REPO]):
         mounts.append(model)
+    if hw.backend == "cpu":
+        for mount in [*mounts, REPO, run_dir]:
+            path = Path(mount).resolve()
+            if path == Path("/") or (path.is_relative_to("/dev") and not path.is_relative_to("/dev/shm")):
+                raise ConfigError(f"CPU server cannot mount {mount}: the mount exposes host devices")
     env = docker_env(spec, cfg)
     hidden = docker_secrets(spec)
     devices = device_flags(hw.backend, gpus)
@@ -563,7 +571,7 @@ def docker_argv(spec, cfg, gpus, results_dir):
         *(a for path in [*mounts, REPO] for a in ("-v", f"{path}:{path}:ro")),
         "-v",
         f"{run_dir}:{run_dir}",  # Read-write so nsys output outlives the container.
-        *(a for k, v in env.items() for a in ("-e", k if k in hidden else f"{k}={v}")),
+        *(a for k, v in env.items() for a in ("-e", k if k in hidden and (v or hw.backend != "cpu") else f"{k}={v}")),
         "--entrypoint",  # The argv's first word, so the image ENTRYPOINT does not prefix it.
         spec.server_argv[0],
         spec.image,
@@ -582,6 +590,9 @@ LAUNCH_TOKEN = re.compile(r"qbench-[0-9a-f]{16}")
 def start(spec, results_dir, *, backend="local", cfg=None, gpus="", timeout_s=1800, poll_s=1.0):
     if not spec.server_argv:
         raise ValueError(f"{spec.adapter}: the spec has no server to launch")
+    if cfg and cfg.hardware.backend == "cpu":
+        spec = replace(spec, env={**spec.env, **env_map.cpu_server_env(spec.env)})
+        gpus = ""
     if port_taken(spec.port):
         raise RuntimeError(f"port {spec.port} already answers; another server is running there")
     token = ""

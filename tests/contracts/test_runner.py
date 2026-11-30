@@ -466,7 +466,7 @@ class ControlledServerEnv(unittest.TestCase):
         )
 
     def test_a_controlled_server_starts_from_an_empty_environment(self):
-        spec, prov = self.launch(self.served("engine.env={VLLM_USE_RUST_FRONTEND: 1}"))
+        spec, prov = self.launch(self.served("hardware.backend=cuda", "engine.env={VLLM_USE_RUST_FRONTEND: 1}"))
         argv = spec.child_argv(list(spec.server_argv))
         self.assertEqual(argv[:2], ["env", "-i"])
         given = dict(a.split("=", 1) for a in argv[2 : argv.index(spec.server_argv[0])])
@@ -514,7 +514,14 @@ class InProcessEnv(unittest.TestCase):
             ["engine.model=/w", "hardware.visible_devices=0", "hardware.link_profile=pcie", "mode.return_outputs=text"]
         )
         (served,) = load(
-            ["engine.model=/w", "hardware.visible_devices=1", "mode.grid=null", "hardware.server_env=inherit"]
+            [
+                "engine.model=/w",
+                "hardware.backend=cuda",
+                "hardware.link_profile=nvlink",
+                "hardware.visible_devices=1",
+                "mode.grid=null",
+                "hardware.server_env=inherit",
+            ]
         )
         exported = set()
         with (
@@ -639,6 +646,8 @@ class DockerDryRun(unittest.TestCase):
             "engine.model=/w",
             "--set",
             "hardware.hf_home=/hf",
+            "--set",
+            "hardware.backend=cuda",
         )
         self.assertIsNone(exit_msg)
         self.assertIn("hardware.launcher = 'docker'  (run)", out.splitlines())
@@ -661,7 +670,9 @@ class DockerDryRun(unittest.TestCase):
 
     def test_run_hands_the_launcher_docker_and_the_gpus(self):
         (cfg,) = loader.load(
-            RUNS[0].with_name("llama-tp1-docker.yaml"), ["engine.model=/w", "hardware.visible_devices=3,5"], env={}
+            RUNS[0].with_name("llama-tp1-docker.yaml"),
+            ["engine.model=/w", "hardware.backend=cuda", "hardware.visible_devices=3,5"],
+            env={},
         )
         with (
             mock.patch.object(runner.launcher, "start") as start,
@@ -784,7 +795,7 @@ class FailureRecord(unittest.TestCase):
     def test_translate_gpu_pick_and_env_export_failures_are_recorded(self):
         targets = {
             "translate": (runner.base.get("vllm"), "translate", ()),
-            "idle_gpus": (runner.launcher, "idle_gpus", ("hardware.visible_devices=null",)),
+            "idle_gpus": (runner.launcher, "idle_gpus", ("hardware.backend=cuda", "hardware.visible_devices=null")),
             "export": (runner.env_map, "export", ("mode.grid=llama_single", "mode.return_outputs=text")),
         }
         for name, (obj, attr, sets) in targets.items():

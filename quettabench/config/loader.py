@@ -27,6 +27,7 @@ from quettabench.config.schema import (
     dict_field,
     parse_serving_style,
 )
+from quettabench.engines.base import managed_cpu_server
 from quettabench.workloads import arrival, live, traces
 
 MODEL_KEYS = {
@@ -606,8 +607,13 @@ def _resolve(upper, configs, grids, step_points, detect, allow_unverified, resol
     _validate(values, origins, allow_unverified, sidecar, where)
     cfg = _build(values, origins, _grid(values, grids, step_points, where), sidecar)
     pinned, need = cfg.hardware.visible_devices, device_count(cfg.engine)
-    # An attached server already holds its GPUs; every other point launches on the pinned ones.
-    if pinned and (cfg.mode.mode == "probe" or cfg.hardware.launcher != "attach") and len(pinned.split(",")) < need:
+    # An attached server holds its own devices. A managed CPU server uses no GPU pins.
+    if (
+        pinned
+        and (cfg.mode.mode == "probe" or cfg.hardware.launcher != "attach")
+        and len(pinned.split(",")) < need
+        and not managed_cpu_server(cfg)
+    ):
         raise ConfigError(
             f"{where}: hardware.visible_devices={pinned} names {len(pinned.split(','))} GPUs; the engine runs on {need}"
         )

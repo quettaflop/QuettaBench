@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from quettabench import compare, provision, runner
 from quettabench.config import loader
 from quettabench.config.schema import ConfigError, EngineCfg
@@ -1296,3 +1298,359 @@ class ServerObserved(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+CPU_PICKS = {
+    "NVIDIA_VISIBLE_DEVICES": "void",
+    "CUDA_VISIBLE_DEVICES": "",
+    "HIP_VISIBLE_DEVICES": "",
+    "ROCR_VISIBLE_DEVICES": "",
+    "MUSA_VISIBLE_DEVICES": "",
+    "MLU_VISIBLE_DEVICES": "",
+    "XPU_VISIBLE_DEVICES": "",
+    "HABANA_VISIBLE_MODULES": "",
+    "HABANA_VISIBLE_DEVICES": "",
+    "ZE_AFFINITY_MASK": "",
+    "ONEAPI_DEVICE_SELECTOR": "*:cpu",
+    "NEURON_RT_VISIBLE_CORES": "",
+    "NEURON_VISIBLE_DEVICES": "",
+    "ASCEND_RT_VISIBLE_DEVICES": "",
+    "TPU_VISIBLE_CHIPS": "",
+    "PJRT_DEVICE": "CPU",
+    "JAX_PLATFORMS": "cpu",
+    "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+}
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+@pytest.mark.parametrize("environment", ["inherit", "controlled"])
+def test_cpu_server_overrides_shell_and_engine_gpu_selection(engine, environment, monkeypatch):
+    for key in CPU_PICKS:
+        monkeypatch.setenv(key, "7")
+    spec = Backends().child_spec(
+        "cpu",
+        f"engine.name={engine}",
+        "hardware.launcher=local",
+        "engine.image=null",
+        f"hardware.server_env={environment}",
+        "engine.env={CUDA_VISIBLE_DEVICES: '9', ONEAPI_DEVICE_SELECTOR: 'level_zero:gpu'}",
+    )
+    expected = {
+        **CPU_PICKS,
+        **(
+            {"VLLM_TARGET_DEVICE": "cpu"} if engine == "vllm" else {"SGLANG_USE_CPU_ENGINE": "1", "SGLANG_PLATFORM": ""}
+        ),
+    }
+    lines = subprocess.check_output(spec.child_argv(["/usr/bin/printenv", *expected]), text=True).splitlines()
+    assert lines == list(expected.values())
+    assert all(os.environ[key] == "7" for key in CPU_PICKS)
+    if engine == "sglang":
+        argv = spec.server_argv
+        assert argv[argv.index("--device") + 1] == "cpu" and argv.count("--device") == 1
+
+
+def test_cpu_container_requests_no_vendor_devices_and_beats_image_defaults(tmp_path):
+    cfg, spec = docker_spec("hardware.backend=cpu")
+    cmd = launcher.docker_argv(spec, cfg, "2", tmp_path)
+    assert "--runtime=runc" in cmd
+    assert {"--gpus", "--device", "--privileged"}.isdisjoint(cmd)
+    assert all("/dev/" not in arg for arg in cmd)
+    actual = dict(cmd[i + 1].split("=", 1) for i in range(len(cmd)) if cmd[i] == "-e")
+    assert actual.items() >= {**CPU_PICKS, "NVIDIA_VISIBLE_DEVICES": "void", "VLLM_TARGET_DEVICE": "cpu"}.items()
+
+
+@pytest.mark.parametrize("mount", ["/", "/dev", "/dev/dri", "/dev/neuron0"])
+def test_cpu_container_refuses_device_mounts_including_symlinks(mount, tmp_path):
+    cfg, spec = docker_spec("hardware.backend=cpu")
+    link = tmp_path / "cache"
+    link.symlink_to(mount)
+    cfg = dataclasses.replace(cfg, hardware=dataclasses.replace(cfg.hardware, hf_home=str(link)))
+    with pytest.raises(ConfigError, match="mount"):
+        launcher.docker_argv(spec, cfg, "", tmp_path)
+
+
+def test_cpu_attach_has_no_gpu_inventory_and_keeps_server_environment_unknown(tmp_path):
+    cfg, _ = docker_spec("hardware.backend=cpu", "hardware.launcher=attach", "mode.grid=null", "engine.image=null")
+    adapter = base.get(cfg.engine.name)
+    spec = adapter.translate(cfg)
+    with (
+        mock.patch.object(launcher, "urlopen") as urlopen,
+        mock.patch.object(launcher, "served_models", return_value=[spec.served_name]),
+        mock.patch.object(launcher, "server_version", return_value="v"),
+        mock.patch.object(launcher, "tool_lines", side_effect=AssertionError("hardware inventory")),
+        mock.patch.object(runner, "build_trace"),
+        mock.patch.object(runner.serve, "run"),
+        mock.patch.object(runner.observe, "observe_server", return_value={}),
+        mock.patch.object(adapter, "driver", wraps=adapter.driver) as driver,
+    ):
+        urlopen.return_value.__enter__.return_value.status = 200
+        writer = mock.Mock(provenance={})
+        runner.serve_one(cfg, tmp_path, set(), writer)
+        _, handle = driver.call_args.args[:2]
+        assert adapter.driver(spec, handle).device() == ("", None)
+        assert handle.backend == "cpu"
+        assert writer.provenance["launch_env"] is None
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", "cuda", "npu", "tpu", "gpu_using_cpu_tensors", "cpu_using_gpu_tensors", "unresolved"]
+)
+def test_cpu_vllm_checks_the_server_interpreters_platform_before_serving(device, tmp_path):
+    py = tmp_path / "python3"
+    py.symlink_to(sys.executable)
+    pkg = tmp_path / "vllm"
+    (pkg / "entrypoints" / "cli").mkdir(parents=True)
+    (pkg / "__init__.py").touch()
+    tensor_type = {"gpu_using_cpu_tensors": "cpu", "cpu_using_gpu_tensors": "cuda"}.get(device, device)
+    (pkg / "platforms.py").write_text(
+        "from types import SimpleNamespace\n"
+        f"current_platform = SimpleNamespace(device_type={tensor_type!r}, device_name={device!r}, "
+        f"is_cpu=lambda: {device in ('cpu', 'cpu_using_gpu_tensors')})\n"
+        if device != "unresolved"
+        else "raise RuntimeError('competing plug-ins')\n"
+    )
+    metadata = tmp_path / "vllm-0.26.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: vllm\nVersion: 0.26.0\n")
+    entered = tmp_path / "entered"
+    (pkg / "entrypoints/cli/main.py").write_text(
+        f"from pathlib import Path\nimport sys\ndef main(): Path({str(entered)!r}).write_text(sys.argv[1])\n"
+    )
+    executable = tmp_path / "bin"
+    executable.mkdir()
+    (executable / "python3").symlink_to(py)
+    console = executable / "vllm"
+    console.write_text(f"#!{py}\nfrom vllm.entrypoints.cli.main import main\nmain()\n")
+    console.chmod(0o755)
+    cfg, _ = docker_spec(
+        "hardware.backend=cpu",
+        "hardware.launcher=local",
+        "engine.image=null",
+        f"hardware.provision.py={executable / 'python3'}",
+    )
+    spec = vllm.ADAPTER.translate(cfg)
+    proc = subprocess.run(
+        spec.child_argv(spec.server_argv),
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    if device == "cpu":
+        assert proc.returncode == 0 and entered.read_text() == "serve"
+    else:
+        assert proc.returncode != 0 and not entered.exists()
+        assert "0.26.0" in proc.stderr and "CPU build" in proc.stderr and "VLLM_TARGET_DEVICE" in proc.stderr
+        assert (device if device != "unresolved" else "competing plug-ins") in proc.stderr
+
+
+def test_any_managed_cpu_server_gets_the_masks_before_its_first_instruction(tmp_path, monkeypatch):
+    cfg, _ = docker_spec("hardware.backend=cpu", "hardware.launcher=local", "engine.image=null")
+    for key in CPU_PICKS:
+        monkeypatch.setenv(key, "7")
+    port = free_port()
+    dump = tmp_path / "env.json"
+    start = tmp_path / "start.py"
+    start.write_text(
+        "import json, os, runpy, sys\n"
+        f"open({str(dump)!r}, 'w').write(json.dumps(dict(os.environ)))\n"
+        f"sys.argv[0] = {str(FAKE)!r}\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    spec = LaunchSpec(
+        adapter="custom", port=port, server_argv=(sys.executable, str(start), str(port), str(tmp_path / "state"))
+    )
+    handle = launcher.start(spec, tmp_path, cfg=cfg, gpus="7", timeout_s=10, poll_s=0.05)
+    try:
+        assert not handle.devices and handle.backend == "cpu"
+        assert json.loads(dump.read_text()).items() >= CPU_PICKS.items()
+    finally:
+        handle.stop()
+
+
+@pytest.mark.parametrize("kind", ["inherit", "controlled", "docker"])
+def test_cpu_server_masks_unknown_vendor_selectors_and_prefixes(kind, monkeypatch, tmp_path):
+    shell = [
+        "NOVEL_VISIBLE_DEVICES",
+        "ANOTHER_VISIBLE_CORES",
+        "ABC_VISIBLE_CHIPS",
+        "DEF_VISIBLE_MODULES",
+        "MUSA_OPT",
+        "MLU_NAME",
+        "XPU_MODE",
+        "XPU_API_TOKEN",
+    ]
+    supplied = ["XPU_API_TOKEN", "ENGINE_VISIBLE_DEVICES", "OTHER_VISIBLE_CORES"]
+    for key in shell:
+        monkeypatch.setenv(key, "5")
+    monkeypatch.setenv("MY_VISIBLE_DEVICE_LIMIT", "unchanged")
+    sets = [
+        "engine.env={XPU_API_TOKEN: secret, ENGINE_VISIBLE_DEVICES: '7', OTHER_VISIBLE_CORES: '8', MY_VISIBLE_DEVICE_LIMIT: unchanged}"
+    ]
+    if kind == "docker":
+        cfg, spec = docker_spec("hardware.backend=cpu", *sets)
+        argv = launcher.docker_argv(spec, cfg, "", tmp_path)
+        values = dict(argv[i + 1].split("=", 1) for i in range(len(argv)) if argv[i] == "-e")
+    else:
+        spec = Backends().child_spec(
+            "cpu", "hardware.launcher=local", "engine.image=null", f"hardware.server_env={kind}", *sets
+        )
+        values = dict(
+            row.split("=", 1)
+            for row in subprocess.check_output(spec.child_argv(["/usr/bin/env"]), text=True).splitlines()
+        )
+    for key in shell + supplied:
+        assert values.get(key) == ""
+    assert values["MY_VISIBLE_DEVICE_LIMIT"] == "unchanged"
+
+
+@pytest.mark.parametrize("extra", ["'device=cuda': true", "'devi=cuda': true", "skip_tokenizer_init: '--dev=cuda'"])
+def test_cpu_sglang_refuses_extra_tokens_which_select_a_device(extra):
+    with pytest.raises(base.UnsupportedField, match="table field"):
+        cfg, _ = docker_spec("hardware.backend=cpu", "engine.name=sglang", f"engine.extra.sglang={{{extra}}}")
+        base.get("sglang").translate(cfg)
+
+
+@pytest.mark.parametrize(
+    ("selected", "overlap", "expected"),
+    [
+        (None, False, "tokenizer"),
+        ("tokenizer", False, "tokenizer"),
+        (",", False, ","),
+        ("accelerator", False, None),
+        ("missing", False, None),
+        (None, True, None),
+        ("tokenizer", True, None),
+    ],
+)
+def test_cpu_sglang_preserves_general_hooks_in_the_server_interpreter(selected, overlap, expected, tmp_path):
+    # Distribution metadata is present only in the target interpreter. Both groups share SGLang's one name filter.
+    (tmp_path / "hooks.py").write_text("def register(): pass\ndef activate(): pass\n")
+    dist = tmp_path / "hooks-1.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: hooks\nVersion: 1\n")
+    (dist / "entry_points.txt").write_text(
+        "[sglang.srt.plugins]\ntokenizer = hooks:register\n[sglang.srt.platforms]\naccelerator = hooks:activate\n"
+        + ("tokenizer = hooks:activate\n" if overlap else "")
+    )
+    package = tmp_path / "sglang"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "launch_server.py").write_text(
+        "import os, sys\nprint(os.environ['SGLANG_PLUGINS'], sys.argv[sys.argv.index('--device')+1])\n"
+    )
+    py = tmp_path / "python3"
+    py.symlink_to(sys.executable)
+    cfg, _ = docker_spec(
+        "hardware.backend=cpu",
+        "engine.name=sglang",
+        "hardware.launcher=local",
+        "engine.image=null",
+        f"hardware.provision.py={py}",
+    )
+    spec = base.get("sglang").translate(cfg)
+    assert spec.server_argv[0] == str(py)
+    env = {"PATH": os.environ["PATH"], "PYTHONPATH": str(tmp_path)}
+    if selected is not None:
+        env["SGLANG_PLUGINS"] = selected
+    proc = subprocess.run(spec.child_argv(spec.server_argv), cwd=tmp_path, env=env, capture_output=True, text=True)
+    if expected is None:
+        assert proc.returncode and not proc.stdout
+        assert "Choose installed general plugins" in proc.stderr and (selected or "tokenizer") in proc.stderr
+    else:
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == f"{expected} cpu"
+
+
+def test_cpu_sglang_refuses_an_explicit_external_platform():
+    with pytest.raises(base.UnsupportedField, match="env.SGLANG_PLATFORM=accelerator.*native platform"):
+        cfg, _ = docker_spec("hardware.backend=cpu", "engine.name=sglang", "engine.env={SGLANG_PLATFORM: accelerator}")
+        base.get("sglang").translate(cfg)
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_cpu_image_masks_image_only_selectors_before_engine_import(engine, tmp_path):
+    cfg, _ = docker_spec("hardware.backend=cpu", f"engine.name={engine}")
+    spec = base.get(engine).translate(cfg)
+    argv = launcher.docker_argv(spec, cfg, "", tmp_path)
+    command = [argv[argv.index("--entrypoint") + 1], *argv[argv.index(spec.image) + 1 :]]
+    forwarded = dict(argv[i + 1].split("=", 1) for i, arg in enumerate(argv) if arg == "-e")
+    selectors = [
+        "IMAGE_VISIBLE_DEVICES",
+        "ALT_VISIBLE_CORES",
+        "ASIC_VISIBLE_CHIPS",
+        "NEW_VISIBLE_MODULES",
+        "MUSA_IMAGE_HINT",
+        "MLU_IMAGE_HINT",
+        "XPU_IMAGE_HINT",
+    ]
+    package = tmp_path / engine
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        f"import os, json\nprint(json.dumps([os.environ.get(k) for k in {selectors!r}]))\nraise SystemExit(0)\n"
+    )
+    if engine == "vllm":
+        metadata = tmp_path / "vllm-0.26.0.dist-info"
+        metadata.mkdir()
+        (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: vllm\nVersion: 0.26.0\n")
+    image = {"PATH": os.environ["PATH"], "PYTHONPATH": str(tmp_path), **dict.fromkeys(selectors, "3")}
+    assert not set(selectors).intersection(forwarded)
+    proc = subprocess.run(command, cwd=tmp_path, env={**image, **forwarded}, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == [""] * len(selectors)
+
+
+@pytest.mark.parametrize("extra", ["use_ray: true", "'use-ray': true", "skip_tokenizer_init: '--use-ra'"])
+def test_cpu_sglang_refuses_ray_placement_that_reserves_gpus(extra):
+    cfg, _ = docker_spec("hardware.backend=cpu", "engine.name=sglang", f"engine.extra.sglang={{{extra}}}")
+    with pytest.raises(base.UnsupportedField, match="use_ray.*GPU"):
+        base.get("sglang").translate(cfg)
+
+
+def test_cpu_sglang_accepts_disabled_ray_and_cuda_keeps_its_ray_flag():
+    for backend, value, expected in [("cpu", "false", False), ("cuda", "true", True)]:
+        cfg, _ = docker_spec(
+            f"hardware.backend={backend}", "engine.name=sglang", f"engine.extra.sglang.use_ray={value}"
+        )
+        assert ("--use-ray" in base.get("sglang").translate(cfg).server_argv) is expected
+
+
+@pytest.mark.parametrize("kind", ["inherit", "configured", "image"])
+def test_cpu_sglang_refuses_opt_in_metal_worker_before_import(kind, tmp_path):
+    values = ["engine.env={SGLANG_USE_MLX: YES}"] if kind == "configured" else []
+    cfg, _ = docker_spec("hardware.backend=cpu", "engine.name=sglang", *values)
+    spec = base.get("sglang").translate(cfg)
+    package = tmp_path / "sglang"
+    package.mkdir()
+    (package / "__init__.py").write_text("print('entered native SGLang')\nraise SystemExit(0)\n")
+    environment = {"PATH": os.environ["PATH"], "PYTHONPATH": str(tmp_path), "SGLANG_USE_MLX": "y"}
+    if kind == "image":
+        argv = launcher.docker_argv(spec, cfg, "", tmp_path)
+        command = [argv[argv.index("--entrypoint") + 1], *argv[argv.index(spec.image) + 1 :]]
+        environment.update(dict(argv[i + 1].split("=", 1) for i, arg in enumerate(argv) if arg == "-e"))
+    else:
+        command = spec.child_argv(spec.server_argv)
+    proc = subprocess.run(command, cwd=tmp_path, env=environment, capture_output=True, text=True)
+    assert proc.returncode != 0 and not proc.stdout
+    assert "SGLANG_USE_MLX" in proc.stderr and "CPU" in proc.stderr
+
+
+def test_cpu_sglang_refuses_an_explicit_tokenizer_hook_with_a_missing_dependency(tmp_path):
+    dist = tmp_path / "broken-1.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: broken\nVersion: 1\n")
+    (dist / "entry_points.txt").write_text("[sglang.srt.plugins]\ntokenizer = tokenizer_module:register\n")
+    (tmp_path / "tokenizer_module.py").write_text("import missing_tokenizer_dependency\n")
+    package = tmp_path / "sglang"
+    package.mkdir()
+    (package / "__init__.py").write_text("print('native startup')\nraise SystemExit(0)\n")
+    cfg, _ = docker_spec("hardware.backend=cpu", "engine.name=sglang", "engine.env={SGLANG_PLUGINS: tokenizer}")
+    spec = base.get("sglang").translate(cfg)
+    proc = subprocess.run(
+        spec.child_argv(spec.server_argv),
+        cwd=tmp_path,
+        env={"PATH": os.environ["PATH"], "PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0 and not proc.stdout
+    assert "tokenizer" in proc.stderr and "missing_tokenizer_dependency" in proc.stderr

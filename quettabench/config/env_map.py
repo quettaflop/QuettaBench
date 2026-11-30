@@ -156,6 +156,45 @@ def torchrun_rank():
     return int(rank) if rank not in (None, "") else None
 
 
+# Empty CUDA and ROCr masks hide those devices. Several other runtimes still auto-discover
+# with empty selectors, so the engine must also select CPU before platform/plugin initialization.
+CPU_SERVER_ENV = {
+    "NVIDIA_VISIBLE_DEVICES": "void",
+    "CUDA_VISIBLE_DEVICES": "",
+    "HIP_VISIBLE_DEVICES": "",
+    "ROCR_VISIBLE_DEVICES": "",
+    "MUSA_VISIBLE_DEVICES": "",
+    "MLU_VISIBLE_DEVICES": "",
+    "XPU_VISIBLE_DEVICES": "",
+    "HABANA_VISIBLE_MODULES": "",
+    "HABANA_VISIBLE_DEVICES": "",
+    "ZE_AFFINITY_MASK": "",
+    "ONEAPI_DEVICE_SELECTOR": "*:cpu",
+    "NEURON_RT_VISIBLE_CORES": "",
+    "NEURON_VISIBLE_DEVICES": "",
+    "ASCEND_RT_VISIBLE_DEVICES": "",
+    "TPU_VISIBLE_CHIPS": "",
+    "PJRT_DEVICE": "CPU",
+    "JAX_PLATFORMS": "cpu",
+    "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+}
+
+DEVICE_SELECTORS = ("_VISIBLE_DEVICES", "_VISIBLE_CORES", "_VISIBLE_CHIPS", "_VISIBLE_MODULES")
+DEVICE_PREFIXES = ("MUSA_", "MLU_", "XPU_")
+
+
+def cpu_server_env(configured):
+    """Hide inherited and configured vendor selectors, then set the runtime-specific CPU choices."""
+    names = sorted(os.environ.keys() | configured.keys())
+    cleared = {name: "" for name in names if name.endswith(DEVICE_SELECTORS) or name.startswith(DEVICE_PREFIXES)}
+    return {**cleared, **CPU_SERVER_ENV}
+
+
+def apply_cpu_server_env():
+    """Recheck in the server interpreter, where image-only device selectors are finally visible."""
+    os.environ.update(cpu_server_env({}))
+
+
 def with_env(values):
     """For a child that takes a secret through env rather than argv."""
     return {**os.environ, **{k: str(v) for k, v in values.items()}}

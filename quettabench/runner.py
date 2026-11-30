@@ -404,6 +404,8 @@ def with_child_env(spec, pins, drop=()):
 def controlled(cfg, spec, backend, attached=False):
     """A local server under hardware.server_env=controlled starts from an empty environment with the shell's
     allowlisted variables and the spec's own env on top; otherwise the spec is unchanged."""
+    if base.managed_cpu_server(cfg):
+        spec = dataclasses.replace(spec, env={**spec.env, **env_map.cpu_server_env(spec.env)})
     if backend != "local" or attached or cfg.hardware.server_env != "controlled" or not spec.server_argv:
         return spec
     # A name the spec drops (another device family's, or an in-process point's export) stays out.
@@ -549,7 +551,9 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False):
     spec = adapter.translate(cfg, out)
     attached = adapter.needs_server(cfg) and cfg.hardware.launcher == "attach"
     # A shared or attached server already holds its GPUs, so none are picked for it.
-    if shared:
+    if base.managed_cpu_server(cfg):
+        gpus = ""
+    elif shared:
         gpus = server.devices
     elif attached:
         gpus = cfg.hardware.visible_devices or ""
@@ -588,6 +592,8 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False):
         writer.provenance["server_started_by"] = handle.results_dir.name
     elif attached:
         handle = launcher.attach(spec, out)
+        if cfg.hardware.backend == "cpu":
+            handle.backend = "cpu"
         writer.provenance["server_started_by"] = "attached"
         writer.provenance["attached_server"] = {
             "endpoint": handle.endpoint,
