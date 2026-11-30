@@ -1579,6 +1579,32 @@ class GridSettings(unittest.TestCase):
         self.assertIn("SETTINGS DIFF engine.settings 'matched' vs 'stock'; ratios withheld", compare.render(report))
 
 
+class GridPromptFiles(unittest.TestCase):
+    def test_grids_timed_on_prompts_from_an_unpinned_file_are_not_ranked(self):
+        # Two corpus grids on different files once paired with ratios: neither records a workload hash.
+        with tempfile.TemporaryDirectory() as td:
+            synthetic = grid_run_dir(Path(td) / "synthetic")
+            runs = {}
+            for name, sha in (("a", "1" * 64), ("b", "2" * 64), ("old", None)):
+                runs[name] = Path(td) / name
+                shutil.copytree(synthetic, runs[name])
+                doc = json.loads((runs[name] / "run.json").read_text())
+                doc["config"]["workload"].update(prompt_mode="corpus", source=f"/corpus/{name}.txt")
+                doc["provenance"]["trace_sha256"] = sha
+                (runs[name] / "run.json").write_text(json.dumps(doc))
+            same = compare.pair(compare.read_run(synthetic), compare.read_run(synthetic), now=NOW)
+            files = compare.pair(compare.read_run(runs["a"]), compare.read_run(runs["b"]), now=NOW)
+            older = compare.pair(compare.read_run(runs["old"]), compare.read_run(runs["a"]), now=NOW)
+        self.assertTrue(same.comparable and all(r["ratio"] is not None for r in same.rows))
+        self.assertFalse(files.comparable or older.comparable)
+        self.assertTrue(files.rows and all(r["ratio"] is None for r in files.rows))
+        self.assertIn(
+            "NOT COMPARABLE engine: its prompts come from /corpus/a.txt (sha256 111111111111), a file no sidecar pins",
+            compare.render(files),
+        )
+        self.assertIn("/corpus/old.txt (no sha256 recorded)", compare.render(older))
+
+
 class LatencyRuleGate(unittest.TestCase):
     def test_serve_runs_with_one_rule_set_pair_and_a_missing_section_is_no_difference(self):
         with tempfile.TemporaryDirectory() as td:

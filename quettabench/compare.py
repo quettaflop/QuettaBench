@@ -447,6 +447,16 @@ def served_workload(summary) -> str | None:
     return served.get("plan_hash") or served.get("expected")
 
 
+def grid_prompt_file(cfg, meta, prov) -> str | None:
+    """File-backed timing grids have no verified prompt identity. Scoring compares prompt digests instead."""
+    workload = cfg.get("workload") or {}
+    if not {meta.get("prompt_mode"), workload.get("prompt_mode")} & {"trace", "corpus"}:
+        return None
+    sha = prov.get("trace_sha256")
+    held = f"sha256 {sha[:12]}" if sha else "no sha256 recorded"
+    return f"its prompts come from {workload.get('source') or 'a file'} ({held}), a file no sidecar pins"
+
+
 def read_run(results_dir):
     """Cells take group, kv and method from the BenchDriver rows."""
     d = Path(results_dir)
@@ -503,7 +513,7 @@ def read_run(results_dir):
             engine_sha=prov.get("engine_sha"),
             workload_hash=workload,
             comm_bound_bs=(cfg.get("compare") or {}).get("comm_bound_bs"),
-            not_comparable=not_comparable(run),
+            not_comparable=not_comparable(run) or (grid_prompt_file(cfg, meta, prov) if grid else None),
             workload_mix=(summary.get("steady") or {}).get("workload_mix"),
             latency_rules=None if grid else latency_rules(run),
             settings=settings_of(engine, grid=bool(grid)),
