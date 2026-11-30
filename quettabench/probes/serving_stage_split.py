@@ -137,6 +137,12 @@ async def measure(session, base_url, model, cached, new, trials):
         )
 
     body = samples[1:]
+    # Every median in a row must cover the same trials, so its columns read together and each trial has a residual. A
+    # server metric missing from every trial leaves its column blank; a reply with no output token has no TTFT to give.
+    for key in samples[0]:
+        missing = sum(s[key] is None for s in body)
+        if missing and (missing < len(body) or key == "ttft_ms"):
+            raise RuntimeError(f"cell cached={cached} new={new}: no {key} in {missing} of {len(body)} scored trials")
 
     def med(key):
         vals = [s[key] for s in body if s[key] is not None]

@@ -32,7 +32,7 @@ from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.metrics.results import RunWriter
 from quettabench.metrics.summary import parse_prometheus
-from quettabench.probes import base as probes_base, serving_decode_grid as grid
+from quettabench.probes import base as probes_base, serving_decode_grid as grid, serving_stage_split as stage
 from quettabench.probes.base import ProbeRow, emit, launch_vllm, out_root, run_id, run_recorded
 from tests.contracts import helpers
 from tests.contracts.helpers import Reply
@@ -485,6 +485,53 @@ def test_stage_split_writes_each_cell_before_the_next_is_measured(tmp_path):
     assert on_disk == [(",".join(sss._CSV_FIELDS) + "\r\n8,0,1,,12.346,,,,,,\r\n").encode()]
     assert json.loads((out.parent / "run.json").read_text())["run_status"]["status"] == "failed"
     assert quettasim.files(tmp_path, "serving_stage_split_*.csv") == []
+
+
+@pytest.mark.parametrize("missing_index", [0, 1, None])
+def test_stage_complete_cell_or_refusal(monkeypatch, missing_index):
+    clock = [0.0]
+    role = {"choices": [{"delta": {"role": "assistant", "content": ""}}]}
+    text = {"choices": [{"delta": {"content": "hello"}}]}
+    responses = []
+    for i in (-1, 0, 1):
+        base = float(i + 1)
+        frames = [(base + 0.03, role)]
+        if i != missing_index:
+            frames.append((base + 0.30, text))
+        frames.append((base + 1, None))
+        responses.append(frames)
+    streams = iter(responses)
+    session = SimpleNamespace(post=lambda *a, **kw: Reply(clock, next(streams)))
+    monkeypatch.setattr(stage, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    monkeypatch.setattr(stage, "histogram_sums", lambda *args: {k: 0.0 for k in stage._PROM_METRICS})
+    if missing_index is None:
+        row = asyncio.run(stage.measure(session, "http://stub", "m", 0, 4, 2))
+        assert (row["n"], row["ttft_ms"], row["frontend_residual_ms"]) == pytest.approx((2, 300.0, 300.0))
+    else:
+        with pytest.raises((RuntimeError, ValueError)):
+            asyncio.run(stage.measure(session, "http://stub", "m", 0, 4, 2))
+
+
+def stage_cell(scrapes):
+    """measure() over three replies with output, one unscored and two scored, reading these scrapes in turn."""
+    clock = [0.0]
+    session = SimpleNamespace(post=lambda *a, **kw: helpers.TimedStream(clock, helpers.CHAT_ROLE_THEN_OUTPUT))
+    sums = iter(scrapes)
+    with (
+        mock.patch.object(stage, "time", SimpleNamespace(perf_counter=lambda: clock[0])),
+        mock.patch.object(stage, "histogram_sums", lambda base_url: next(sums)),
+    ):
+        return asyncio.run(stage.measure(session, "http://stub", "m", 0, 4, 2))
+
+
+def test_stage_split_refuses_a_cell_whose_trials_lack_a_figure_the_others_have():
+    """A scrape that failed in one trial would leave its medians over fewer requests than the TTFT's."""
+    full = dict.fromkeys(stage._PROM_METRICS, 0.0)
+    with pytest.raises(RuntimeError, match="no queue_span_ms in 1 of 2 scored trials"):
+        stage_cell([full] * 5 + [dict.fromkeys(full)])
+    # A metric the server never exports leaves its column blank.
+    row = stage_cell([full | {"prefill_span_s": None}] * 6)
+    assert (row["queue_span_ms"], row["prefill_span_ms"], row["frontend_residual_ms"]) == (0.0, None, None)
 
 
 class StageSplitKey(unittest.TestCase):
