@@ -10,8 +10,12 @@ import statistics as st
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from typing import TypeVar
 
 import torch
+
+Reduced = TypeVar("Reduced")
 
 
 def backend() -> str:
@@ -85,7 +89,7 @@ def time_once_ms(fn) -> float:
     return s.elapsed_time(e)
 
 
-def event_time_us(fn, warmup: int, reps: int, reduce) -> float:
+def event_time_us(fn, warmup: int, reps: int, reduce: Callable[[list[float]], Reduced]) -> Reduced:
     """Warmup calls, then reduce over reps timed calls."""
     for _ in range(warmup):
         fn()

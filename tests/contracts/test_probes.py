@@ -613,6 +613,24 @@ def softmax_without_gpu():
         yield importlib.import_module("quettabench.probes.softmax")
 
 
+def test_flash_prefill_reports_the_mean_of_its_timed_calls_beside_the_median():
+    a = argparse.Namespace(
+        gpu_label="H100", n_heads=32, n_kv_heads=8, head_dim=128, layers=32, fa_version=3, ncu=False, graph=False
+    )
+    with softmax_without_gpu():
+        flash = importlib.import_module("quettabench.probes.flash_attn")
+        # One call of 31 ms among 1 ms ones: the median stays 1 ms, the mean is 2 ms.
+        calls_ms = [1.0] * (flash.REPS - 1) + [31.0]
+        with (
+            mock.patch.object(flash._timing, "time_once_ms", side_effect=calls_ms),
+            mock.patch.object(flash._timing, "sync"),
+            mock.patch.object(flash._timing, "empty_cache"),
+        ):
+            row = flash.FlashAttnProbe(a).prefill(1024)
+    assert (row.value["flash_ms_median"], row.value["flash_ms_mean"]) == (1.0, 2.0)
+    assert row.value["flash_full_model_ms"] == 32.0
+
+
 @pytest.mark.parametrize("timing", ["eager", "graph", "ncu"])
 def test_flash_decode_rows_record_the_causal_flag_the_kernel_ran_with(timing):
     a = argparse.Namespace(

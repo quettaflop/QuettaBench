@@ -47,6 +47,14 @@ def _decode_inner(b, nh, nkv, hd, kv, fav) -> str:
 time_call = functools.partial(event_time_us, warmup=WARMUP, reps=REPS, reduce=st.median)
 
 
+def median_and_mean(samples: list[float]) -> tuple[float, float]:
+    return st.median(samples), st.fmean(samples)
+
+
+# Prefill reports the median and the mean of one set of timed calls.
+prefill_time = functools.partial(event_time_us, warmup=WARMUP, reps=REPS, reduce=median_and_mean)
+
+
 class FlashAttnProbe(Probe):
     """Prefill (always eager) after decode, for one head config."""
 
@@ -117,7 +125,7 @@ class FlashAttnProbe(Probe):
         k = torch.randn(seq, a.n_kv_heads, a.head_dim, device=dev, dtype=dt)
         v = torch.randn_like(k)
         cu = torch.tensor([0, seq], dtype=torch.int32, device=dev)
-        us = time_call(
+        us, mean_us = prefill_time(
             lambda: flash_attn_varlen_func(q, k, v, seq, cu, seq, cu_seqlens_k=cu, causal=True, fa_version=a.fa_version)
         )
         del q, k, v
@@ -141,7 +149,7 @@ class FlashAttnProbe(Probe):
             {
                 "layers": a.layers,
                 "flash_ms_median": round(us / 1000.0, 6),
-                "flash_ms_mean": round(us / 1000.0, 6),
+                "flash_ms_mean": round(mean_us / 1000.0, 6),
                 "flash_full_model_ms": round(us / 1000.0 * a.layers, 6),
             },
             "eager",

@@ -136,7 +136,13 @@ TIMING = {
         "topk_softmax_call": mock.Mock(side_effect=ImportError("no vllm _moe_C here")),
     },
     "elementwise": {"time_op": SEQ, "graph_median_us": SEQ, "op_for": mock.Mock(), "op_for_vllm": mock.Mock()},
-    "flash_attn": {"time_call": SEQ, "graph_median_us": SEQ, "_ncu_us": SEQ},
+    # One timing stands for prefill's median and mean, as the base tree wrote it in both columns.
+    "flash_attn": {
+        "time_call": SEQ,
+        "prefill_time": mock.Mock(side_effect=lambda *a, **k: (tick(),) * 2),
+        "graph_median_us": SEQ,
+        "_ncu_us": SEQ,
+    },
     "chunked_prefill_attn": {"time_call": SEQ},
     "gdn": {"time_call": gdn_time, "ncu_min_op_us": SEQ, "mk": lambda *a: (mock.MagicMock(),) * 5},
     "collective": {"_time_op": mock.Mock(side_effect=lambda *a: tick() * 1e-6)},
