@@ -115,7 +115,7 @@ The dispatch overhead is real and host-specific: GDN prefill's 8 tiny Triton sub
 
 `serving_decode_grid` and `serving_stage_split` drive a vLLM OpenAI server instead of a kernel; the exporters read their results.
 
-`serving_stage_split` writes each (cached, new) cell's row as soon as it is measured.
+`serving_stage_split` writes each (cached, new) cell's row as soon as it is measured. Every median in a row covers the same scored trials, and `frontend_residual_ms` is the median of each trial's TTFT less its own queue and prefill, not the difference of the three medians, which can come from different trials: a cell where one trial lacks a figure the others have (a reply with no output token, a `/metrics` scrape that failed) fails the run, and the rows before it stay in the CSV. A server metric missing from every trial leaves its column blank.
 
 ## Install
 

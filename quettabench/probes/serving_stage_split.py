@@ -148,13 +148,11 @@ async def measure(session, base_url, model, cached, new, trials):
         vals = [s[key] for s in body if s[key] is not None]
         return st.median(vals) if vals else None
 
-    ttft_ms = med("ttft_ms")
-    queue_ms = med("queue_span_ms")
-    prefill_ms = med("prefill_span_ms")
-    # Host frontend plus IPC: everything in the client wall outside queue and prefill.
-    frontend_residual = None
-    if ttft_ms is not None and queue_ms is not None and prefill_ms is not None:
-        frontend_residual = ttft_ms - queue_ms - prefill_ms
+    # Host frontend plus IPC: everything in a trial's client wall outside its queue and prefill. The median of each
+    # trial's residual, not the medians' difference, which mixes trials.
+    for s in body:
+        queue, prefill = s["queue_span_ms"], s["prefill_span_ms"]
+        s["frontend_residual_ms"] = None if queue is None or prefill is None else s["ttft_ms"] - queue - prefill
 
     pt = [s["prompt_tokens"] for s in body if s["prompt_tokens"] is not None]
     prompt_tokens_actual = st.median(pt) if pt else None
@@ -164,11 +162,11 @@ async def measure(session, base_url, model, cached, new, trials):
         "cached": cached,
         "n": trials,
         "prompt_tokens_actual": prompt_tokens_actual,
-        "ttft_ms": ttft_ms,
+        "ttft_ms": med("ttft_ms"),
         "client_connect_ms": med("client_connect_ms"),
-        "queue_span_ms": queue_ms,
-        "prefill_span_ms": prefill_ms,
-        "frontend_residual_ms": frontend_residual,
+        "queue_span_ms": med("queue_span_ms"),
+        "prefill_span_ms": med("prefill_span_ms"),
+        "frontend_residual_ms": med("frontend_residual_ms"),
         "e2e_span_ms": med("e2e_span_ms"),
         "ttft_prom_ms": med("ttft_prom_ms"),
     }

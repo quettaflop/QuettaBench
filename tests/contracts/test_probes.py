@@ -524,6 +524,29 @@ def stage_cell(scrapes):
         return asyncio.run(stage.measure(session, "http://stub", "m", 0, 4, 2))
 
 
+def test_stage_split_residual_is_the_median_of_each_trials_residual():
+    # Warmup, then three scored trials (client TTFT, server queue, server prefill in ms), 10 ms of frontend on each.
+    # The medians' difference would read 420 - 400 - 400 = -380 ms.
+    trials = [(100, 40, 50), (420, 400, 10), (420, 10, 400), (810, 400, 400)]
+    total = dict.fromkeys(stage._PROM_METRICS, 0.0)
+    scrapes = []
+    for ttft, queue, prefill in trials:
+        scrapes.append(dict(total))
+        total["queue_span_s"] += queue / 1000
+        total["prefill_span_s"] += prefill / 1000
+        total["ttft_s"] += ttft / 1000
+        total["e2e_s"] += ttft / 1000
+        scrapes.append(dict(total))
+    replies = [{"ttft_ms": ttft, "client_connect_ms": 0.0, "prompt_tokens": 8} for ttft, _, _ in trials]
+    with (
+        mock.patch.object(stage, "ttft_once", side_effect=replies),
+        mock.patch.object(stage, "histogram_sums", side_effect=scrapes),
+    ):
+        row = asyncio.run(stage.measure(None, "http://stub", "m", 0, 8, 3))
+    assert (row["ttft_ms"], row["queue_span_ms"], row["prefill_span_ms"]) == pytest.approx((420.0, 400.0, 400.0))
+    assert row["frontend_residual_ms"] == pytest.approx(10.0)
+
+
 def test_stage_split_refuses_a_cell_whose_trials_lack_a_figure_the_others_have():
     """A scrape that failed in one trial would leave its medians over fewer requests than the TTFT's."""
     full = dict.fromkeys(stage._PROM_METRICS, 0.0)
