@@ -686,6 +686,8 @@ class BenchSha(unittest.TestCase):
         self.assertRegex(results.bench_sha(), r"^[0-9a-f]{40}$")
 
     def test_without_git_run_json_records_the_images_qbench_sha(self):
+        results.code_version.cache_clear()
+        self.addCleanup(results.code_version.cache_clear)
         with (
             tempfile.TemporaryDirectory() as td,
             mock.patch.object(results.subprocess, "run", side_effect=OSError("no git")),
@@ -694,6 +696,58 @@ class BenchSha(unittest.TestCase):
             results.RunWriter(Path(td) / "run1", config()).finish({"n": 0})
             doc = json.loads((Path(td) / "run1" / "run.json").read_text())
         self.assertEqual(doc["provenance"]["bench_sha"], "7eea8ff")
+
+
+class BenchDirty(unittest.TestCase):
+    def test_a_file_the_commit_does_not_hold_makes_the_checkout_dirty(self):
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(["git", "init", "-q", td], check=True)
+            self.assertIs(results.bench_dirty(td), False)
+            Path(td, "new.py").write_text("")
+            self.assertIs(results.bench_dirty(td), True)
+
+    def test_where_git_cannot_tell_it_is_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(results.bench_dirty(td))
+        with mock.patch.object(results.subprocess, "run", side_effect=OSError("no git")):
+            self.assertIsNone(results.bench_dirty())
+
+    def test_run_json_says_whether_the_code_that_ran_was_committed(self):
+        results.code_version.cache_clear()
+        self.addCleanup(results.code_version.cache_clear)
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(results, "bench_dirty", return_value=True):
+            results.RunWriter(Path(td) / "run1", config()).finish({})
+            doc = json.loads((Path(td) / "run1" / "run.json").read_text())
+        self.assertIs(doc["provenance"]["bench_dirty"], True)
+
+
+class CodeVersion(unittest.TestCase):
+    def setUp(self):
+        results.code_version.cache_clear()
+        self.addCleanup(results.code_version.cache_clear)
+
+    def test_the_code_a_process_runs_is_read_once(self):
+        # A pull or an edit during a matrix must not stamp the later points with code that did not run them.
+        with (
+            mock.patch.object(results, "bench_sha", side_effect=["aaa", "bbb"]),
+            mock.patch.object(results, "source_sha256", side_effect=["s1", "s2"]),
+        ):
+            first, second = results.provenance(config()), results.provenance(config())
+        self.assertEqual([(p["bench_sha"], p["bench_source_sha256"]) for p in (first, second)], [("aaa", "s1")] * 2)
+
+    def test_the_source_hash_follows_every_python_file_of_the_package_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as td:
+            package = Path(td)
+            (package / "sub").mkdir()
+            (package / "a.py").write_text("x = 1\n")
+            (package / "sub" / "b.py").write_text("")
+            before = results.source_sha256(package)
+            (package / "notes.txt").write_text("not code")
+            beside = results.source_sha256(package)
+            (package / "sub" / "b.py").write_text("y = 2\n")
+            edited = results.source_sha256(package)
+        self.assertEqual(before, beside)
+        self.assertNotEqual(before, edited)
 
 
 class RowFill(unittest.TestCase):

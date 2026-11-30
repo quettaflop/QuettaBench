@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import traceback
 import uuid
@@ -15,13 +16,15 @@ from pathlib import Path
 from typing import NamedTuple
 
 from quettabench.config import env_map, loader
-from quettabench.config.schema import OTHER_ACCELERATORS, ConfigError, device_count
+from quettabench.config.schema import OTHER_ACCELERATORS, ConfigError, config_diff, device_count
 from quettabench.engines import base, launcher, observe
 from quettabench.engines.checkpoint import CHECKPOINT_RULE, hub_cache_dir, read_lineage, scored_checkpoint
 from quettabench.metrics.results import (
     RUN_MARKERS,
     RunStopped,
     RunWriter,
+    code_version,
+    config_record,
     exit_status,
     redact,
     redact_argv,
@@ -60,6 +63,8 @@ CONTEXT_SAFETY_MARGIN = 256
 # A session's timeout must cover its longest turn at this pace, the floor; a server decoding slower than 5 tokens/s
 # needs mode.timeout raised above it.
 SLOWEST_TOKEN_S = 0.2
+# A point whose last run ended with one of these runs again without --overwrite.
+RERUN_STATUSES = ("aborted", "failed")
 
 
 class Signalled(SystemExit):
@@ -560,21 +565,18 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False):
         exported.update(env_map.export(pins))
     spec = with_child_env(spec, pins, {*exported, *unset})
     spec = controlled(cfg, spec, backend, attached)
+    why: str | None
     if attached:
         # qbench did not start the server: its environment and weights are not the client's to report.
-        writer.provenance.update(
-            launch_env=None,
-            inherited_env=None,
-            weights_revision=None,
-            weights_revision_why="qbench did not start the server",
-            server_env="unknown (attached)",
-        )
+        weights, why = None, "qbench did not start the server"
+        writer.provenance.update(launch_env=None, inherited_env=None, server_env="unknown (attached)")
     else:
         weights, why = serve.weights_revision(cfg.engine.model, cfg.engine.revision, cfg.hardware.hf_home)
         writer.provenance.update(server_env_record(cfg, spec, backend))
         if in_process(cfg, adapter, spec) and (cfg.mode.return_outputs == "logits" or not adapter.benchmarked):
             spec = pin_scored_weights(spec, weights, writer, cfg.hardware.hf_home)
-        writer.provenance.update(weights_revision=weights, weights_revision_why=why)
+    # writer.bind replaces the GPU recorded here with the one it reads off the server.
+    writer.provenance.update(rerun_identity(cfg, weights_revision=weights), weights_revision_why=why)
     # Build the trace first so a bad workload fails before a long load.
     trace = build_trace(cfg) if adapter.needs_server(cfg) else None
     if not shared:
@@ -648,13 +650,6 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False):
     return handle
 
 
-def run_failed(out):
-    try:
-        return json.loads((out / "run.json").read_text())["run_status"]["status"] == "failed"
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-
-
 def new_log_failures(handle) -> list | None:
     """The failure lines (observe.log_failures) the server's log gained since the last look, so a point on a shared
     server answers only for its own."""
@@ -662,12 +657,22 @@ def new_log_failures(handle) -> list | None:
     return lines
 
 
-def clear_run_dir(out, overwrite, results_dir):
-    """requests.jsonl appends: a dir with files is refused unless overwrite or failed."""
+def recorded_run(out) -> tuple[str | None, dict]:
+    """The run_status and run.json in out; (None, {}) when it holds no readable run.json with a status: a run still
+    going, or one killed."""
+    try:
+        doc = json.loads((out / "run.json").read_text())
+        return doc["run_status"]["status"], doc
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, {}
+
+
+def holds_run(out, results_dir) -> bool:
+    """Whether out holds anything; a dir qbench did not make is refused, since qbench never empties one."""
     if out.is_symlink():
         raise ConfigError(f"{out} is a symlink; qbench empties only a run dir it made")
     if not out.is_dir() or not any(out.iterdir()):
-        return
+        return False
     if out.resolve().parent != Path(results_dir).resolve():
         raise ConfigError(f"{out} is not a run dir directly under {results_dir}")
     if not any((out / marker).exists() for marker in RUN_MARKERS):
@@ -675,8 +680,11 @@ def clear_run_dir(out, overwrite, results_dir):
             f"{out} holds no {', '.join(RUN_MARKERS[:-1])} or {RUN_MARKERS[-1]}; "
             "qbench did not make it, so it is never emptied"
         )
-    if not (overwrite or run_failed(out)):
-        raise ConfigError(f"{out} already holds a run; pass --overwrite to replace it")
+    return True
+
+
+def clear_run_dir(out):
+    """Empty a run dir prepare_runs decided to run again: requests.jsonl appends, so a run starts in an empty dir."""
     # os.rename moves the entry itself, never a symlink's target.
     aside = out.parent / f".clearing-{uuid.uuid4().hex}-{out.name}"
     os.rename(out, aside)
@@ -687,6 +695,133 @@ def clear_run_dir(out, overwrite, results_dir):
     for marker in RUN_MARKERS:
         (aside / marker).unlink(missing_ok=True)
     shutil.rmtree(aside)
+
+
+# Launched engines whose package carries the engine's name; its version in the server's Python names the build.
+ENGINE_PACKAGES = ("vllm", "sglang")
+PACKAGE_VERSION = "import importlib.metadata, sys; print(importlib.metadata.version(sys.argv[1]))"
+# Chosen, not measured: docker and an importlib.metadata lookup answer within a second on a working host, and a hung
+# docker daemon must not hold the matrix.
+ENGINE_BUILD_TIMEOUT_S = 60
+
+
+def engine_build(cfg) -> str | None:
+    """The engine build a launch of cfg runs, told before it starts: the image docker holds for engine.image, or the
+    engine package's version in hardware.provision.py, the Python the adapters launch it from. None where that cannot
+    be told: an attached or in-process engine, one found on PATH, a probe, a Python or image that does not answer."""
+    if cfg.mode.mode == "probe" or cfg.engine.name not in ENGINE_PACKAGES or cfg.hardware.launcher == "attach":
+        return None
+    adapter = base.get(cfg.engine.name)
+    if not adapter.needs_server(cfg):
+        return None
+    if in_docker(cfg, adapter):
+        image = cfg.engine.image or ""
+        argv, label = ["docker", "image", "inspect", "--format", "{{.Id}}", image], f"image {image}"
+    elif py := cfg.hardware.provision.get("py"):
+        argv, label = [py, "-c", PACKAGE_VERSION, cfg.engine.name], cfg.engine.name
+    else:
+        return None
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=ENGINE_BUILD_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = done.stdout.strip()
+    return f"{label} {found}" if done.returncode == 0 and found else None
+
+
+def shell_env(cfg) -> dict | None:
+    """What a launch of cfg passes its server from qbench's own environment rather than from the config: the
+    allowlisted variables controlled() passes (hardware.server_env=controlled), none into a container, each without
+    the GPU picks a launch makes anew. None for an attached or in-process engine, and under server_env=inherit, which
+    passes the whole shell: no record of it shows a later shell is the same."""
+    if cfg.mode.mode == "probe" or cfg.hardware.launcher == "attach" or not base.get(cfg.engine.name).needs_server(cfg):
+        return None
+    if cfg.hardware.launcher == "docker":
+        return {}
+    if cfg.hardware.server_env == "inherit":
+        return None
+    picks, unset = launcher.visible_env(cfg.hardware.backend, "")
+    return redact({k: v for k, v in env_map.controlled_server_env().items() if k not in picks and k not in unset})
+
+
+def workload_profile(cfg) -> dict:
+    """What a point replays beside its trace's sha256, as run.json holds it: a named trace's sidecar, or the
+    configs/workloads.yaml profile, whose caps, system prompt, turns and sample size reach the requests. {} for a file
+    or a grid."""
+    if cfg.trace is not None:
+        return json.loads(json.dumps(cfg.trace))
+    source = cfg.workload.source
+    if cfg.mode.grid is not None or source not in PROFILES:
+        return {}
+    return json.loads(json.dumps(dataclasses.asdict(get_profile(source))))
+
+
+# Each provenance key an ok serve run.json records, with how a launch of the point now would record it (None where
+# that cannot be told before launch): a rerun keeps the point only when every part is shown equal (docs/config.md).
+RERUN_IDENTITY = {
+    "bench_source_sha256": lambda c: code_version()["bench_source_sha256"],
+    "engine_build": lambda c: engine_build(c),
+    "gpu": lambda c: launcher.accelerator(c.hardware.backend)[0],
+    "weights_revision": lambda c: serve.weights_revision(c.engine.model, c.engine.revision, c.hardware.hf_home)[0],
+    "server_shell_env": lambda c: shell_env(c),
+    "workload_profile": lambda c: workload_profile(c),
+}
+
+
+def rerun_identity(cfg, **known) -> dict:
+    """This point's RERUN_IDENTITY now, a part the caller already holds taken from known. A probe point shows none:
+    its kernels come from this process's own install, which no run records."""
+    if cfg.mode.mode == "probe":
+        return dict.fromkeys(RERUN_IDENTITY)
+    return {key: known[key] if key in known else identify(cfg) for key, identify in RERUN_IDENTITY.items()}
+
+
+def unlike_point(doc, cfg, trace_sha256, identity) -> tuple[list[str], list[str]]:
+    """How an ok run.json falls short of this point now: what it shows to differ (config paths, as schema.config_diff
+    reads them, the trace, RERUN_IDENTITY parts), and the identity parts either side cannot show."""
+    prov = doc.get("provenance") or {}
+    new_config = json.loads(json.dumps(config_record(cfg), default=str))
+    differs = [f"config {d}" for d in config_diff(doc.get("config") or {}, new_config)]
+    if cfg.mode.mode != "probe" and prov.get("trace_sha256") != trace_sha256:
+        differs.append("its trace's sha256 is not this one's")
+    unknown = []
+    for key, now in identity.items():
+        then = prov.get(key)
+        if now in (None, "") or then in (None, ""):
+            unknown.append(key)
+        elif isinstance(now, dict) and isinstance(then, dict) and then != now:
+            names = sorted(k for k in then.keys() | now.keys() if then.get(k) != now.get(k))
+            differs.append(f"{key} differs in {', '.join(names)}")
+        elif then != now:
+            differs.append(f"{key} {then!r} vs {now!r}")
+    return differs, unknown
+
+
+def keep_point(out, cfg, hashes) -> bool:
+    """For a run dir that holds a run, without --overwrite: True to keep its ok run, False to run again one that
+    ended aborted or failed. The rest is refused, naming the dir and why: an ok run not shown to be this point's
+    (every field that differs or cannot be checked), a partial run, or no readable run.json (a run still going, or one
+    killed). hashes holds each trace file's sha256, taken once per matrix."""
+    status, doc = recorded_run(out)
+    if status in RERUN_STATUSES:
+        return False
+    if status == "ok":
+        path = trace_file(cfg) if cfg.mode.mode != "probe" and cfg.trace is None else None
+        if path and path not in hashes:
+            hashes[path] = sha256_file(path) if os.path.isfile(path) else None
+        sha = cfg.trace["sha256"] if cfg.trace is not None else hashes.get(path)
+        differs, unknown = unlike_point(doc, cfg, sha, rerun_identity(cfg))
+        if not differs and not unknown:
+            return True
+        detail = "; ".join(differs + [f"{key} cannot be checked" for key in unknown])
+    elif status is None:
+        detail = "no readable run.json: a run still going, or one killed"
+    else:
+        detail = f"it ended {status}"
+    raise ConfigError(
+        f"{out} already holds a run ({detail}); remove that dir to run the point again, or pass --overwrite to run "
+        "every point again"
+    )
 
 
 def refuse_held_pins(cfgs):
@@ -731,26 +866,46 @@ def main(
     return failed[0].code if failed else 0
 
 
-def prepare_runs(cfgs, results_dir="results", overwrite=False):
-    """The checks every run passes before the first one starts, and each run dir emptied or refused; xval calls it
-    over all its engines' Configs so a leftover dir stops it before any GPU time."""
+def prepare_runs(cfgs, results_dir="results", overwrite=False) -> list:
+    """Decide every run dir before any is emptied or any point starts, and return the Configs to run. A dir that
+    holds a run is kept when keep_point says so, emptied under --overwrite or when its point runs again, and refused
+    otherwise, every refusal in one message; pinned GPUs are checked once (refuse_held_pins)."""
     for cfg in cfgs:
         if cfg.mode.mode == "probe":
             check_probe(cfg)
     refuse_mixed_in_process(cfgs)
+    hashes: dict = {}
+    todo, emptied, refused = [], [], []
+    for cfg in cfgs:
+        out = Path(results_dir) / cfg.run_name
+        try:
+            if holds_run(out, results_dir):
+                if not overwrite and keep_point(out, cfg, hashes):
+                    print(
+                        f"SKIP {cfg.run_name}: {out} holds its ok run on this config, code, trace and setup", flush=True
+                    )
+                    continue
+                emptied.append(out)
+        except ConfigError as e:
+            refused.append(str(e))
+            continue
+        todo.append(cfg)
+    if refused:
+        raise ConfigError("\n".join(refused))
     # Each named trace into the trace cache once, so one that is missing or does not hash to its pin stops the matrix
     # before any point starts.
     fetched = set()
-    for cfg in cfgs:
+    for cfg in todo:
         if cfg.trace is None:
             continue
         pin = (cfg.workload.trace_root, cfg.trace["sha256"], cfg.trace["bytes"])
         if pin not in fetched:
             traces.TraceSource.from_root(cfg.workload.trace_root).fetch(cfg.trace)
             fetched.add(pin)
-    refuse_held_pins(cfgs)
-    for cfg in cfgs:
-        clear_run_dir(Path(results_dir) / cfg.run_name, overwrite, results_dir)
+    refuse_held_pins(todo)
+    for out in emptied:
+        clear_run_dir(out)
+    return todo
 
 
 def run_configs(cfgs, dry=False, results_dir="results", overwrite=False, reuse_server=False):
@@ -765,13 +920,13 @@ def run_configs(cfgs, dry=False, results_dir="results", overwrite=False, reuse_s
             dry_run(cfg, Path(results_dir) / cfg.run_name)
         return []
     groups = reuse_groups(cfgs) if reuse_server else [[cfg] for cfg in cfgs]
-    prepare_runs(cfgs, results_dir, overwrite)
+    todo = {cfg.run_name for cfg in prepare_runs(cfgs, results_dir, overwrite)}
     exported: set[str] = set()
     failed: list[Failed] = []
     for group in groups:
         shared = None
         try:
-            for cfg in group:
+            for cfg in (c for c in group if c.run_name in todo):
                 try:
                     handle = run_one(
                         cfg,

@@ -1,6 +1,7 @@
 """qbench run without a GPU: dry runs, sweeps, probe runs, run dir rules."""
 
 import contextlib
+import dataclasses
 import functools
 import io
 import json
@@ -23,8 +24,10 @@ from quettabench.config import loader
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.engines import launcher
 from quettabench.engines.base import LaunchSpec
+from quettabench.metrics import results
 from quettabench.metrics.results import RunStopped
 from quettabench.probes.base import ProbeRow, emit
+from quettabench.workloads import live
 from quettabench.workloads.sessions import TrajectorySessionTrace
 from tests.contracts import helpers
 from tests.golden._harness import REPO
@@ -974,7 +977,10 @@ class ProbeMode(unittest.TestCase):
             rows = (out / "requests.jsonl").read_text()
             doc = json.loads((out / "run.json").read_text())
             prof = profiler.profile(out, ["cost"], gpu_cost_hr=1.0)
-        self.assertIn("already holds a run; pass --overwrite", refused)
+        self.assertIn(
+            f"{out} already holds a run (no readable run.json: a run still going, or one killed); remove that dir",
+            refused,
+        )
         self.assertIsNone(exit_msg)
         self.assertEqual(left, ["requests.jsonl", "rows.jsonl", "run.json"])
         self.assertEqual(rows, "")
@@ -1005,36 +1011,28 @@ class ProbeMode(unittest.TestCase):
         self.assertIn("is a symlink", linked)
         self.assertIn("holds no run.json, requests.jsonl or engine.json", foreign)
 
-    def test_clear_run_dir_stays_directly_under_results(self):
+    def test_only_a_run_dir_directly_under_results_is_ever_emptied(self):
         with tempfile.TemporaryDirectory() as td:
             results = Path(td, "results")
             for out in (Path(td, "x"), results, results / "a" / "b", results / ".." / "x"):
                 out.mkdir(parents=True, exist_ok=True)
                 (out / "run.json").write_text("{}")
                 with self.subTest(out=str(out)), self.assertRaisesRegex(ConfigError, "not a run dir directly under"):
-                    runner.clear_run_dir(out, True, results)
+                    runner.holds_run(out, results)
                 self.assertTrue((out / "run.json").exists())
                 (out / "run.json").unlink()
 
     def test_clearing_never_follows_a_dir_swapped_for_a_symlink(self):
+        # The dir was decided while it was a dir, then swapped for a symlink before it was emptied.
         with tempfile.TemporaryDirectory() as td:
             results, elsewhere = Path(td, "results"), Path(td, "elsewhere")
             out = results / "p"
-            out.mkdir(parents=True)
-            (out / "run.json").write_text(json.dumps({"run_status": {"status": "failed"}}))
+            results.mkdir()
             elsewhere.mkdir()
             (elsewhere / "keep.txt").write_text("mine\n")
-
-            def swap(path):
-                shutil.rmtree(out)
-                out.symlink_to(elsewhere)
-                return True
-
-            with (
-                mock.patch.object(runner, "run_failed", side_effect=swap),
-                self.assertRaisesRegex(ConfigError, "symlink"),
-            ):
-                runner.clear_run_dir(out, False, results)
+            out.symlink_to(elsewhere)
+            with self.assertRaisesRegex(ConfigError, "symlink"):
+                runner.clear_run_dir(out)
             self.assertEqual([p.name for p in elsewhere.iterdir()], ["keep.txt"])
             self.assertTrue(out.is_symlink())
             self.assertEqual(sorted(p.name for p in results.iterdir()), ["p"])
@@ -1045,7 +1043,7 @@ class ProbeMode(unittest.TestCase):
             (results / "p" / "sub").mkdir(parents=True)
             (results / "p" / "run.json").write_text("{}")
             (results / "p" / "sub" / "x").write_text("1")
-            runner.clear_run_dir(results / "p", True, results)
+            runner.clear_run_dir(results / "p")
             self.assertEqual(list(results.iterdir()), [])
 
     def test_an_interrupted_clear_leaves_no_run_export_reads(self):
@@ -1061,7 +1059,7 @@ class ProbeMode(unittest.TestCase):
                 mock.patch.object(runner.shutil, "rmtree", side_effect=KeyboardInterrupt),
                 self.assertRaises(KeyboardInterrupt),
             ):
-                runner.clear_run_dir(results / "p", True, results)
+                runner.clear_run_dir(results / "p")
             (aside,) = results.iterdir()
             self.assertTrue(aside.name.startswith(".clearing-"))
             self.assertEqual([p.name for p in aside.iterdir()], ["ncu"])
@@ -1079,7 +1077,8 @@ class ProbeMode(unittest.TestCase):
             out = td / "results" / "p"
             out.mkdir(parents=True)
             argv = ("run", str(path), "--allow-unverified", "--results-dir", str(td / "results"))
-            for status, refused in (("failed", False), ("ok", True), ("aborted", True)):
+            # An ok run here holds no config, so it is not this point's.
+            for status, refused in (("failed", False), ("aborted", False), ("ok", True), ("partial", True)):
                 (out / "run.json").write_text(json.dumps({"run_status": {"status": status}}))
                 (out / "requests.jsonl").write_text("old\n")
                 _, exit_msg = qbench(*argv)
@@ -1120,12 +1119,16 @@ def hashed_trace(cfg, *args, **kwargs):
 def measured(serve_run, source="c0ffee", build="vllm 1.0", gpu="Test GPU", weights="w1"):
     """Every run point launched as handle_at and measured by serve_run, on a host whose engine build, GPU name and
     weights revision are those given, from quettabench code whose source hashes to source."""
+    code = {"bench_sha": "c0ffee", "bench_dirty": False, "bench_source_sha256": source}
     with (
         mock.patch.object(runner.launcher, "start", side_effect=handle_at) as started,
         mock.patch.object(launcher.Handle, "stop") as stopped,
         mock.patch.object(runner.observe, "observe_server", return_value={}),
-        mock.patch.object(runner, "build_trace", return_value=mock.MagicMock(file_sha256=None)),
+        mock.patch.object(runner, "build_trace", side_effect=hashed_trace),
         mock.patch.object(runner.serve, "run", side_effect=serve_run),
+        mock.patch.object(runner, "code_version", return_value=code),
+        mock.patch.object(results, "code_version", return_value=code),
+        mock.patch.object(runner, "engine_build", return_value=build),
         mock.patch.object(runner.launcher, "accelerator", return_value=(gpu, None)),
         mock.patch.object(runner.serve, "weights_revision", return_value=(weights, None)),
     ):
@@ -1139,6 +1142,40 @@ SWEEP = {
     "hardware": {"visible_devices": "0", "backend": "cpu"},
     "matrix": {"mode.concurrency": [1, 4, 16]},
 }
+
+
+class EngineBuild(unittest.TestCase):
+    """What a launch would run and what it takes from the shell, told before it starts, for the rerun check."""
+
+    def cfg(self, *sets):
+        (cfg,) = loader.load(RUNS[0].with_name("llama.yaml"), ["engine.model=/w", "mode.grid=null", *sets], env={})
+        return cfg
+
+    def test_a_python_names_its_engine_package_version_and_an_image_its_id(self):
+        local = self.cfg("hardware.provision.py=/venv/bin/python")
+        docker = self.cfg("hardware.launcher=docker", "engine.image=vllm/vllm-openai:v0.34.0")
+        done = mock.Mock(returncode=0, stdout="0.34.0\n")
+        with mock.patch.object(runner.subprocess, "run", return_value=done) as run:
+            self.assertEqual(runner.engine_build(local), "vllm 0.34.0")
+            argv = run.call_args.args[0]
+            done.stdout = "sha256:abc\n"
+            self.assertEqual(runner.engine_build(docker), "image vllm/vllm-openai:v0.34.0 sha256:abc")
+        self.assertEqual((argv[:2], argv[-1]), (["/venv/bin/python", "-c"], "vllm"))
+
+    def test_an_engine_that_cannot_be_told_before_launch_is_none(self):
+        cfgs = [self.cfg(), self.cfg("hardware.launcher=attach"), self.cfg("hardware.provision.py=/venv/bin/python")]
+        with mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")):
+            self.assertEqual([runner.engine_build(c) for c in cfgs], [None, None, None])
+
+    def test_the_servers_shell_env_leaves_out_the_gpu_picks(self):
+        cfgs = (
+            self.cfg(),
+            self.cfg("hardware.launcher=docker", "engine.image=i"),
+            self.cfg("hardware.launcher=attach"),
+        )
+        shell = {"VLLM_USE_V1": "1", "CUDA_VISIBLE_DEVICES": "3", "UNRELATED": "x"}
+        with mock.patch.dict(os.environ, shell, clear=True):
+            self.assertEqual([runner.shell_env(c) for c in cfgs], [{"VLLM_USE_V1": "1"}, {}, None])
 
 
 class PinnedGpus(unittest.TestCase):
@@ -1238,6 +1275,185 @@ class KeepGoing(unittest.TestCase):
         got = self.sweep(lambda writer: writer.stop(None, "aborted", "ABORT: x", 1), reuse=True)
         self.assertEqual(got["ran"], [1, 4, 16])
         self.assertEqual((got["started"], got["stopped"]), (2, 2))
+
+
+class Rerun(unittest.TestCase):
+    """A matrix run again keeps each point's ok run shown to be this point's (config, trace, code, engine build, GPU,
+    weights and the server's shell environment), runs again the points that ended aborted or failed, and refuses
+    every other leftover, naming the dir and the fields, unless --overwrite."""
+
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.trace = self.root / "t.jsonl"
+        self.trace.write_text('{"prompt_len": 8, "output_length": 4}\n')
+
+    def run_sweep(self, *sets, ended=None, overwrite=False, **host):
+        """Run SWEEP on self.trace on a host as measured() takes it; ended maps a concurrency to the status its
+        run.json ends with. Returns the concurrencies measured and stdout."""
+        ran = []
+
+        def serve_run(trace, driver, mode, writer, workload):
+            ran.append(mode.concurrency)
+            writer.finish({}, status=(ended or {}).get(mode.concurrency, "ok"))
+
+        run = {**SWEEP, "workload": {"source": str(self.trace)}}
+        with (
+            scratch_configs("sweep", run) as (path, _),
+            measured(serve_run, **host),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            cfgs = loader.load(path, ["engine.model=/w", "allow_unverified=true", *sets], env={})
+            runner.run_configs(cfgs, results_dir=self.root / "results", overwrite=overwrite)
+        return ran, out.getvalue()
+
+    def run_json(self, concurrency):
+        return self.root / "results" / f"sweep-concurrency{concurrency}" / "run.json"
+
+    def test_ok_points_are_kept_and_the_points_that_stopped_run_again(self):
+        self.assertEqual(self.run_sweep(ended={4: "aborted", 16: "failed"})[0], [1, 4, 16])
+        ran, out = self.run_sweep()
+        self.assertEqual(ran, [4, 16])
+        self.assertIn("SKIP sweep-concurrency1: ", out)
+        self.assertEqual(self.run_sweep()[0], [])
+        provenance = json.loads(self.run_json(1).read_text())["provenance"]
+        self.assertEqual(
+            [provenance[k] for k in ("bench_sha", "bench_dirty", "trace_sha256")],
+            ["c0ffee", False, runner.sha256_file(self.trace)],
+        )
+        self.assertEqual(
+            [provenance[k] for k in list(runner.RERUN_IDENTITY)[:4]], ["c0ffee", "vllm 1.0", "Test GPU", "w1"]
+        )
+        self.assertIsInstance(provenance["server_shell_env"], dict)
+        self.assertEqual(provenance["workload_profile"], {})  # a trace file, which its sha256 holds
+
+    def test_a_launch_resolves_its_weights_revision_once(self):
+        def serve_run(trace, driver, mode, writer, workload):
+            writer.finish({})
+
+        run = {**SWEEP, "workload": {"source": str(self.trace)}}
+        with (
+            scratch_configs("sweep", run) as (path, _),
+            measured(serve_run),
+            mock.patch.object(runner.serve, "weights_revision", return_value=(None, "/w is not cached")) as weights,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cfgs = loader.load(path, ["engine.model=/w", "allow_unverified=true"], env={})
+            runner.run_configs(cfgs, results_dir=self.root / "results")
+        provenance = json.loads(self.run_json(1).read_text())["provenance"]
+        self.assertEqual(weights.call_count, 3)  # one per point
+        self.assertEqual(
+            (provenance["weights_revision"], provenance["weights_revision_why"]), (None, "/w is not cached")
+        )
+
+    def test_a_setting_that_only_decides_when_a_run_gives_up_keeps_the_point(self):
+        self.run_sweep()
+        ran, out = self.run_sweep("hardware.ready_timeout_s=60", "mode.stall_abort_s=60")
+        self.assertEqual(ran, [])
+        self.assertIn("SKIP sweep-concurrency1: ", out)
+
+    def test_an_ok_point_shown_to_differ_is_refused_until_overwrite(self):
+        self.run_sweep()
+        cases = {
+            r"config mode\.warmup: 3 vs 1": {"sets": ["mode.warmup=1"]},
+            "bench_source_sha256 'c0ffee' vs 'beef'": {"source": "beef"},
+            "engine_build 'vllm 1.0' vs 'vllm 1.1'": {"build": "vllm 1.1"},
+            "gpu 'Test GPU' vs 'Other GPU'": {"gpu": "Other GPU"},
+            "weights_revision 'w1' vs 'w2'": {"weights": "w2"},
+        }
+        for why, change in cases.items():
+            with self.subTest(why), self.assertRaisesRegex(ConfigError, why):
+                self.run_sweep(*change.pop("sets", ()), **change)
+        with (
+            mock.patch.dict(os.environ, {"VLLM_ATTENTION_BACKEND": "FLASHINFER"}),
+            self.assertRaisesRegex(ConfigError, "server_shell_env differs in VLLM_ATTENTION_BACKEND"),
+        ):
+            self.run_sweep()
+        self.trace.write_text('{"prompt_len": 9, "output_length": 4}\n')
+        with self.assertRaisesRegex(ConfigError, "its trace's sha256 is not this one's") as refused:
+            self.run_sweep()
+        self.assertEqual(str(refused.exception).count("already holds a run"), 3)  # every point, in one message
+        self.assertEqual(self.run_sweep(overwrite=True)[0], [1, 4, 16])
+
+    def test_a_point_whose_workload_profile_changed_is_refused(self):
+        # A profile's caps, system prompt and sample size reach the requests but not the config or the trace's sha256.
+        run = {**SWEEP, "workload": {"source": "chat-singleturn"}}
+        profile = live.PROFILES["chat-singleturn"]
+
+        def sweep():
+            ran = []
+
+            def serve_run(trace, driver, mode, writer, workload):
+                ran.append(mode.concurrency)
+                writer.finish({})
+
+            with (
+                scratch_configs("sweep", run) as (path, _),
+                measured(serve_run),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                cfgs = loader.load(path, ["engine.model=/w"], env={})
+                runner.run_configs(cfgs, results_dir=self.root / "results")
+            return ran
+
+        self.assertEqual(sweep(), [1, 4, 16])
+        self.assertEqual(json.loads(self.run_json(1).read_text())["provenance"]["workload_profile"]["isl_tokens"], 2048)
+        self.assertEqual(sweep(), [])
+        edited = dataclasses.replace(profile, isl_tokens=512, system_prompt="another prompt")
+        with (
+            mock.patch.dict(live.PROFILES, {"chat-singleturn": edited}),
+            self.assertRaisesRegex(ConfigError, "workload_profile differs in isl_tokens, system_prompt"),
+        ):
+            sweep()
+
+    def test_a_server_that_inherits_the_whole_shell_cannot_be_shown_unchanged(self):
+        # Only the allowlisted variables a controlled launch passes are recorded; an inherited shell passes any.
+        self.run_sweep("hardware.server_env=inherit")
+        with (
+            mock.patch.dict(os.environ, {"FLASHINFER_DISABLE_VERSION_CHECK": "1"}),
+            self.assertRaisesRegex(ConfigError, "server_shell_env cannot be checked"),
+        ):
+            self.run_sweep("hardware.server_env=inherit")
+        self.assertIsNone(json.loads(self.run_json(1).read_text())["provenance"]["server_shell_env"])
+
+    def test_what_a_rerun_checks_is_what_the_run_recorded_from_one_table(self):
+        self.run_sweep()
+        with mock.patch.dict(runner.RERUN_IDENTITY, {"engine_build": lambda c: "vllm 2.0"}):
+            with self.assertRaisesRegex(ConfigError, "engine_build 'vllm 1.0' vs 'vllm 2.0'"):
+                self.run_sweep()
+            self.assertEqual(self.run_sweep(overwrite=True)[0], [1, 4, 16])
+            self.assertEqual(json.loads(self.run_json(1).read_text())["provenance"]["engine_build"], "vllm 2.0")
+            self.assertEqual(self.run_sweep()[0], [])
+
+    def test_an_ok_point_that_cannot_be_checked_is_refused_and_kept(self):
+        # An engine found on PATH, or a run.json from before a field was recorded: never re-measured on its own.
+        self.run_sweep()
+        with self.assertRaisesRegex(ConfigError, "engine_build cannot be checked") as refused:
+            self.run_sweep(build=None)
+        self.assertIn(f"{self.run_json(1).parent} already holds a run", str(refused.exception))
+        self.assertIn("remove that dir to run the point again, or pass --overwrite", str(refused.exception))
+        doc = json.loads(self.run_json(4).read_text())
+        del doc["provenance"]["weights_revision"]
+        self.run_json(4).write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ConfigError, "weights_revision cannot be checked"):
+            self.run_sweep()
+        self.assertEqual(json.loads(self.run_json(1).read_text())["run_status"]["status"], "ok")
+
+    def test_a_partial_run_or_one_without_run_json_is_refused_and_nothing_is_emptied(self):
+        self.run_sweep(ended={1: "failed", 4: "partial"})
+        self.run_json(16).unlink()  # a run still going, or one killed
+        with self.assertRaises(ConfigError) as refused:
+            self.run_sweep()
+        self.assertIn(
+            f"{self.run_json(4).parent} already holds a run (it ended partial); remove that dir",
+            str(refused.exception),
+        )
+        self.assertIn(
+            f"{self.run_json(16).parent} already holds a run (no readable run.json: a run still going, or one killed)",
+            str(refused.exception),
+        )
+        self.assertTrue(self.run_json(1).exists())  # the failed point is emptied only once nothing is refused
 
 
 def jsonl_trace(root, *rows):

@@ -4,6 +4,8 @@ import asyncio
 import collections
 import copy
 import dataclasses
+import functools
+import hashlib
 import json
 import os
 import re
@@ -54,6 +56,7 @@ COMMAND_SECRETS = ("bearer", "authorization")
 # Shell tokens _redact_command keeps as written.
 PUNCTUATION = re.compile(r"[();<>|&]+")
 REPO = Path(__file__).resolve().parents[2]
+PACKAGE = Path(__file__).resolve().parents[1]
 
 
 def secret(name):
@@ -182,6 +185,33 @@ def bench_sha(repo=REPO):
     except OSError:
         sha = ""
     return sha or env_map.read_env(only=("QBENCH_SHA",)).get("detect.bench_sha", "")
+
+
+def bench_dirty(repo=REPO):
+    """Whether the checkout differs from bench_sha's commit; None where git cannot tell (an image, an rsync'd tree)."""
+    try:
+        done = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    return None if done.returncode else bool(done.stdout.strip())
+
+
+def source_sha256(package=PACKAGE) -> str:
+    """sha256 over the package's Python files, each path and its bytes: the code that runs, told on any tree, a
+    modified or rsync'd one included, where bench_sha cannot tell it."""
+    digest = hashlib.sha256()
+    for path in sorted(Path(package).rglob("*.py")):
+        data = path.read_bytes()
+        digest.update(f"{path.relative_to(package).as_posix()}\0{len(data)}\0".encode())
+        digest.update(data)
+    return digest.hexdigest()
+
+
+@functools.cache
+def code_version() -> dict:
+    """The quettabench code this process runs, read once: a pull or an edit during a matrix must not stamp the
+    points after it with code that did not run them."""
+    return {"bench_sha": bench_sha(), "bench_dirty": bench_dirty(), "bench_source_sha256": source_sha256()}
 
 
 def _now():
@@ -333,13 +363,20 @@ def measured_row(row, **extra):
     return {"success": True, "error": None, **row, **extra}
 
 
+def config_record(cfg) -> dict:
+    """run.json's config: the resolved Config without its origins, secrets redacted."""
+    out = cfg.to_dict()
+    out.pop("origins")
+    return redact(out)
+
+
 def provenance(cfg, handle=None, driver=None, launch_env=None):
     engine, hardware = cfg.engine, cfg.hardware
     return {
         "gpu": getattr(handle, "gpu", "") or "",
         "engine": engine.name,
         "engine_version": getattr(driver, "version", None),
-        "bench_sha": bench_sha(),
+        **code_version(),
         "engine_sha": cfg.provenance.get("engine_sha"),
         "nccl_algo": hardware.collective.get("NCCL_ALGO"),
         "nccl_proto": hardware.collective.get("NCCL_PROTO"),
@@ -508,13 +545,11 @@ class RunWriter:
             raise ValueError(f"run_status {status!r}; use one of {RUN_STATUSES}")
         self.provenance["finished"] = _now()
         self.finished = True
-        cfg = self.cfg.to_dict()
-        origins = cfg.pop("origins")
         run = {
             "schema_version": RUN_SCHEMA_VERSION,
             "provenance": self.provenance,
-            "config": redact(cfg),
-            "origins": origins,
+            "config": config_record(self.cfg),
+            "origins": dict(self.cfg.origins),
             "summary": summary,
             "steps": steps,
             "run_status": {"status": status, "reason": reason},
