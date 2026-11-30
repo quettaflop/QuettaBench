@@ -36,6 +36,7 @@ The README has the short version. This file is the reference: what each field me
 - Fixed before a sweep: every eligible session, or `workload.num_sessions` of a seeded shuffle, the same set at every concurrency (`sample_digest`).
 - `workload.stratified` orders it round-robin across strata of turn count and prompt size, so the sessions open at any moment mix like the sample (`summary.trace.strata`).
 - A session is cut, never clipped, at the first turn that does not fit `isl_tokens` beside its output or whose output passes `osl_tokens`. The last turn kept says `truncated_by_context_limit`.
+- A record that is not a session (no list of turns, or a turn without messages or recorded counts) is refused with its file and line, never skipped.
 - A file with fewer sessions than asked, or fewer than `mode.concurrency`, is refused.
 
 ## Recycled replay (`mode.duration_s`)

@@ -71,6 +71,7 @@ from quettabench.workloads.sessions import (
     session_arrival_ms,
     turn_wait_metadata,
 )
+from tests.contracts import helpers
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -92,6 +93,27 @@ class RealTraceTest(unittest.TestCase):
             )
             self.assertTrue(real.supports_spec)
             self.assertEqual(real.source_meta()["text_mode"], "real")
+
+    def test_jsonl_preserves_explicit_zero_output_length_in_each_request_format(self):
+        with tempfile.TemporaryDirectory() as td:
+            for shape in ({"prompt_token_ids": [0, 1]}, {"prompt_len": 2}, {"input_length": 2}):
+                path = write_jsonl(td, [{**shape, "output_length": 0}])
+                self.assertEqual(RealTrace.from_jsonl(path).requests()[0].output_length, 0)
+
+    def test_jsonl_refuses_malformed_token_fields_by_file_and_line(self):
+        good = {"prompt_token_ids": [0, 1], "output_token_ids": [3]}
+        for field, value in (
+            ("prompt_token_ids", "xy"),
+            ("prompt_token_ids", 1),
+            ("prompt_token_ids", [True]),
+            ("output_token_ids", [-1]),
+            ("prompt_len", 1.5),
+            ("output_length", -2),
+        ):
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as td:
+                path = write_jsonl(td, [good, {**good, field: value}])
+                with self.assertRaisesRegex(ValueError, rf"{path}:2: .*{field}"):
+                    RealTrace.from_jsonl(path)
 
     def test_empty_file_is_refused(self):
         with tempfile.TemporaryDirectory() as td:
@@ -600,6 +622,49 @@ class RealTraceWorkloadTests(unittest.TestCase):
             with self.assertRaises(ValueError) as e:
                 TrajectorySessionTrace(str(path), min_turns=1, num_sessions=1)
         self.assertIn("session trace-4 turn 0 has no recorded prompt_tokens", str(e.exception))
+
+    def test_a_record_that_is_not_a_session_is_refused_by_line_while_a_short_session_is_left_out(self):
+        short, long = helpers.agent_sessions(sessions=2, turns=1), helpers.agent_sessions(sessions=1, turns=3)
+        request = {"session_id": "t", "prompt_token_ids": [11], "output_length": 2}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.jsonl"
+            path.write_bytes(helpers.trace_bytes([*long, *short]))
+            with contextlib.redirect_stdout(io.StringIO()):
+                trace = TrajectorySessionTrace(str(path), min_turns=2, num_sessions=None)
+            self.assertEqual((len(trace.sessions()), trace.sessions_dropped), (1, 2))
+            path.write_bytes(helpers.trace_bytes([*long, request]))
+            with self.assertRaisesRegex(ValueError, rf"{path}:2: not an agent session"):
+                TrajectorySessionTrace(str(path), min_turns=1, num_sessions=None)
+
+    def test_trajectory_checks_recorded_fields_before_applying_session_or_turn_windows(self):
+        turn = {
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "detail"}]},
+                {"role": "assistant", "content": None, "tool_calls": []},
+                {"role": "tool", "content": "done", "tool_call_id": "id"},
+            ],
+            "prompt_tokens": 5,
+            "osl_tokens": 0,
+        }
+        first = {"turns": [turn, turn]}
+        with tempfile.TemporaryDirectory() as td:
+            for field, value in (
+                ("messages", [7]),
+                ("messages", [{}]),
+                ("messages", [{"role": "user", "content": [7]}]),
+                ("tools", "bad"),
+                ("prompt_tokens", None),
+                ("osl_tokens", -2),
+            ):
+                bad = {**turn, field: value}
+                for turns, window in (([bad], {"min_turns": 2}), ([turn, bad], {"min_turns": 1, "max_turns": 1})):
+                    with self.subTest(field=field, value=value, length=len(turns)):
+                        path = write_jsonl(td, [first, {"turns": turns}])
+                        with self.assertRaisesRegex(ValueError, rf"{path}:2: .*{field}"):
+                            TrajectorySessionTrace(str(path), num_sessions=None, **window)
+            path = write_jsonl(td, [first])
+            trace = TrajectorySessionTrace(str(path), min_turns=1, num_sessions=None)
+            self.assertEqual([(r.messages, r.output_length) for r in trace.requests()], [(turn["messages"], 0)] * 2)
 
     def test_build_gives_trajectories_the_profile_window_and_margin(self):
         with tempfile.TemporaryDirectory() as tmp:

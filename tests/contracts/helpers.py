@@ -183,6 +183,16 @@ def bench_config(run_name):
     )
 
 
+def trace_bytes(rows):
+    return "".join(json.dumps(r) + "\n" for r in rows).encode()
+
+
+def agent_sessions(sessions=3, turns=2):
+    """Trajectory rows of short agent sessions, each turn with the counts a server reported."""
+    turn = {"messages": [{"role": "user", "content": "x"}], "prompt_tokens": 10, "osl_tokens": 4}
+    return [{"session_id": f"s{i}", "turns": [turn] * turns} for i in range(sessions)]
+
+
 # (clock seconds, chunk): the role chunk vLLM opens a chat reply with, then the first output.
 CHAT_ROLE_THEN_OUTPUT = [
     (0.03, {"choices": [{"delta": {"role": "assistant", "content": ""}}]}),

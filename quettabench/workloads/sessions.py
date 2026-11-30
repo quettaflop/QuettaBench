@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 from .base import sha256_file
-from .live import RealTrace, Request, est_tokens, load_sharegpt
+from .live import RealTrace, Request, est_tokens, jsonl_rows, load_sharegpt
 
 
 @dataclass(frozen=True)
@@ -330,19 +330,38 @@ class ShareGPTSessionTrace(LoadedSessionTrace):
         super().__init__(sessions, "sharegpt", "sharegpt-multi-turn", seed=seed, num_sessions=num_sessions, **trace_kw)
 
 
-def recorded_counts(path, entry, turn, index):
-    """The prompt and completion token counts the engine reported when the turn was recorded."""
-    try:
-        return int(turn["prompt_tokens"]), int(turn["osl_tokens"])
-    except KeyError as e:
-        raise ValueError(
-            f"{path}: session {entry.get('session_id')} turn {index} has no recorded {e.args[0]}; "
-            "a replay file carries the counts the serving engine reported, never an estimate"
-        ) from None
+def session_turns(where, entry) -> list:
+    """A trajectory record's turns, each a dict with its messages. A record that is not a session is refused by file
+    and line, never counted among the sessions a reader leaves out on purpose."""
+    turns = entry.get("turns") if isinstance(entry, dict) else None
+    if not isinstance(turns, list) or not turns:
+        raise ValueError(f"{where}: not an agent session: a trajectory record holds turns, a list of recorded turns")
+    for index, turn in enumerate(turns):
+        location = f"{where}: session {entry.get('session_id')} turn {index}"
+        messages = turn.get("messages") if isinstance(turn, dict) else None
+        if not isinstance(messages, list):
+            raise ValueError(f"{location} is not a turn with messages")
+        for message in messages:
+            if not isinstance(message, dict) or not isinstance(message.get("role"), str) or not message["role"]:
+                raise ValueError(f"{location} has invalid messages: each message needs a role")
+            content = message.get("content")
+            if content is not None and not isinstance(content, (str, list)):
+                raise ValueError(f"{location} has invalid messages: content must be text, a list of parts or null")
+            if isinstance(content, list) and any(not isinstance(part, (str, dict)) for part in content):
+                raise ValueError(f"{location} has invalid messages: each content part must be text or an object")
+        tools = turn.get("tools", entry.get("tools"))
+        if tools is not None and (not isinstance(tools, list) or any(not isinstance(tool, dict) for tool in tools)):
+            raise ValueError(f"{location} has invalid tools: expected a list of tool definitions")
+        for key in ("prompt_tokens", "osl_tokens"):
+            count = turn.get(key)
+            if type(count) is not int or count < 0:
+                raise ValueError(f"{location} has no recorded {key} as a nonnegative integer")
+    return turns
 
 
 class TrajectorySessionTrace(LoadedSessionTrace):
-    """Session trace from a trajectory file; a session is cut at the first turn past the context window or output cap."""
+    """Session trace from a trajectory file; a session is cut at the first turn past the context window or output cap,
+    and a window or cap of None cuts nothing."""
 
     def __init__(
         self,
@@ -360,15 +379,13 @@ class TrajectorySessionTrace(LoadedSessionTrace):
         cut_sessions = dropped = no_waits = 0
         pacing = trace_kw.get("pacing")
         waits_on = pacing is not None and pacing.use_recorded_waits
-        with open(path) as f:
-            lines = [json.loads(line) for line in (raw.strip() for raw in f) if line]
-        for entry in lines:
+        for index, entry in jsonl_rows(path):
+            raw_turns = session_turns(f"{path}:{index + 1}", entry)
             # The builder marks a session whose waits it could not recover; under recorded waits it would run
             # back to back while the run says waits were on.
             if waits_on and entry.get("recorded_waits") is False:
                 no_waits += 1
                 continue
-            raw_turns = entry.get("turns", [])
             if len(raw_turns) < min_turns:
                 dropped += 1
                 continue
@@ -376,9 +393,10 @@ class TrajectorySessionTrace(LoadedSessionTrace):
             cut = False
             last: dict = {}
             for t in raw_turns[:max_turns]:
-                prompt_tokens, osl = recorded_counts(path, entry, t, len(turns))
-                prompt_budget = max_isl_tokens - osl - context_safety_margin_tokens
-                if osl > max_osl_tokens or prompt_budget < 1 or prompt_tokens > prompt_budget:
+                prompt_tokens, osl = t["prompt_tokens"], t["osl_tokens"]
+                prompt_budget = None if max_isl_tokens is None else max_isl_tokens - osl - context_safety_margin_tokens
+                over_output = max_osl_tokens is not None and osl > max_osl_tokens
+                if over_output or (prompt_budget is not None and (prompt_budget < 1 or prompt_tokens > prompt_budget)):
                     cut = True
                     break
                 last = {
