@@ -2120,6 +2120,17 @@ class Xval(unittest.TestCase):
         # The fixture's configs differ from the yaml's, but both runs share theirs, so nothing is withheld.
         self.assertEqual(report["serving"]["withheld"], {"vllm": [], "sglang": []})
 
+    def test_no_table_row_in_the_docs_is_cut_off_from_its_header(self):
+        # Rows after a paragraph render as text: docs/xval.md's fairness table once lost half its rows that way.
+        cut = []
+        for path in [REPO / "README.md", REPO / "AGENTS.md", *sorted((REPO / "docs").rglob("*.md"))]:
+            lines = path.read_text().splitlines()
+            for n, line in enumerate(lines):
+                opens = line.startswith("|") and (n == 0 or not lines[n - 1].startswith("|"))
+                if opens and not (n + 1 < len(lines) and re.match(r"\|\s*:?-", lines[n + 1])):
+                    cut.append(f"{path.relative_to(REPO)}:{n + 1}")
+        self.assertEqual(cut, [])
+
 
 if __name__ == "__main__":
     unittest.main()

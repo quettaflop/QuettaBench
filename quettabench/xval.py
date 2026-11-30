@@ -167,7 +167,7 @@ def parser():
         "engine only (sglang:engine.image=...)",
     )
     ap.add_argument("--results-dir", default="results", help="parent of each engine's <run>/ (default results)")
-    ap.add_argument("--allow-unverified", action="store_true", help="as qbench run; the runs are marked")
+    ap.add_argument("--allow-unverified", action="store_true", help="as qbench run: a model whose yaml says unverified")
     ap.add_argument("--overwrite", action="store_true", help="empty each results/<run>/ that already holds a run")
     ap.add_argument("--dry-run", action="store_true", help="print every engine's Config and LaunchSpec; start nothing")
     ap.add_argument("--report-only", action="store_true", help="compare the runs already in results/; start nothing")

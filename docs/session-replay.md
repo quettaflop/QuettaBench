@@ -15,7 +15,7 @@ The README has the short version. This file is the reference: what each field me
 
 - `mode.concurrency` is the number of agents. An agent holds its slot from its session's first turn to its last, waits included, so the server never has more than `concurrency` sessions open and no request waits in a client queue. This is TensorRT-LLM's trace replay and GenAI-Perf's `--session-concurrency`.
 - `workload.use_recorded_waits` sleeps the recorded tool and human time after each turn. A session the builder marked `recorded_waits: false` is dropped before sampling and counted in `sessions_dropped_no_waits`.
-- First starts are 10 ms apart, or less so that every agent starts within 2 s (`sections.client.first_start_stagger_s`).
+- First starts are 10 ms apart, or less so that every agent starts within 2 s (`summary.client.first_start_stagger_s`).
 - A failed turn ends its session. The turns after it are not sent, are listed in `workload.turns_not_sent`, and count as failed (kind `not_sent`).
 
 ## The sample
@@ -31,7 +31,7 @@ The README has the short version. This file is the reference: what each field me
 - Each agent draws the next session from a cycle over the sample, plays it to the end, and draws again until the deadline. Every play started before the deadline runs to its end.
 - A failed turn ends its play, and the run goes on to the deadline with the failure counted. The run ends aborted (exit 1, the reason in `run.json`) once 8 requests, or as many as there are agents, failed in a row with no success between them, whatever the failure kind: no request succeeds any more, and since a failed play returns at once, drawing on would only pile up failed plays until the deadline.
 - Every play is salted so that, from its first user message on, it cannot hit the prefix cache an earlier play left; the system prompt and tools before it stay shared, as they are between real sessions. `workload.salt: text` (default) puts `[rid:<12 hex>]` before the first user message; `workload.salt: cache_salt` sends the `cache_salt` field vLLM and SGLang take instead, which keeps the whole prefix apart. The tag is `sha256(seed:run:session:play)`, where `run` is a fresh id per run (`summary.plays.salt_run`), so a second run on the same server does not reuse the first run's prefixes. `workload.salt_run` fixes that id instead, so two runs salt their plays alike and send the same prompts, as an engine comparison needs; it requires `mode.reset_prefix_cache`, which empties the server's cache before the run.
-- `plan_hash` covers the sample, the seed and the play rule (`sections.plays.play_rule`), not how many plays started.
+- `plan_hash` covers the sample, the seed and the play rule (`summary.plays.play_rule`), not how many plays started.
 - Results are comparable only at the same sample, seed, duration and agent count. `compare` checks the sample and seed through `plan_hash` and the window's workload mix, and withholds every ratio of two runs whose `mode.duration_s` or `mode.concurrency` differ, as for any shared setup it names. A trace that fills its replies from the engine (ShareGPT) cannot be recycled.
 
 ## The steady window (`summary.steady`)
@@ -71,3 +71,8 @@ The README has the short version. This file is the reference: what each field me
 - Percentiles interpolate linearly between the two nearest ranks, numpy's default, as `vllm bench serve` computes them (`np.percentile`, `benchmarks/serve.py:786-806` at v0.34.0), and each request and latency section states `percentile_method: linear`; the client loop-lag distribution keeps its own method (Validity, above). A run.json written before 29 Nov states `nearest` in its serve, steady, sla and burst sections; compare does not rank it against a linear run, and its per-request rows give either method.
 - TPOT is (e2el - ttft) / (output tokens - 1), none under 2 tokens (vllm bench serve's rule); the serve section states it as `tpot_rule` beside its `percentile_method` (run.json schema 2).
 - Every row of `requests.jsonl` carries its raw events on the run clock (`sent_at_ms`, `ttft_ms`, `itl_ms`, `stream_closed_ms`, `completed_at_ms`), so any timeline can be rebuilt.
+
+## Terms other tools define differently
+
+- `workload.arrival: poisson:<rate>` keeps its seeded exponential gaps as drawn, so the realized rate is not the target (400 requests at 10/s span 42.5 s, 9.42/s); `vllm bench serve` rescales a fixed rate's gaps so its last request lands at count / rate (`benchmarks/serve.py:510-526` at v0.34.0).
+- `summary.goodput.max_req_s` (`mode.goodput_sweep`) is the highest request rate among the sweep's probes whose p99 TTFT and TPOT stay within `mode.sla_ttft_ms` and `mode.sla_tpot_ms` with no failed request; `vllm bench serve`'s request goodput counts, per second, the requests that each meet its SLOs (`benchmarks/serve.py:688-692`).

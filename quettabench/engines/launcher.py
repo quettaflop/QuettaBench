@@ -215,7 +215,7 @@ class Attached:
     endpoint: str
     gpu: str = ""
     backend: str = "cuda"
-    # What the server answered on /v1/models and /version when qbench attached.
+    # What the server answered on /v1/models and its version endpoint (version_url) when qbench attached.
     served_models: list = field(default_factory=list)
     server_version: str | None = None
 
@@ -225,8 +225,8 @@ class Attached:
 
 def attach(spec, results_dir, timeout_s=60, poll_s=1.0):
     """Measure the server already answering on spec.port: it must be healthy and serve spec.served_name. engine.json
-    records what it serves and its /version, with the launch spec qbench would have used, since its real argv and
-    environment are not qbench's to know."""
+    records what it serves and the version it reports, with the launch spec qbench would have used, since its real
+    argv and environment are not qbench's to know."""
     endpoint = f"http://127.0.0.1:{spec.port}"
     # The server's own key, where the yaml set one, so a server that guards /v1/models still answers discovery.
     headers = discovery_headers(spec)
@@ -278,7 +278,7 @@ def served_models(models_url, timeout, headers=None):
         return []
 
 
-# SGLang 0.5.22 has no /version; its /server_info carries the same "version" key.
+# SGLang's version is read from /server_info, which carries the same "version" key.
 VERSION_PATHS = {"sglang": "/server_info"}
 
 

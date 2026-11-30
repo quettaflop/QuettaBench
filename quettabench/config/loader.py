@@ -51,7 +51,7 @@ RUN_KEYS = ("model", "engine", "workload", "mode", "hardware", "matrix")
 HARDWARE_FILE_KEYS = ("world", "timing_steps", "max_seq_headroom", "collective", "provision")
 GRIDS_KEYS = ("grids", "step_points")
 RATE_ARRIVALS = ("poisson", "ramp", "burst")
-# Engines whose OpenAI server takes stream_options.continuous_usage_stats and cache_salt; SGLang 0.5.22 has both
+# Engines whose OpenAI server takes stream_options.continuous_usage_stats and cache_salt; SGLang has both
 # (protocol.py StreamOptions and CompletionRequest/ChatCompletionRequest), its salt keyed into the radix tree.
 REQUEST_FIELD_ENGINES = ("vllm", "sglang")
 # A session timeout must cover the profile's longest turn at this pace, the floor; a server decoding slower than

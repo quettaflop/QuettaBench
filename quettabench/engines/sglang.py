@@ -1,4 +1,4 @@
-"""SGLang adapter: one field table gives the `python -m sglang.launch_server` argv (flags as of SGLang 0.5.22)."""
+"""SGLang adapter: one field table gives the `python -m sglang.launch_server` argv (flags as of SGLang 0.5.23)."""
 
 from quettabench.config.schema import ConfigError
 from quettabench.engines.base import (
@@ -17,7 +17,7 @@ from quettabench.engines.vllm import chat_requests
 SERVER_MODULE = "sglang.launch_server"
 # Metrics mounts /metrics; cache report puts usage.prompt_tokens_details.cached_tokens in every reply.
 SERVER_FLAGS = ("--trust-remote-code", "--enable-metrics", "--enable-cache-report")
-# The choices server_args.py 0.5.22 accepts; anything else stops the server at argument parsing.
+# The choices SGLang's server_args.py accepts; anything else stops the server at argument parsing.
 DTYPES = ("auto", "half", "float16", "bfloat16", "float", "float32")
 KV_CACHE_DTYPES = ("auto", "fp8_e5m2", "fp8_e4m3", "mxfp8", "bf16", "bfloat16", "nvfp4", "fp4_mx_block16")
 
