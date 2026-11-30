@@ -1,5 +1,9 @@
 """qbench subcommands hand argv to their module's main; `qbench run` refuses bad values."""
 
+import argparse
+import ast
+import functools
+import re
 import subprocess
 import sys
 import unittest
@@ -7,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from quettabench import cli
+from quettabench.config.schema import Config, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from tests.golden._harness import REPO
 
 
@@ -94,6 +99,28 @@ class TestFlagValidation(unittest.TestCase):
         self.assert_rejected(
             "engine.serving_style=afd:1a1f", "vllm: serving_style=afd:1a1f has no launch flag in use today"
         )
+
+
+# The modules whose messages tell an operator what to change for the next run.
+ADVICE = ("metrics/summary.py", "modes/serve.py", "engines/drivers.py", "workloads/arrival.py")
+
+
+def test_advice_names_only_flags_qbench_run_takes_and_real_settings():
+    sub = next(a for a in cli.parser()._actions if isinstance(a, argparse._SubParsersAction))
+    run_flags = {flag for action in sub.choices["run"]._actions for flag in action.option_strings}
+    defaults = Config(EngineCfg(), WorkloadCfg(), ModeCfg(), HardwareCfg())
+    wrong = []
+    for rel in ADVICE:
+        for node in ast.walk(ast.parse((REPO / "quettabench" / rel).read_text())):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                continue
+            wrong += [f"{rel}: {f}" for f in re.findall(r"(?<![\w-])--[a-z][\w-]*", node.value) if f not in run_flags]
+            for path in re.findall(r"--set ([a-z_.]+)=", node.value):
+                try:
+                    functools.reduce(getattr, path.split("."), defaults)
+                except AttributeError:
+                    wrong.append(f"{rel}: --set {path}")
+    assert wrong == []
 
 
 if __name__ == "__main__":

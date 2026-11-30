@@ -232,10 +232,12 @@ async def warmup(trace, driver, mode, count, multi_turn):
     if multi_turn and not mode.reset_prefix_cache:
         # Multi-turn warmup duplicates measured prompts rather than consuming them.
         print("WARNING: multi-turn warmup replays prompts the measured run will also send,")
-        print("         so the cache starts warm and turn-1 TTFT is understated. Pass")
-        print("         --reset-prefix-cache (or --warmup 0) to measure a cold first turn.")
-    print(f"Warming up with {count} profile requests at concurrency {mode.concurrency}...")
-    slots = asyncio.Semaphore(mode.warmup_concurrency or mode.concurrency)
+        print("         so the cache starts warm and turn-1 TTFT is understated. For a cold first")
+        print("         turn, --set mode.reset_prefix_cache=true empties the cache after warmup;")
+        print("         --set mode.warmup=0 sends no warmup but keeps what earlier runs cached.")
+    width = mode.warmup_concurrency or mode.concurrency
+    print(f"Warming up with {count} profile requests at concurrency {width}...")
+    slots = asyncio.Semaphore(width)
 
     async def one(request):
         async with slots:
@@ -1583,13 +1585,13 @@ class SessionDispatcher:
 
     def announce(self):
         if not self.open_loop and self.pacing.pacing == "interleaved":
-            print("WARNING: --turn-pacing interleaved is a turn-aligned herd (global barrier per turn).")
+            print("WARNING: workload.pacing=interleaved is a turn-aligned herd (global barrier per turn).")
             print("         TTFT/TPOT spikes at turn boundaries are schedule artifacts, not production traffic.")
             print("         Default is per-session. Inter-turn waits are ignored under interleaved.")
             if self.pacing.use_recorded_arrivals:
                 print(
-                    "WARNING: --use-recorded-arrivals is ignored under "
-                    "--turn-pacing interleaved (everyone starts turn 0 together)."
+                    "WARNING: workload.use_recorded_arrivals=true is ignored with workload.pacing=interleaved "
+                    "under closed load (every agent starts turn 0 together)."
                 )
 
     async def run(self, executed: dict):

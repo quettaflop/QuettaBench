@@ -193,8 +193,11 @@ class Reset(unittest.TestCase):
         self.assertEqual(session.posts[0][0], "http://h:30000/flush_cache")
 
     def test_an_engine_without_a_reset_endpoint_is_refused(self):
-        with self.assertRaisesRegex(PrefixCacheResetError, "backend 'trtllm'"):
+        with self.assertRaises(PrefixCacheResetError) as refused:
             asyncio.run(HttpDriver("chat", "trtllm").reset(_Session([]), "http://h:1/v1/x"))
+        message = str(refused.exception)
+        self.assertTrue(message.startswith("mode.reset_prefix_cache=true is not supported for backend 'trtllm'"))
+        self.assertIn("re-run with --set mode.reset_prefix_cache=false", message)
 
     def test_reset_404_names_dev_mode_on_vllm_only(self):
         with self.assertRaisesRegex(PrefixCacheResetError, "VLLM_SERVER_DEV_MODE=1"):

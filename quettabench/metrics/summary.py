@@ -61,7 +61,7 @@ class RequestResult:
     # Seconds of the request's send to last chunk the client spent in a loop stall or gc pause over 5 ms.
     client_stall_s: float | None = None
     client_stall_ttft_s: float | None = None
-    # Held out of the summary by --discard-first; still kept in per_request.
+    # Held out of the summary by mode.discard_first; still written to requests.jsonl.
     excluded_from_summary: bool = False
 
     # Captured only on request, to splice the reply into later turns; not written to run.json.
@@ -847,7 +847,7 @@ def aggregate(
     warmup_concurrency: int = 0,
     planned_turns: dict | None = None,
 ) -> BenchmarkSummary:
-    """Summarize a run's rows; requests held out by --discard-first are in no statistic, and planned_turns says
+    """Summarize a run's rows; requests held out by mode.discard_first are in no statistic, and planned_turns says
     which sessions ran every turn."""
     excluded = sum(1 for r in results if r.excluded_from_summary)
     results = [r for r in results if not r.excluded_from_summary]
@@ -1181,8 +1181,8 @@ def transient_gate(num_requests: int, concurrency: int) -> tuple[str, str | None
             f"WARNING: only {per_slot:.1f} requests per concurrency slot "
             f"({num_requests} requests at concurrency {concurrency}).",
             "         The run is dominated by the startup wave and the drain tail, with no",
-            "         steady-state middle. --discard-first cannot recover it; raise --num-requests",
-            f"         to at least {concurrency * 8} for a settled measurement.",
+            "         steady-state middle, and holding rows out (mode.discard_first) cannot add one.",
+            f"         Run at least {concurrency * 8} requests at this concurrency, or lower mode.concurrency.",
         ]
     )
 
@@ -1232,7 +1232,7 @@ def print_summary(s: BenchmarkSummary) -> None:
     print(f" Rates over:               {s.measured_window_s:.2f}s, {s.measured_window}")
     print(f" Requests:                 {s.successful_requests} ok / {s.failed_requests} failed")
     if s.excluded_requests:
-        print(f" Held out (--discard-first): {s.excluded_requests} request(s); window {s.measured_window_s:.2f}s")
+        print(f" Held out (mode.discard_first): {s.excluded_requests} request(s); window {s.measured_window_s:.2f}s")
     busy_pct = f" ({100.0 * s.busy_time_s / s.measured_window_s:.1f}% of window)" if s.measured_window_s > 0 else ""
     print(f" Busy time:                {s.busy_time_s:.2f}s{busy_pct}")
     print(
@@ -1281,8 +1281,8 @@ def print_summary(s: BenchmarkSummary) -> None:
             print("       This is a saturation point, not a steady-state latency figure.")
         else:
             print("       In-flight stayed bounded, so the run is arrival-limited: this")
-            print("       measures latency at that rate, NOT capacity. Raise")
-            print("       --target-rate to find saturation.")
+            print("       measures latency at that rate, NOT capacity. Raise the rate in")
+            print("       workload.arrival (poisson:<rate>, ramp:<start>:<end>) to find saturation.")
     elif s.request_throughput is not None and s.concurrency and s.mean_inflight_requests < 0.7 * s.concurrency:
         print(f" NOTE: mean in-flight ({s.mean_inflight_requests:.1f}) is well below concurrency ({s.concurrency}).")
         print("       The server was idle or draining for much of the run, so the")
@@ -1313,7 +1313,8 @@ def print_summary(s: BenchmarkSummary) -> None:
             f" WARNING: peak in-flight ({s.max_inflight_requests}) exceeded the warmup width ({s.warmup_concurrency})."
         )
         print("          Batch shapes past the warmup width may have compiled during")
-        print(f"          measurement. Re-run with --warmup-concurrency >= {s.max_inflight_requests}.")
+        print(f"          measurement. Re-run with --set mode.warmup_concurrency={s.max_inflight_requests} and")
+        print(f"          mode.warmup at least {s.max_inflight_requests}, so warmup sends that many at once.")
     print(f"{'─' * 52}")
     if s.mean_ttft_ms is None:
         print(" Latency:                  withheld (failed requests; the survivors leave out the slowest)")
@@ -1330,10 +1331,9 @@ def print_summary(s: BenchmarkSummary) -> None:
         print("          so ITL and TPOT are distorted. Lower the concurrency or add client processes.\n")
     if s.timeout_requests:
         pct = 100.0 * s.timeout_requests / s.num_requests if s.num_requests else 0.0
-        print(f" WARNING: {s.timeout_requests} request(s) ({pct:.1f}%) hit the client timeout and were cut off.")
-        print("          The percentiles above EXCLUDE them, so the latency tail is")
-        print("          censored and biased low. Raise --timeout or lower the load")
-        print("          before treating this cell as ground truth.\n")
+        print(f" WARNING: {s.timeout_requests} request(s) ({pct:.1f}%) hit a client timeout and were cut off:")
+        print("          mode.timeout seconds in all, or twice mode.stall_abort_s with no data.")
+        print("          Raise it or lower the load before treating this cell as ground truth.\n")
     if s.successful_requests and not s.usage_reported_requests:
         print(" WARNING: no successful request reported both prompt_tokens and completion_tokens.")
         print("          A missing count is 0 here, so a token throughput above built on it reads low.\n")
@@ -1343,7 +1343,7 @@ def print_summary(s: BenchmarkSummary) -> None:
         if s.failed_with_partial_ttft:
             print(
                 f" ({s.failed_with_partial_ttft} failed request(s) recorded a partial "
-                f"TTFT; see per_request in the result JSON)"
+                f"TTFT; see requests.jsonl in the run dir)"
             )
     if s.errors:
         print(f" Errors ({len(s.errors)} total, first {min(3, len(s.errors))}):")
@@ -1353,7 +1353,7 @@ def print_summary(s: BenchmarkSummary) -> None:
 
 
 # Only on a server with spec decoding. SGLang keeps acceptance in windowed gauges and counts only verify steps
-# (metrics_collector.py 0.5.22), which tell that spec decoding ran but not how well.
+# (its metrics_collector.py), which tell that spec decoding ran but not how well.
 SPEC_COUNTERS = {
     "vllm": {
         "accepted_tokens": "vllm:spec_decode_num_accepted_tokens",

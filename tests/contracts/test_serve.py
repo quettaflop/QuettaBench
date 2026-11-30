@@ -122,6 +122,23 @@ def run(trace, driver, mode, workload=serve.DEFAULT_WORKLOAD, results_dir=None):
     return summary, out.getvalue()
 
 
+class OperatorText(unittest.TestCase):
+    """serve's warnings name the settings that change what they warn about."""
+
+    def test_multi_turn_warmup_names_the_reset_and_runs_at_the_warmup_width(self):
+        _, out = run(session_trace(), FakeDriver(), ModeCfg(concurrency=2, warmup=2, warmup_concurrency=1))
+        self.assertIn("--set mode.reset_prefix_cache=true empties the cache after warmup", out)
+        self.assertIn("--set mode.warmup=0 sends no warmup", out)
+        self.assertIn("Warming up with 2 profile requests at concurrency 1...", out)
+
+    def test_interleaved_pacing_names_its_settings(self):
+        trace = session_trace()
+        trace.pacing = TurnPacing("interleaved", use_recorded_arrivals=True)
+        _, out = run(trace, FakeDriver(), ModeCfg(concurrency=2, warmup=0))
+        self.assertIn("WARNING: workload.pacing=interleaved is a turn-aligned herd", out)
+        self.assertIn("workload.use_recorded_arrivals=true is ignored with workload.pacing=interleaved", out)
+
+
 class SingleTurn(unittest.TestCase):
     def test_closed_loop_rows_and_run_json(self):
         with tempfile.TemporaryDirectory() as td:

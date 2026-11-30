@@ -415,7 +415,9 @@ class LoaderRules(unittest.TestCase):
 
     def test_a_burst_must_cover_the_drawn_requests(self):
         run = {"mode": {"load": "open"}, "workload": {"source": "test", "arrival": "burst:4x8@0.5", "num_requests": 33}}
-        with self.assertRaisesRegex(ConfigError, "covers 32 requests but the trace has 33"):
+        with self.assertRaisesRegex(
+            ConfigError, "covers 32 requests but the trace has 33; raise the burst count or size in workload.arrival"
+        ):
             self.load(run)
         self.one({**run, "workload": {**run["workload"], "num_requests": 32}})
 

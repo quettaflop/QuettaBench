@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import math
+import re
 import tempfile
 import types
 import unittest
@@ -274,7 +275,8 @@ class GateTest(unittest.TestCase):
         lines = msg.split("\n")
         self.assertEqual(len(lines), 4)
         self.assertEqual(lines[0], "WARNING: only 2.5 requests per concurrency slot (10 requests at concurrency 4).")
-        self.assertEqual(lines[3], "         to at least 32 for a settled measurement.")
+        self.assertIn("holding rows out (mode.discard_first) cannot add one", lines[2])
+        self.assertEqual(lines[3], "         Run at least 32 requests at this concurrency, or lower mode.concurrency.")
         for args in ((16, 4), (3, 1), (0, 8)):
             self.assertEqual(transient_gate(*args), ("pass", None))
 
@@ -497,6 +499,32 @@ class TestCoalescedItl(unittest.TestCase):
 
     def test_quiet_at_the_old_client_rate(self):
         self.assertNotIn("inter-token gaps are under", self._printed([10.0] * 2000 + [0.0]))
+
+
+class PrintedAdvice(unittest.TestCase):
+    """What the printed summary tells an operator to change is a setting qbench takes."""
+
+    def test_each_warning_names_its_config_path(self):
+        s = aggregate([_req(0, 1)], duration_s=1.0, concurrency=1)
+        s.excluded_requests, s.load_mode, s.target_rate = 2, "open-loop", s.request_throughput
+        s.mean_inflight_first_half = s.mean_inflight_second_half = 1.0
+        s.warmup_concurrency, s.max_inflight_requests = 1, 3
+        s.timeout_requests, s.usage_reported_requests = 1, 0
+        s.error_kinds, s.failed_with_partial_ttft = {"timeout": 1}, 1
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            print_summary(s)
+        out = buf.getvalue()
+        for advice in (
+            "Held out (mode.discard_first): 2 request(s)",
+            "Raise the rate in\n       workload.arrival (poisson:<rate>, ramp:<start>:<end>)",
+            "--set mode.warmup_concurrency=3 and\n          mode.warmup at least 3",
+            "mode.timeout seconds in all, or twice mode.stall_abort_s with no data",
+            "A missing count is 0 here, so a token throughput above built on it reads low",
+            "see requests.jsonl in the run dir",
+        ):
+            self.assertIn(advice, out)
+        self.assertEqual(set(re.findall(r"(?<![\w-])--[a-z][\w-]*", out)), {"--set"})
 
 
 class TestFailureTaxonomy(unittest.TestCase):

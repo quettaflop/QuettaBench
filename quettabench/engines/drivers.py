@@ -70,7 +70,8 @@ def _payload(
     chunk_usage=False,
     pin_sampling=False,
 ):
-    """Build the request body; with every option off it matches vllm bench serve's and AIPerf's."""
+    """The request body: model, prompt, max_tokens, temperature and a stream that ends with usage, plus each option
+    set (chunk_usage adds stream_options.continuous_usage_stats, pin_sampling PINNED_SAMPLING)."""
     payload = {
         "model": model,
         **prompt,
@@ -837,10 +838,11 @@ class HttpDriver(Driver):
         endpoint = _RESET_ENDPOINTS.get(backend_name.lower())
         if endpoint is None:
             raise PrefixCacheResetError(
-                f"--reset-prefix-cache is not supported for backend '{backend_name}': "
+                f"mode.reset_prefix_cache=true is not supported for backend '{backend_name}': "
                 f"no verified reset endpoint. Known: {sorted(_RESET_ENDPOINTS)}. "
-                f"Re-run without the flag (and expect warm-cache bias across cells), "
-                f"or add the backend's endpoint once it has been confirmed."
+                f"Where a reset is optional, re-run with --set mode.reset_prefix_cache=false (and expect warm-cache "
+                f"bias across cells); a --reuse-server matrix and workload.salt_run need one, so add the backend's "
+                f"endpoint once it has been confirmed."
             )
 
         reset_url = f"{server_base_url(url)}{endpoint}"
