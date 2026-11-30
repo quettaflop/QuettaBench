@@ -3,6 +3,9 @@
 import contextlib
 import math
 from collections import namedtuple
+from types import SimpleNamespace
+
+backends = SimpleNamespace(cuda=SimpleNamespace(matmul=SimpleNamespace(allow_tf32=False)))
 
 bfloat16, float16, float32 = "bfloat16", "float16", "float32"
 _TopK = namedtuple("_TopK", "values indices")

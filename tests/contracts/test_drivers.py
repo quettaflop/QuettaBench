@@ -1428,6 +1428,22 @@ def requests():
 
 
 class Halves(unittest.TestCase):
+    def test_reference_records_effective_matmul_policy_at_each_forward(self):
+        with compare_path(stubs=True):
+            torch = fresh_import("torch")
+            fresh_import("transformers")
+            driver = ReferenceDriver(LaunchSpec(adapter="reference", engine_kwargs={"model": "/w", "dtype": "float32"}))
+            for backend, expected in (
+                (SimpleNamespace(fp32_precision="ieee"), "ieee"),
+                (SimpleNamespace(fp32_precision="tf32"), "tf32"),
+                (SimpleNamespace(fp32_precision="none", allow_tf32=False), "ieee"),
+                (SimpleNamespace(allow_tf32=False), "ieee"),
+                (SimpleNamespace(allow_tf32=True), "tf32"),
+            ):
+                with self.subTest(backend=backend), mock.patch.object(torch.backends.cuda, "matmul", backend):
+                    rows = list(driver.run(requests(), cell=LOGITS_CELL))
+                    self.assertTrue(all(row.logits["cuda_matmul_precision"] == expected for row in rows))
+
     def vllm_rows(self):
         vllm = fresh_import("vllm")
         vllm.reset()

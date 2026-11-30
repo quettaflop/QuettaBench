@@ -768,6 +768,16 @@ class ScoredRun:
             raise ValueError("the scored prompts are not this run's score plan, in order")
         return tp, scored
 
+    def ieee_matmul(self) -> bool:
+        """Older or external writers can report IEEE rows even when their recorded environment forces TF32."""
+        forced = any(
+            (self.provenance.get(key) or {}).get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1"
+            for key in ("launch_env", "inherited_env")
+        )
+        return not forced and all(
+            row["logits"].get("cuda_matmul_precision") == "ieee" for row in self.rows if row.get("logits")
+        )
+
     def checkpoints(self) -> set:
         """(checkpoint, layers) pairs the scores stand for; a layer-cut dir with its lineage also stands for the
         parent cut at that many layers."""
@@ -839,6 +849,9 @@ def floor_blocker(candidate, anchor, floors) -> str | None:
         theirs = floor.provenance.get("engine_version"), floor.provenance.get("engine_sha")
         if theirs != (version, anchor.provenance.get("engine_sha")):
             return f"{floor.path}: reference version differs from the anchor's"
+    for reference in (anchor, *floors):
+        if not reference.ieee_matmul():
+            return f"{reference.path}: BAND requires IEEE float32 cuBLAS matmul on every reference prompt"
     return None
 
 

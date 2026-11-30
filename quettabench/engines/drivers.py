@@ -1058,6 +1058,15 @@ def prompt_logprob_summary(ids, prompt_logprobs):
     return out
 
 
+def cuda_matmul_precision(torch):
+    """The effective PyTorch policy for float32 CUDA matmuls at the reference forward pass."""
+    matmul = torch.backends.cuda.matmul
+    precision = getattr(matmul, "fp32_precision", None)
+    if precision not in (None, "none"):
+        return precision
+    return "tf32" if matmul.allow_tf32 else "ieee"
+
+
 class ReferenceDriver(Driver):
     """One teacher-forced pass per prompt on cuda:0 in engine_kwargs["dtype"]."""
 
@@ -1106,7 +1115,9 @@ class ReferenceDriver(Driver):
 
         with torch.no_grad():
             t = torch.tensor([ids], device="cuda:0")
-            logits = self.model()(t).logits[0].float()
+            model = self.model()
+            precision = cuda_matmul_precision(torch)
+            logits = model(t).logits[0].float()
             logprobs = torch.log_softmax(logits, dim=-1)
             top2 = logits.topk(2, dim=-1)
             preds = top2.indices[:, 0].tolist()
@@ -1123,6 +1134,7 @@ class ReferenceDriver(Driver):
             "top2_gap": gaps[:-1],
             "near_tie_tokens": tied,
             "logprob": true_lp,
+            "cuda_matmul_precision": precision,
         }
 
     def run(self, requests, *, cell, **kwargs):

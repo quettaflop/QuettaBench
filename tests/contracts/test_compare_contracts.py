@@ -1219,6 +1219,33 @@ class FidelityCoverage(unittest.TestCase):
         self.assertEqual([f["path"] for f in band["floor_runs"]], [floor1, floor2])
         self.assertTrue(all(f["finished"] == "2026-11-29T00:00:00+00:00" for f in band["floor_runs"]))
 
+    def test_band_checks_the_precision_of_every_anchor_and_floor_prompt(self):
+        for dtype in ("float32", "bfloat16"):
+            ours, anchor = self.run_dir("ours-" + dtype, dtype=dtype), self.anchor("anchor-" + dtype)
+            floor = self.run_dir("floor-" + dtype, engine="reference", dtype=dtype)
+            ieee = self.run_dir("ieee-" + dtype, engine="reference", dtype=dtype)
+            self.edit_rows(ours, lambda rows: rows[0]["logits"].update(argmax=[2, 2]))
+            args = [ours, anchor, "--floor", ieee, "--floor", floor]
+            self.assertEqual(self.verdicts(args, 1), ["FAIL", "FAIL"])
+            self.edit_rows(floor, lambda rows: rows[0]["logits"].update(argmax=[2, 2]))
+            self.assertEqual(self.verdicts(args, 0), ["FAIL", "PASS"])
+            for ref in (anchor, floor, ieee):
+                for state in ("tf32", None):
+                    with self.subTest(dtype=dtype, ref=ref, state=state):
+                        if state is None:
+                            self.edit_rows(ref, lambda rows: rows[-1]["logits"].pop("cuda_matmul_precision"))
+                        else:
+                            self.edit_rows(ref, lambda rows: rows[-1]["logits"].update(cuda_matmul_precision=state))
+                        self.assertEqual(self.verdicts(args, 1), ["FAIL", "WITHHELD"])
+                        band = json.loads((self.root / "report.json").read_text())["agreement"][-1]
+                        self.assertIn(ref, band["reason"])
+                        self.edit_rows(ref, lambda rows: rows[-1]["logits"].update(cuda_matmul_precision="ieee"))
+            record = Path(floor, "run.json")
+            run = json.loads(record.read_text())
+            run["provenance"]["inherited_env"] = {"TORCH_ALLOW_TF32_CUBLAS_OVERRIDE": "1"}
+            record.write_text(json.dumps(run))
+            self.assertEqual(self.verdicts(args, 1), ["FAIL", "WITHHELD"])
+
     def test_with_a_floor_band_sets_the_exit_code(self):
         ours, floor, anchor = self.run_dir("ours"), self.run_dir("floor", engine="reference"), self.anchor()
         for run in (ours, floor):

@@ -186,6 +186,7 @@ A model cut to its first N layers cannot be checked on a free-running greedy cha
 
 - The candidate, anchor and every floor satisfy the three FIDELITY eligibility checks above, including independent runs, nonpositive true-token log probabilities, and the vLLM `load_format=pt` rule.
 - The anchor is a float32 reference. Each floor runs the same reference version, checkpoint and layer cut at the candidate's dtype.
+- Every anchor and floor prompt records IEEE mode for float32 cuBLAS matmuls, with no recorded override forcing TF32. Rerun older references missing this evidence. cuDNN convolution and fused attention can use other arithmetic.
 
 ```
 qbench run <run>.yaml --set mode.return_outputs=logits --set engine.model=<cut dir> --set run_name=truncated-vllm
