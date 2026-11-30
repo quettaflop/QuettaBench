@@ -458,6 +458,35 @@ def test_stage_split_ttft_is_the_first_chunk_with_output_not_the_role_chunk():
     assert stage_split_ttft(helpers.CHAT_ROLE_THEN_OUTPUT[:1]) is None
 
 
+def test_stage_split_writes_each_cell_before_the_next_is_measured(tmp_path):
+    """A sweep cut short keeps the cells it finished; the failure still fails the recorded run, which export skips."""
+    from quettabench.export import quettasim
+    from quettabench.probes import serving_stage_split as sss
+
+    out = tmp_path / "split" / "serving_stage_split_H200.csv"
+    first = dict.fromkeys(sss._CSV_FIELDS) | {"new": 8, "cached": 0, "n": 1, "ttft_ms": 12.34567}
+    on_disk = []
+
+    async def measure(session, base_url, model, cached, new, trials):
+        if new == 8:
+            return first
+        on_disk.append(out.read_bytes())
+        raise RuntimeError("cut short")
+
+    argv = ["probe", "--no-launch", "--news", "8,128", "--cacheds", "0", "--out", str(out)]
+    with (
+        mock.patch.object(sss, "histogram_sums", return_value={}),
+        mock.patch.object(sss, "measure", measure),
+        mock.patch.object(sys, "argv", argv),
+        contextlib.redirect_stdout(io.StringIO()),
+        pytest.raises(RuntimeError, match="cut short"),
+    ):
+        run_recorded(sss.main, "serving_stage_split", file_flag="--out", now=NOW)
+    assert on_disk == [(",".join(sss._CSV_FIELDS) + "\r\n8,0,1,,12.346,,,,,,\r\n").encode()]
+    assert json.loads((out.parent / "run.json").read_text())["run_status"]["status"] == "failed"
+    assert quettasim.files(tmp_path, "serving_stage_split_*.csv") == []
+
+
 class StageSplitKey(unittest.TestCase):
     def test_requests_carry_the_api_key(self):
         from quettabench.probes import serving_stage_split as sss

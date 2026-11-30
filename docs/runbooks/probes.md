@@ -115,6 +115,8 @@ The dispatch overhead is real and host-specific: GDN prefill's 8 tiny Triton sub
 
 `serving_decode_grid` and `serving_stage_split` drive a vLLM OpenAI server instead of a kernel; the exporters read their results.
 
+`serving_stage_split` writes each (cached, new) cell's row as soon as it is measured.
+
 ## Install
 
 The runner needs no GPU (`pip install -e .`). On a GPU host add the probe deps: `pip install -e ".[probe]"` (torch and vllm). Nsight Systems and the CUDA toolkit are system prerequisites. Pin torch and vllm to the versions your serving stack runs, or the kernel numbers will not match production.

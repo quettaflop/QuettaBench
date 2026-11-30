@@ -242,39 +242,40 @@ _CSV_FIELDS = [
 
 
 async def run_sweep(base_url, model, news, cacheds, trials, out_path, api_key):
+    """Each (cached, new) cell's row is written to out_path as it is measured, so a sweep cut short keeps the cells
+    before."""
     rows = []
     timeout = aiohttp.ClientTimeout(total=300)
     auth = {"Authorization": f"Bearer {api_key}"}
-    async with aiohttp.ClientSession(timeout=timeout, headers=auth) as s:
-        probe = await asyncio.to_thread(histogram_sums, base_url)
-        present = [k for k, v in probe.items() if v is not None]
-        print(f"/metrics reachable; histograms present at start: {present}", flush=True)
-        if "prefill_span_s" not in present:
-            print(
-                "[warn] vllm:request_prefill_time_seconds_sum NOT found -- LANE A prefill_span "
-                "will be blank. VERIFY the metric name / that stats are enabled on 0.19.0.",
-                flush=True,
-            )
-        for cached in cacheds:
-            for new in news:
-                r = await measure(s, base_url, model, cached, new, trials)
-                rows.append(r)
-                pt = r["prompt_tokens_actual"]
-                print(
-                    f"  new={new:>5} cached={cached:>6}  ttft={_f(r['ttft_ms']):>8}  "
-                    f"queue={_f(r['queue_span_ms']):>7}  prefill={_f(r['prefill_span_ms']):>8}  "
-                    f"frontend={_f(r['frontend_residual_ms']):>8}  "
-                    f"pt={pt if pt is not None else '?'}",
-                    flush=True,
-                )
-
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=_CSV_FIELDS)
         w.writeheader()
-        for r in rows:
-            w.writerow({k: _round(r.get(k)) for k in _CSV_FIELDS})
+        async with aiohttp.ClientSession(timeout=timeout, headers=auth) as s:
+            probe = await asyncio.to_thread(histogram_sums, base_url)
+            present = [k for k, v in probe.items() if v is not None]
+            print(f"/metrics reachable; histograms present at start: {present}", flush=True)
+            if "prefill_span_s" not in present:
+                print(
+                    "[warn] vllm:request_prefill_time_seconds_sum NOT found -- LANE A prefill_span "
+                    "will be blank. VERIFY the metric name / that stats are enabled on 0.19.0.",
+                    flush=True,
+                )
+            for cached in cacheds:
+                for new in news:
+                    r = await measure(s, base_url, model, cached, new, trials)
+                    rows.append(r)
+                    w.writerow({k: _round(r.get(k)) for k in _CSV_FIELDS})
+                    f.flush()
+                    pt = r["prompt_tokens_actual"]
+                    print(
+                        f"  new={new:>5} cached={cached:>6}  ttft={_f(r['ttft_ms']):>8}  "
+                        f"queue={_f(r['queue_span_ms']):>7}  prefill={_f(r['prefill_span_ms']):>8}  "
+                        f"frontend={_f(r['frontend_residual_ms']):>8}  "
+                        f"pt={pt if pt is not None else '?'}",
+                        flush=True,
+                    )
     print(f"\nwrote {out}", flush=True)
     return rows
 
