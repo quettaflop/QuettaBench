@@ -6,8 +6,6 @@ import sys
 MAX_SUBJECT = 72
 SUBJECT = re.compile(r"^[a-z][a-z0-9_./-]*: \S")
 GIT_SUBJECT = re.compile(r"^(Merge |Revert \"|fixup! |squash! )")
-# Commits carry no authorship beyond the author field.
-ATTRIBUTION = re.compile(r"^\s*[A-Za-z]+(?:-[A-Za-z]+)*-by:|generated (?:with|by)\b", re.IGNORECASE)
 
 
 def problems(message: str) -> list[str]:
@@ -22,9 +20,6 @@ def problems(message: str) -> list[str]:
         found.append(f"subject is {len(subject)} chars, limit {MAX_SUBJECT}")
     if not SUBJECT.match(subject) and not GIT_SUBJECT.match(subject):
         found.append("subject is not '<area>: <change>' (lowercase area, colon, space)")
-    for n, line in enumerate(lines, 1):
-        if ATTRIBUTION.search(line):
-            found.append(f"line {n}: attribution trailer: {line.strip()}")
     return found
 
 

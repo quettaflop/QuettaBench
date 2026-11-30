@@ -109,7 +109,6 @@ Every writer and every process starter, exactly:
 - Pure moves (`git mv`) are their own commits and carry nothing else.
 - Goldens pass unchanged. A fixture that has to change is a behaviour change and gets its line in `tests/golden/REPORT.md`.
 - `just test` and `just lint` are green before every commit. The lint gate is ruff, mypy and the pre-commit hooks; mypy checks `quettabench/` as configured in `pyproject.toml`.
-- No attribution trailers in code, commits or PRs: the author field is the only authorship.
 - Imports at the top of the file, except torch, vLLM, GPU-only and optional packages, imported where used so the CPU paths and tests load without them, and transformers and datasets, imported where used because they load slowly and only tokenizing paths need them; a new one goes in `OPTIONAL_PACKAGES` in `tests/contracts/test_imports.py`. No inline python in shell or justfile recipes. A recipe calls into the package where it can; `gpu-info`, `image`, `hooks`, `test`, `lint`, `fetch` and the `mirror-*` recipes call host tools (ssh, the backend's device tool (nvidia-smi, amd-smi, neuron-ls), docker, pre-commit, pytest, ruff, aws) or `data/fetch.py` and `data/build_trajectories.py` instead, and `gpu-info` and `profile-gpu` run more than one line.
 - Measured before kept: an optimization lands with the measurement that justifies it, and a feature lands with its measurement.
 - Report every number, including the ones that weaken a claim.
