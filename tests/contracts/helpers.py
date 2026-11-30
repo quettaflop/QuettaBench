@@ -1,18 +1,28 @@
-"""Shared test plumbing: a fake OpenAI endpoint and stub run dirs for compare."""
+"""Shared test plumbing: a fake OpenAI endpoint, stub run dirs for compare and named traces in a local root."""
 
+import contextlib
+import hashlib
 import http.server
+import io
 import json
+import os
 import shutil
+import socket
+import subprocess
+import tempfile
 import threading
 import types
+import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
+from quettabench import cli
 from quettabench.config.schema import Config, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.engines.drivers import BenchDriver
 from quettabench.metrics.results import RunWriter
 from quettabench.metrics.step_fit import fit_run
+from quettabench.workloads import traces
 from tests.golden._harness import grid_argv, run_grid_cli
 
 METRICS = """\
@@ -201,6 +211,41 @@ def trace_bytes(rows):
     return "".join(json.dumps(r) + "\n" for r in rows).encode()
 
 
+def trace_sidecar(name, data, fmt=traces.TRAJECTORY, file=None, status="live"):
+    """The sidecar qbench upload writes for a trace file holding data, the file's bytes."""
+    return {
+        "name": name,
+        "file": file or f"{name}.jsonl",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "bytes": len(data),
+        "format": fmt,
+        "endpoint": traces.FORMATS[fmt],
+        "prefix_caching_required": fmt == traces.TRAJECTORY,
+        "collected": {"source": "test fixture"},
+        "status": status,
+        "retired_reason": None if status == "live" else "a later collection replaced it",
+    }
+
+
+def publish_trace(root, name, rows, fmt=traces.TRAJECTORY, file=None, status="live"):
+    """Write rows as a trace file under root/traces/ and its sidecar beside it; returns the sidecar."""
+    data = trace_bytes(rows)
+    sidecar = trace_sidecar(name, data, fmt, file, status)
+    written = {sidecar["file"]: data, f".qbench/{sidecar['file']}.json": json.dumps(sidecar).encode()}
+    for rel, body in written.items():
+        path = Path(root, traces.TRACES, rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+    return sidecar
+
+
+@contextmanager
+def trace_cache():
+    """The trace cache in a temp dir for the test's length, so no test fills the user's."""
+    with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XDG_CACHE_HOME": td}):
+        yield Path(td)
+
+
 def agent_sessions(sessions=3, turns=2):
     """Trajectory rows of short agent sessions, each turn with the counts a server reported."""
     turn = {"messages": [{"role": "user", "content": "x"}], "prompt_tokens": 10, "osl_tokens": 4}
@@ -284,3 +329,58 @@ class Reply:
 
     def __exit__(self, *exc):
         pass
+
+
+class P4Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.cache = self.tmp / "cache"
+        env = {
+            "HOME": str(self.tmp),
+            "XDG_CACHE_HOME": str(self.cache),
+            "AWS_EC2_METADATA_DISABLED": "true",
+            "PATH": os.environ.get("PATH", ""),
+        }
+        real_popen = subprocess.Popen
+
+        def offline_process(args, *a, **kw):
+            if not isinstance(args, (list, tuple)) or Path(args[0]).name != "git":
+                raise AssertionError(f"unexpected external process: {args!r}")
+            return real_popen(args, *a, **kw)
+
+        patches = (
+            mock.patch.object(subprocess, "Popen", side_effect=offline_process),
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(socket.socket, "connect", side_effect=AssertionError("unexpected network")),
+            mock.patch.object(socket.socket, "connect_ex", side_effect=AssertionError("unexpected network")),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def cli(self, *args):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                code = cli.main([str(arg) for arg in args])
+            except SystemExit as exc:
+                code = exc.code
+            if isinstance(code, str):
+                print(code)
+                code = 1
+        return code or 0, output.getvalue()
+
+    def assertSuccess(self, *args):
+        code, output = self.cli(*args)
+        self.assertEqual(code, 0, output)
+        return output
+
+    def assertRefusal(self, args, text):
+        code, output = self.cli(*args)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(text.lower(), output.lower(), output)
+        self.assertNotIn("invalid choice: 'fetch'", output)
+        self.assertNotIn("invalid choice: 'upload'", output)
+        return output

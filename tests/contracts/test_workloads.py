@@ -22,6 +22,7 @@ from unittest.mock import patch
 from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.modes.serve import make_trace_request_id
+from quettabench.workloads import traces
 from quettabench.workloads.arrival import (
     parse_arrival,
     poisson_arrivals,
@@ -54,6 +55,7 @@ from quettabench.workloads.sessions import (
     turn_wait_metadata,
 )
 from tests.contracts import helpers
+from tests.contracts.helpers import P4Case
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -1544,3 +1546,131 @@ class TraceGridPrompts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Sidecars(unittest.TestCase):
+    def test_a_sidecar_is_held_to_its_schema_and_to_the_file_beside_it(self):
+        sidecar = helpers.trace_sidecar("t", b"{}\n", "jsonl")
+        key = traces.sidecar_key("t.jsonl")
+        self.assertEqual(traces.check_sidecar(dict(sidecar), key), sidecar)
+        for change, why in (
+            ({"extra": 1}, "its keys must be name, file"),
+            ({"endpoint": "/v1/chat/completions"}, "endpoint is not /v1/completions"),
+            ({"status": "draft"}, "status is not live or retired"),
+            ({"sha256": "ABC"}, "sha256 is not 64 lowercase hex digits"),
+            ({"file": "other.jsonl"}, "is not the trace file beside it"),
+            ({"format": "csv"}, "format is not trajectory or jsonl"),
+            ({"bytes": True}, "bytes is not a size"),
+            ({"prefix_caching_required": "yes"}, "prefix_caching_required is not true or false"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ConfigError, why):
+                traces.check_sidecar({**sidecar, **change}, key)
+
+    def test_a_spec_is_a_name_or_a_name_pinned_by_8_or_more_hex_digits_and_a_root_is_a_bucket_or_a_folder(self):
+        self.assertEqual(traces.parse_spec("tb.89-v2"), ("tb.89-v2", None))
+        self.assertEqual(traces.parse_spec("t@0123abcd"), ("t", "0123abcd"))
+        for bad in ("T", "t@0123abc", "t@0123ABCD", "-t", "t@"):
+            with self.subTest(bad), self.assertRaisesRegex(ConfigError, "is not <name> or <name>@<sha256>"):
+                traces.parse_spec(bad)
+        with self.assertRaisesRegex(ConfigError, "use a local folder"):
+            traces.TraceSource.from_root("gs://b/traces")
+        self.assertIsInstance(traces.TraceSource.from_root("data"), traces.LocalFolder)
+
+
+class TraceChallenge(P4Case):
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "store"
+        self.traces = self.root / "traces"
+        self.sidecars = self.traces / ".qbench"
+        self.sidecars.mkdir(parents=True)
+
+    def publish(self, name, filename, token, *, status="live"):
+        raw = (json.dumps({"prompt_token_ids": [token, 42], "output_length": 3}) + "\n").encode()
+        sha = hashlib.sha256(raw).hexdigest()
+        file = self.traces / filename
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(raw)
+        meta = {
+            "name": name,
+            "file": filename,
+            "sha256": sha,
+            "bytes": len(raw),
+            "format": "jsonl",
+            "endpoint": "/v1/completions",
+            "prefix_caching_required": False,
+            "collected": {"source": "p4-fixture"},
+            "status": status,
+            "retired_reason": "replaced collection" if status == "retired" else None,
+        }
+        sidecar = self.sidecars / (filename + ".json")
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text(json.dumps(meta))
+        with (self.traces / "SHA256SUMS").open("a") as stream:
+            stream.write(f"{sha}  {filename}\n")
+        return meta, raw
+
+    def fetch(self, ref):
+        return ("fetch", ref, "--root", self.root)
+
+    def assertFetches(self, ref, meta, raw):
+        output = self.assertSuccess(*self.fetch(ref))
+        cached = self.cache / "qbench" / "traces" / meta["sha256"]
+        self.assertIn(str(cached), output)
+        self.assertEqual(cached.read_bytes(), raw)
+
+    def test_name_and_sha_prefix_resolve_exact_bytes(self):
+        a, raw_a = self.publish("duo", "one.jsonl", 101)
+        self.assertFetches("duo", a, raw_a)
+        b, raw_b = self.publish("duo", "two.jsonl", 202)
+        output = self.assertRefusal(self.fetch("duo"), "duo")
+        for meta in (a, b):
+            self.assertTrue(meta["file"] in output or meta["sha256"][:8] in output, output)
+        self.assertFetches("duo@" + b["sha256"][:8], b, raw_b)
+        self.assertFetches("duo@" + a["sha256"], a, raw_a)
+        self.assertRefusal(self.fetch("duo@" + b["sha256"][:7]), "duo")
+        self.assertRefusal(self.fetch("duo@ffffffff"), "duo")
+
+    def test_download_hash_mismatch_cannot_populate_cache(self):
+        meta, raw = self.publish("hash-check", "bad.jsonl", 101)
+        corrupt = raw.replace(b"101", b"102")
+        self.assertEqual(len(corrupt), meta["bytes"])
+        (self.traces / meta["file"]).write_bytes(corrupt)
+        self.assertRefusal(self.fetch("hash-check"), "sha")
+        self.assertFalse((self.cache / "qbench" / "traces" / meta["sha256"]).exists())
+        (self.traces / meta["file"]).write_bytes(raw)
+        self.assertFetches("hash-check", meta, raw)
+
+    def test_a_cached_copy_that_no_longer_holds_its_bytes_is_fetched_again(self):
+        meta, raw = self.publish("cached", "c.jsonl", 101)
+        self.assertFetches("cached", meta, raw)
+        cached = self.cache / "qbench" / "traces" / meta["sha256"]
+        for damaged in (raw.replace(b"101", b"102"), raw + b"\n"):
+            cached.write_bytes(damaged)
+            self.assertFetches("cached", meta, raw)
+
+    def test_a_trace_its_sidecar_declares_another_size_of_is_not_cached(self):
+        meta, raw = self.publish("sized", "s.jsonl", 101)
+        (self.sidecars / "s.jsonl.json").write_text(json.dumps(dict(meta, bytes=27_000_000)))
+        self.assertRefusal(self.fetch("sized"), f"{len(raw)} bytes, not the 27000000 its sidecar declares")
+        self.assertFalse((self.cache / "qbench" / "traces" / meta["sha256"]).exists())
+
+    def test_a_sidecar_whose_status_contradicts_its_folder_is_refused(self):
+        self.publish("history", "retired/old.jsonl", 77, status="live")
+        self.assertRefusal(self.fetch("history"), "status is live, but its file is under traces/retired/")
+        (self.sidecars / "retired").rename(self.tmp / "moved")
+        meta, raw = self.publish("moved", "kept.jsonl", 78, status="retired")
+        self.assertRefusal(self.fetch("moved"), "retired")
+        path = self.assertSuccess(*self.fetch("moved@" + meta["sha256"]))
+        self.assertEqual(Path(path.strip()).read_bytes(), raw)
+
+    def test_a_trajectory_sidecar_that_makes_prefix_caching_optional_is_refused(self):
+        meta = helpers.publish_trace(self.root, "agents", helpers.agent_sessions())
+        (self.sidecars / "agents.jsonl.json").write_text(json.dumps(dict(meta, prefix_caching_required=False)))
+        self.assertRefusal(self.fetch("agents"), "prefix_caching_required is false, but a trajectory's sessions")
+
+    def test_a_sidecar_whose_format_is_not_text_is_refused_by_name(self):
+        meta, _ = self.publish("good", "g.jsonl", 1)
+        bad = dict(meta, name="bad", file="bad.jsonl", format=["jsonl"])
+        (self.sidecars / "bad.jsonl.json").write_text(json.dumps(bad))
+        self.assertRefusal(self.fetch("good"), "sidecar traces/.qbench/bad.jsonl.json: format is not")

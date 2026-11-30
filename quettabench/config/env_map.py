@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from quettabench.config.schema import ConfigError
@@ -35,6 +36,7 @@ ENV_MAP: dict[str, tuple[str, Callable[[str], Any], str]] = {
     "QBENCH_EVAL_DECODE_POS": ("mode.eval_decode_pos", int, "decode position where ms/step is evaluated"),
     "QBENCH_CORPUS": ("workload.source", str, "prompt source: text corpus"),
     "QBENCH_TRACE": ("workload.source", str, "prompt source: trace"),
+    "QBENCH_TRACE_ROOT": ("workload.trace_root", str, "where named traces live: a local folder"),
     "QBENCH_QUANT": ("engine.quant", str, "weight quantization"),
     "QBENCH_SERVING_STYLE": ("engine.serving_style", str, "serving style"),
     "QBENCH_AFD": ("engine.serving_style", _attn_ffn, "attention/FFN disaggregated pools"),
@@ -142,6 +144,11 @@ def controlled_server_env():
 def server_env():
     """The inherited variables a launched server runs with, for run.json provenance."""
     return {k: v for k, v in sorted(os.environ.items()) if k.startswith(SERVER_ENV_PREFIXES)}
+
+
+def cache_home() -> Path:
+    """$XDG_CACHE_HOME, or ~/.cache when it is unset."""
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
 
 
 def torchrun_rank():

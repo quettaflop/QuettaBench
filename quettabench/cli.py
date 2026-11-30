@@ -14,6 +14,7 @@ SUBCOMMANDS = {
     "compare": "quettabench.compare",
     "xval": "quettabench.xval",
     "export": "quettabench.export.quettasim",
+    "fetch": "quettabench.workloads.traces",
 }
 
 

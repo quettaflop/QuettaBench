@@ -233,7 +233,7 @@ Canonical data lives on the `agent-bench` R2 bucket:
 
 | prefix | contents |
 |---|---|
-| `data/` | raw trajectory datasets (fetched by `just fetch`) |
+| `traces/` | Trace payloads and `SHA256SUMS`. A sidecar at `traces/.qbench/<file>.json` records status. A retired payload can stay at its original path. |
 | `results/` | benchmark ground truth (synthetic_distributional, trace_replay, archived) |
 | `archive/` | earlier result snapshots |
 
