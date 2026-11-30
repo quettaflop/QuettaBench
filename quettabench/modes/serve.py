@@ -1274,7 +1274,7 @@ def run_bench(driver, cfg, writer):
             continue
         record["events"].append(event)
         print(grid_event_line(record, event), flush=True)
-    rows = list(driver.run(kept, step_points=grid.step_points))
+    rows = list(driver.run(kept, step_points=grid.step_points, tp=engine.tp))
     for row in rows:
         writer.append(row)
     return record, fit_run(rows, None, None, None), rows

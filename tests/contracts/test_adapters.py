@@ -5,6 +5,7 @@ import dataclasses
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -687,7 +688,7 @@ class DeepseekMoe(unittest.TestCase):
             ["cargo", "test", "-p", "deepseek", "--test", "batch_bench", "--release", "--", "--nocapture"],
         )
         self.assertEqual(spec.cwd, ".")
-        self.assertEqual(spec.ok_pattern, r"^\[batch_bench\] .*layers=all")
+        self.assertEqual(spec.ok_pattern, r"^\[batch_bench\] (?=.*\blayers=all\b)(?=.*\bmax_seq=1152\b)")
         self.assertEqual(spec.log_header, ">>> ctx=1024 bs=16 world=8 max_seq=1152 link=nvlink nccl=auto/auto")
         self.assertEqual(spec.server_argv, ())
 
@@ -734,7 +735,20 @@ class DeepseekMoe(unittest.TestCase):
         spec = quettaserve_spec("deepseek", (1024, 16), sets=[*DS, "engine.layers=6"])
         self.assertEqual(spec.env["DS_LAYERS"], "6")
         self.assertEqual(spec.env_drop, ())
-        self.assertEqual(spec.ok_pattern, r"^\[batch_bench\] .*layers=6")
+        self.assertEqual(spec.ok_pattern, r"^\[batch_bench\] (?=.*\blayers=6\b)(?=.*\bmax_seq=1152\b)")
+
+    def test_a_cell_counts_only_a_result_that_echoes_what_its_child_was_asked(self):
+        # A child asked for 1 layer that printed layers=13 once passed: the pattern matched layers=1 as a prefix.
+        spec = quettaserve_spec("deepseek", (1024, 16), sets=[*DS, "engine.layers=1"])
+        ok, cell = re.compile(spec.ok_pattern), (1024, 16, 8)
+        line = (
+            "[batch_bench] world=8 bs=16 max_seq={seq} layers={layers} prompt=1024 steps=92: median 1.000 ms/step, "
+            "mean 1.0, best 1.0 -> 1.0 tok/s (median)"
+        )
+        self.assertTrue(drivers.is_cell_result(line.format(seq=1152, layers=1), cell, ok))
+        for seq, layers in ((1152, 13), (4096, 1)):
+            with self.subTest(seq=seq, layers=layers), self.assertRaisesRegex(drivers.BenchFailed, "expected cell"):
+                drivers.is_cell_result(line.format(seq=seq, layers=layers), cell, ok)
 
     def test_layers_without_batch_bench_is_unsupported(self):
         with self.assertRaisesRegex(base.UnsupportedField, "only batch_bench reads QW_LAYERS"):
@@ -851,11 +865,13 @@ class Qwen3Gdn(unittest.TestCase):
 
 
 class OkPattern(unittest.TestCase):
-    def test_matches_the_workload_records(self):
+    def test_takes_the_result_lines_the_workload_records_took(self):
+        # The records' batch_bench pattern ended in layers=all, which also took layers=allx; translate now adds each
+        # field the child echoes, matched whole (test_a_cell_counts_only_a_result_that_echoes_what_its_child_was_asked).
         records = json.loads((FIXTURES / "config_workloads.json").read_text())
         for name in ("deepseek", "qwen3"):
             bench = records[name]["cleared"]["captured_config"]["workload"]["bench"]
-            self.assertEqual(quettaserve.OK_BY_TEST[bench["test"]], bench["ok"])
+            self.assertTrue(bench["ok"].startswith(quettaserve.OK_BY_TEST[bench["test"]]))
 
 
 if __name__ == "__main__":

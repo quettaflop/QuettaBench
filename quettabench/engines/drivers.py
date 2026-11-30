@@ -808,6 +808,19 @@ class BenchFailed(RuntimeError):
     """A bench cell exited non-zero or printed no result line."""
 
 
+def is_cell_result(line, expected, ok) -> bool:
+    """Whether line is the result for expected (ctx, bs, tp); a result for any other cell fails the cell."""
+    if not line.startswith(("LOOP ", "[batch_bench] ")):
+        return False
+    try:
+        points = compare.bench_result_points(line, [], include_truncated=True)
+    except (KeyError, ValueError) as err:
+        raise BenchFailed(f"malformed result for {expected}: {line.rstrip()}") from err
+    if points and (points.keys() != {expected} or not ok.search(line)):
+        raise BenchFailed(f"expected cell {expected}, got {line.rstrip()}")
+    return bool(points)
+
+
 class BenchDriver(Driver):
     measures_steps = True  # rows are ms per step already
 
@@ -818,12 +831,12 @@ class BenchDriver(Driver):
     def device(self):
         return launcher.accelerator("cuda")
 
-    def run(self, cell_specs, *, concurrency=1, step_points=(), **kwargs):
+    def run(self, cell_specs, *, concurrency=1, step_points=(), tp=1, **kwargs):
         """step_points go unused: the bench sets its own timing_steps."""
         self.log_path.write_text("")
         missing = []
         for ctx, bs, spec in cell_specs:
-            if not self._run_cell(ctx, bs, spec):
+            if not self._run_cell(ctx, bs, tp, spec):
                 self._log(f"FAIL ctx={ctx} bs={bs} (no bench result line; see {self.log_path})")
                 missing.append((ctx, bs))
         if missing:
@@ -849,7 +862,7 @@ class BenchDriver(Driver):
         with self.log_path.open("a") as fh:
             fh.write(line + "\n")
 
-    def _run_cell(self, ctx, bs, spec):
+    def _run_cell(self, ctx, bs, tp, spec):
         if spec.bench_argv[0] == "cargo" and not (Path(spec.cwd) / spec.bench_argv[3] / "Cargo.toml").exists():
             raise BenchFailed(
                 f"no {spec.bench_argv[3]} crate under {spec.cwd!r}; set engine.extra.quettaserve_dir or engine.extra.bench_bin"
@@ -871,7 +884,7 @@ class BenchDriver(Driver):
                 for line in proc.stdout:
                     sys.stdout.write(line)
                     fh.write(line)
-                    passed = passed or bool(ok.search(line))
+                    passed = is_cell_result(line, (ctx, bs, tp), ok) or passed
             rc = proc.wait()
         finally:
             # Kill the whole group so no child (cargo's) keeps the GPUs.

@@ -63,6 +63,8 @@ class LaunchSpec:
     log_header: str = ""  # the bench log's `>>> ctx= bs= ...` line for this cell
     cells: tuple = ()  # ((ctx, bs, per-cell spec), ...): one bench run each.
     timeout_s: int = 120  # client timeout per request, from mode.timeout
+    # hardware.ready_timeout_s: how long a bench child may print nothing while it loads; None waits for it.
+    ready_timeout_s: float | None = None
     # True: the child starts from an empty environment (env -i), so env is everything it gets.
     env_clear: bool = False
 

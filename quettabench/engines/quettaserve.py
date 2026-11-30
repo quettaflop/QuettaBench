@@ -14,7 +14,7 @@ from quettabench.engines.drivers import BenchDriver
 
 OK_BY_TEST = {
     "decode_loop": r"^LOOP ",
-    "batch_bench": r"^\[batch_bench\] .*layers=all",
+    "batch_bench": r"^\[batch_bench\] ",
 }
 
 
@@ -82,13 +82,18 @@ class QuettaServeAdapter(EngineAdapter):
                 raise UnsupportedField("quettaserve", f"layers={engine.layers}", f"only batch_bench reads {p}_LAYERS")
             env[f"{p}_LAYERS"] = str(engine.layers)
             drop = tuple(d for d in drop if d != f"{p}_LAYERS")
-            ok = ok.replace("layers=all", f"layers={engine.layers}")
+        # batch_bench echoes what it was asked for; each field must match whole (layers=13 is no layers=1 cell).
+        echoed = (
+            {"layers": engine.layers if engine.layers is not None else "all"} if bench["test"] == "batch_bench" else {}
+        )
         env.update({f"{p}_CKPT": engine.model, f"{p}_WORLD": str(world), f"{p}_TIMING_STEPS": str(steps)})
         header = ""
         if cell is not None:
             ctx, bs = cell
             max_seq = ctx + steps + hw.max_seq_headroom
             env.update({f"{p}_BATCH": str(bs), f"{p}_BENCH_PROMPT": str(ctx), f"{p}_MAX_SEQ": str(max_seq)})
+            if echoed:
+                echoed["max_seq"] = max_seq
             header = (
                 f">>> ctx={ctx} bs={bs} world={world} max_seq={max_seq} "
                 f"link={hw.link_profile} nccl={algo}/{proto}{header_tail}"
@@ -114,9 +119,10 @@ class QuettaServeAdapter(EngineAdapter):
             env_drop=drop,
             cwd=engine.extra.get("quettaserve_dir") or ".",
             instrumentation=engine.instrumentation,
-            ok_pattern=ok,
+            ok_pattern=ok + "".join(rf"(?=.*\b{name}={value}\b)" for name, value in echoed.items()),
             log_header=header,
             cells=cells,
+            ready_timeout_s=hw.ready_timeout_s,
         )
 
     def needs_server(self, cfg):

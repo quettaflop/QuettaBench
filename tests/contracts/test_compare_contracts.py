@@ -295,13 +295,20 @@ class CompareScripts(unittest.TestCase):
         self.assertEqual(len(cells), len(cfg.grid.cells))
         self.assertEqual(set(cells), {(str(tp), "all")})
 
+    def test_one_child_cannot_fill_another_cell(self):
+        out, _ = self._bench(
+            "deepseek", self.BENCH_LINE.replace("bs=${DS_BATCH}", "bs=1"), ["engine.extra.quettaserve_config=/dev/null"]
+        )
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("expected cell", out.stderr + out.stdout)
+
     def test_bench_fails_when_a_cell_produces_no_line(self):
         out, _ = self._bench("deepseek", "exit 0", ["engine.extra.quettaserve_config=/dev/null"])
         self.assertEqual(out.returncode, 1)
         self.assertIn("FAIL", out.stderr)
 
     QWEN_LINE = (
-        'echo "LOOP ctx=${QW_BENCH_PROMPT} bs=${QW_BATCH} kv=bf16'
+        'echo "LOOP ctx=${QW_BENCH_PROMPT} bs=${QW_BATCH} tp=${QW_WORLD} kv=bf16'
         ' ms_per_step=1.000 gdn=${QS_KERNELS} mode=${QW_MODE} k=100"'
     )
 

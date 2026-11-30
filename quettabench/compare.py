@@ -116,7 +116,7 @@ def _loop_points(text, notes):
     return pts
 
 
-def _batch_bench_points(text, notes):
+def _batch_bench_points(text, notes, include_truncated=False):
     """kv is "?"; ms is the median graph-replay step."""
     pts = {}
     truncated = unparsed = 0
@@ -128,7 +128,7 @@ def _batch_bench_points(text, notes):
         if not ms or "layers" not in d:
             unparsed += 1
             continue
-        if d["layers"] != "all":
+        if d["layers"] != "all" and not include_truncated:
             truncated += 1
             continue
         key = (int(d["prompt"]), int(d["bs"]), int(d.get("world", "1")))
@@ -140,14 +140,18 @@ def _batch_bench_points(text, notes):
     return pts
 
 
+def bench_result_points(text, notes, *, include_truncated=False):
+    """The batch_bench and LOOP result lines in text, by (ctx, bs, tp)."""
+    return {**_batch_bench_points(text, notes, include_truncated), **_loop_points(text, notes)}
+
+
 def bench_log_points(path):
     """Criterion groups sync every step, so their ratios are withheld."""
     text = Path(path).read_text()
     notes: list[str] = []
-    bench = _batch_bench_points(text, notes)
-    loop = _loop_points(text, notes)
-    if loop or bench:
-        return {**bench, **loop}, "loop", notes
+    points = bench_result_points(text, notes)
+    if points:
+        return points, "loop", notes
     pref = {name: i for i, name in enumerate(GROUP_PREF)}
     by_key: dict[tuple[int, int, int], tuple] = {}
     for m in POINT_RE.finditer(text):

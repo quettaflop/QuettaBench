@@ -1015,6 +1015,14 @@ class CellLoop(unittest.TestCase):
         self.assertEqual(lines[0], ">>> ctx=1024 bs=1 world=1")
         self.assertIn("bench chatter", lines)
 
+    def test_a_cell_takes_only_its_own_result_line(self):
+        for override in ({"QW_BENCH_PROMPT": "512"}, {"QW_BATCH": "1"}, {"QW_WORLD": "2"}):
+            cells = [(1024, 1, cell_spec(1024, 1)), (1024, 16, cell_spec(1024, 16, **override))]
+            with self.subTest(override=override), self.assertRaisesRegex(BenchFailed, r"expected cell \(1024, 16, 1\)"):
+                list(BenchDriver(self.log).run(cells))
+        rows = list(BenchDriver(self.log).run([(1024, 16, cell_spec(1024, 16, QW_WORLD="2"))], tp=2))
+        self.assertEqual(set(as_points(rows)), {(1024, 16, 2)})
+
     def test_missing_result_line_fails_after_all_cells(self):
         with self.assertRaisesRegex(BenchFailed, r"1 cell\(s\) failed"):
             list(BenchDriver(self.log).run([(1, 1, cell_spec(1, 1, FAKE_BENCH_SILENT="1")), (2, 1, cell_spec(2, 1))]))
