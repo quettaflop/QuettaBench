@@ -875,6 +875,7 @@ def logit_row(i, argmax, gap, logprob):
 
 
 REF = [logit_row(0, [5, 6, 7, 8], [2.0, 0.05, 1.0, 3.0], [-0.1, -0.2, -0.3, -0.4])]
+REF[0]["logits"]["near_tie_tokens"] = {"1": [6, 9]}
 
 
 class Greedy(unittest.TestCase):
@@ -927,10 +928,20 @@ class Logit(unittest.TestCase):
 
     def test_one_bf16_step_is_a_near_tie(self):
         ref = [logit_row(0, [5, 6], [0.125, 0.126], [-0.1, -0.2])]
+        ref[0]["logits"]["near_tie_tokens"] = {"0": [5, 9]}
         rows = compare.logit([logit_row(0, [9, 6], [0, 0], [-0.1, -0.2])], ref)
         self.assertEqual((rows[-1]["near_tie_flips"], rows[-1]["verdict"]), (1, "PASS"))
         rows = compare.logit([logit_row(0, [5, 9], [0, 0], [-0.1, -0.2])], ref)
         self.assertEqual(rows[-1]["verdict"], "FAIL")
+
+    def test_a_close_top_two_does_not_excuse_a_distant_winner(self):
+        ref = [logit_row(0, [0], [0.05], [-0.7])]
+        ours = [logit_row(0, [2], [1.0], [-0.7])]
+        self.assertEqual(compare.logit(ours, ref)[-1]["verdict"], "WITHHELD")
+        ref[0]["logits"]["near_tie_tokens"] = {"0": [0, 1]}
+        self.assertEqual(compare.logit(ours, ref)[-1]["verdict"], "FAIL")
+        ref[0]["logits"]["near_tie_tokens"]["0"].append(2)
+        self.assertEqual(compare.logit(ours, ref)[-1]["verdict"], "PASS")
 
     def test_the_logprob_delta_p95_is_the_linear_percentile(self):
         ours = [logit_row(0, [5, 6, 7, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -10.4])]
@@ -1136,6 +1147,17 @@ class FidelityCoverage(unittest.TestCase):
         self.edit_rows(floor, lambda rows: rows[0]["logits"]["logprob"].__setitem__(0, 1))
         self.assertEqual(self.verdicts([ours, anchor, "--floor", floor], 1), ["PASS", "WITHHELD"])
         self.assertEqual(self.verdicts([floor, anchor], 1), ["WITHHELD"])
+
+    def test_unknown_tie_evidence_is_counted_alongside_a_hard_flip(self):
+        ours, anchor = self.run_dir("ours"), self.anchor()
+        self.edit_rows(ours, lambda rows: rows[0]["logits"].update(argmax=[2, 2]))
+        self.edit_rows(anchor, lambda rows: rows[0]["logits"].update(top2_gap=[0.0, 2.0]))
+        self.assertEqual(self.verdicts([ours, anchor], 1), ["FAIL"])
+        summary = json.loads((self.root / "report.json").read_text())["agreement"][-1]
+        self.assertEqual(
+            (summary["unresolved_flips"], summary["hard_disagreements"], summary["argmax_agree"]), (1, 1, 2)
+        )
+        self.assertIn("unresolved_flips=1", "\n".join(compare.render_agreement([summary])))
 
     def test_explicit_pt_cannot_reuse_a_legacy_checkpoint_claim(self):
         ours, anchor = self.run_dir("ours"), self.anchor()

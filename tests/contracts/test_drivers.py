@@ -1480,6 +1480,14 @@ class Halves(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exceeds the checkpoint's 4 layers"):
                 deep.model()
 
+    def test_reference_records_every_token_within_the_near_tie_gap(self):
+        with compare_path(stubs=True):
+            torch = fresh_import("torch")
+            fresh_import("transformers")
+            driver = ReferenceDriver(LaunchSpec(adapter="reference", engine_kwargs={"model": "/w", "dtype": "float32"}))
+            with mock.patch.object(torch, "toy_logits", return_value=[[10.0, 9.95, -20.0, 9.91]] * 2):
+                self.assertEqual(driver.score([0, 1])["near_tie_tokens"], {"0": [0, 1, 3]})
+
     def test_the_score_plan_is_frozen_before_the_driver_sees_a_request(self):
         def repeat(requests, **kwargs):
             requests[1].prompt_token_ids = requests[0].prompt_token_ids

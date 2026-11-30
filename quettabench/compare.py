@@ -575,37 +575,55 @@ def withheld_row(check, reason) -> dict:
     return {"kind": "withheld", "check": check, "verdict": "WITHHELD", "reason": reason}
 
 
+def tie_set(tokens, winner) -> set | None:
+    """The reference's tokens within NEAR_TIE_GAP of its winner at one position; None when it recorded no usable set."""
+    if not isinstance(tokens, list) or not all(type(t) is int for t in tokens) or winner not in tokens:
+        return None
+    return set(tokens) if len(set(tokens)) > 1 else None
+
+
 def logit(ours_rows, theirs_rows):
+    """FIDELITY of ours against the reference theirs. A flip is a near tie only when the reference scored ours' token
+    within NEAR_TIE_GAP of its winner; any other flip is a hard disagreement."""
     a, b = returned(ours_rows, "logits"), returned(theirs_rows, "logits")
     if not a and not b:
         return []
     if a.keys() != b.keys():
         return [withheld_row("FIDELITY", "the runs scored different prompts")]
-    rows, total, agree, near_tie, deltas = [], 0, 0, 0, []
+    rows, total, agree, near_tie, untold, deltas = [], 0, 0, 0, 0, []
     for key in sorted(a):
         ours, ref = a[key], b[key]
         n = len(ref.get("argmax") or ())
         if not n or any(len(s.get(f) or ()) != n for s in (ours, ref) for f in ("argmax", "top2_gap", "logprob")):
             return [withheld_row("FIDELITY", f"{key}: the runs scored different positions")]
+        ties = ref.get("near_tie_tokens") if isinstance(ref.get("near_tie_tokens"), dict) else {}
         for pos in range(n):
             total += 1
             deltas.append(abs(ours["logprob"][pos] - ref["logprob"][pos]))
             if ours["argmax"][pos] == ref["argmax"][pos]:
                 agree += 1
-            elif ref["top2_gap"][pos] <= NEAR_TIE_GAP:
-                near_tie += 1
-            else:
-                rows.append(
-                    {
-                        "kind": "logit_disagree",
-                        "request": key,
-                        "pos": pos,
-                        "reference_gap": ref["top2_gap"][pos],
-                        "reference": ref["argmax"][pos],
-                        "ours": ours["argmax"][pos],
-                    }
-                )
+                continue
+            if ref["top2_gap"][pos] <= NEAR_TIE_GAP:
+                tied = tie_set(ties.get(str(pos)), ref["argmax"][pos])
+                if tied is None:
+                    untold += 1
+                    continue
+                if ours["argmax"][pos] in tied:
+                    near_tie += 1
+                    continue
+            rows.append(
+                {
+                    "kind": "logit_disagree",
+                    "request": key,
+                    "pos": pos,
+                    "reference_gap": ref["top2_gap"][pos],
+                    "reference": ref["argmax"][pos],
+                    "ours": ours["argmax"][pos],
+                }
+            )
     hard = len(rows)
+    if untold and not hard:
+        return [withheld_row("FIDELITY", f"the reference recorded no near-tie tokens for {untold} flip(s)")]
     deltas.sort()
     rows.append(
         {
@@ -613,6 +631,7 @@ def logit(ours_rows, theirs_rows):
             "positions": total,
             "argmax_agree": agree,
             "near_tie_flips": near_tie,
+            "unresolved_flips": untold,
             "hard_disagreements": hard,
             "delta_mean": sum(deltas) / len(deltas),
             "delta_p95": percentile(deltas, 95),
@@ -891,6 +910,7 @@ def render_agreement(rows):
                     f"({100.0 * r['argmax_agree'] / r['positions']:.2f}%) "
                     f"near_tie_flips={r['near_tie_flips']} "
                     f"hard_disagreements={r['hard_disagreements']}"
+                    + (f" unresolved_flips={r['unresolved_flips']}" if r.get("unresolved_flips") else "")
                 )
             if r["delta_max"] is not None:
                 lines.append(

@@ -1111,8 +1111,19 @@ class ReferenceDriver(Driver):
             top2 = logits.topk(2, dim=-1)
             preds = top2.indices[:, 0].tolist()
             gaps = (top2.values[:, 0] - top2.values[:, 1]).tolist()
+            # Every token within the near-tie gap of the winner, so compare can tell a near tie from a hard flip.
+            tied = {
+                str(i): (top2.values[i, 0] - logits[i] <= compare.NEAR_TIE_GAP).nonzero(as_tuple=True)[0].tolist()
+                for i, gap in enumerate(gaps[:-1])
+                if gap <= compare.NEAR_TIE_GAP
+            }
             true_lp = [float(logprobs[i, ids[i + 1]]) for i in range(len(ids) - 1)]
-        return {"argmax": preds[:-1], "top2_gap": gaps[:-1], "logprob": true_lp}
+        return {
+            "argmax": preds[:-1],
+            "top2_gap": gaps[:-1],
+            "near_tie_tokens": tied,
+            "logprob": true_lp,
+        }
 
     def run(self, requests, *, cell, **kwargs):
         for r in requests:

@@ -41,6 +41,15 @@ class Tensor:
     def __sub__(self, other):
         return Tensor([a - b for a, b in zip(self.data, other.data)])
 
+    def __rsub__(self, value):
+        return Tensor([value - x for x in self.data])
+
+    def __le__(self, value):
+        return Tensor([x <= value for x in self.data])
+
+    def nonzero(self, as_tuple):
+        return (Tensor([i for i, x in enumerate(self.data) if x]),)
+
     def topk(self, k, dim=-1):
         order = [sorted(range(len(r)), key=lambda v, r=r: -r[v])[:k] for r in self.data]
         return _TopK(Tensor([[r[v] for v in o] for r, o in zip(self.data, order)]), Tensor(order))

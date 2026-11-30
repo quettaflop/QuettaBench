@@ -167,10 +167,11 @@ qbench run configs/runs/llama.yaml --set mode.grid=smoke --set engine.name=refer
 qbench compare results/llama-logits results/llama-reference
 ```
 
-FIDELITY passes only with zero hard disagreements. A flip with a reference top-two gap of 0.125 or less counts as a near tie. The first two checks establish eligibility. If any fails, FIDELITY is WITHHELD (exit 1 without a floor).
+FIDELITY passes only with zero hard disagreements. A flip is a near tie only when the reference scored the engine's token within 0.125 of its winner. The first two checks establish eligibility. If any fails, FIDELITY is WITHHELD (exit 1 without a floor).
 
 - Both runs finished ok, recorded an engine version or commit, and scored the same prompts in their own planned order at every position. Every true-token log probability must be nonpositive.
 - Both runs scored the same verified checkpoint, identified by a local directory's SHA-256 or a pinned Hugging Face commit. Explicit vLLM `load_format=pt` withholds FIDELITY even for an older record claiming a verified checkpoint.
+- For eligible runs, an argmax flip with a reference top-two gap of 0.125 or less requires a usable set of near-tie tokens from the reference. A missing or unusable set leaves the flip unresolved. FIDELITY is WITHHELD if there are unresolved flips and no hard disagreements. A hard disagreement makes FIDELITY FAIL.
 
 Both scorers need a canonical safetensors checkpoint. Use one local directory or the same pinned Hub commit. The directory must contain a built-in `config.json` and either a single `model.safetensors` or an index that names exactly the top-level safetensors shards and assigns every tensor to its actual shard. Nested `.safetensors`, `.bin`, `.pt`, `.pth`, and `.gguf` weights withhold scoring except in the top-level `original/` directory. Hugging Face local-download metadata can coexist with the checkpoint. Alternate weights, adapter configs, config redirects, remote-code mappings, and vLLM loader or config overrides withhold the identity. A nonempty `VLLM_MODEL_REDIRECT_PATH` in the shell or `engine.env` also withholds vLLM scoring. Enabling `VLLM_USE_MODELSCOPE` (`1` or `true`) withholds vLLM scoring for Hub IDs. vLLM supports `auto` and `safetensors`. Of the extra in-process options, only `load_format` and `served_model_name` can be used for a verified score.
 
