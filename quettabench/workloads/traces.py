@@ -159,6 +159,23 @@ class TraceSource(ABC):
             out.append(check_sidecar(doc, key))
         return out
 
+    def generations(self, name) -> dict:
+        """Immutable name claims, numbered from 1. Each records the sidecar its publisher will create."""
+        prefix = f"{CLAIMS}/{name}/"
+        claims = {}
+        for key in self.keys(prefix):
+            number = key.removeprefix(prefix)
+            if not re.fullmatch(r"[1-9][0-9]*", number):
+                raise ConfigError(f"{self.url(key)}: invalid trace claim generation")
+            try:
+                doc = json.loads(self.read(key))
+            except ValueError:
+                raise ConfigError(f"{self.url(key)}: trace claim is not JSON") from None
+            if not isinstance(doc, dict) or doc.get("name") != name or doc.get("status") != "live":
+                raise ConfigError(f"{self.url(key)}: invalid live trace claim for {name}")
+            claims[int(number)] = check_sidecar(doc, sidecar_key(doc.get("file")))
+        return claims
+
     def resolve(self, spec) -> dict:
         """The sidecar spec names: the one live version of a bare name, or the version whose sha256 starts with the
         pinned prefix, whatever its status. None or several is refused, listing the name's versions."""
@@ -167,6 +184,10 @@ class TraceSource(ABC):
         hits = [s for s in versions if (s["sha256"].startswith(sha) if sha else s["status"] == "live")]
         if len(hits) == 1:
             return hits[0]
+        if not sha and len(hits) > 1:
+            claimed = {(doc["file"], doc["sha256"]): n for n, doc in self.generations(name).items()}
+            if all((hit["file"], hit["sha256"]) in claimed for hit in hits):
+                return max(hits, key=lambda hit: claimed[(hit["file"], hit["sha256"])])
         listed = "; ".join(f"{s['file']} ({s['sha256'][:12]}, {s['status']})" for s in versions)
         if not versions:
             raise ConfigError(f"no trace named {name} under {self.url(TRACES)}")

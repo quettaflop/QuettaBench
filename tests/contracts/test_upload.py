@@ -1,5 +1,6 @@
 """qbench upload and an s3:// trace root, against a bucket in memory: create-only objects, the SHA256SUMS append."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import pytest
 
 from quettabench import runner, upload
 from quettabench.workloads import traces
+from quettabench.workloads.traces import sidecar_key
 from tests.contracts import helpers
 from tests.contracts.helpers import P4Case
 
@@ -34,6 +36,34 @@ class UploadChallenge(P4Case):
         client = mock.patch("boto3.session.Session.client", return_value=self.s3)
         client.start()
         self.addCleanup(client.stop)
+        self.trace = self.tmp / "sample.jsonl"
+        self.trace.write_bytes(b'{"prompt_token_ids":[301,42],"output_length":2}\n')
+        self.sha = hashlib.sha256(self.trace.read_bytes()).hexdigest()
+        self.trace_args = (
+            "upload",
+            "--trace",
+            str(self.trace),
+            "--name",
+            "sample",
+            "--status",
+            "live",
+            "--root",
+            self.root,
+        )
+
+    def manifest_writes(self):
+        return [(match, none) for key, match, none in self.s3.puts if key == self.sums]
+
+    def check_manifest(self, prefix=b""):
+        current = self.s3.objects[self.sums]
+        self.assertTrue(
+            current.startswith(prefix),
+            "existing checksum lines must survive byte-for-byte",
+        )
+        fields = [line.split() for line in current[len(prefix) :].decode().splitlines()]
+        self.assertEqual(len(fields), 1, fields)
+        self.assertEqual(fields[0][0], self.sha)
+        self.assertEqual(fields[0][1].lstrip("*"), self.trace.name)
 
     def failed_run(self):
         run = self.tmp / "llama__bf16-tp1-vllm0.34.0__sample__c1"
@@ -109,6 +139,194 @@ class UploadChallenge(P4Case):
         self.assertEqual(self.s3.objects[marker], winner)
         self.assertIn((marker, None, "*"), self.s3.puts)
 
+    def test_trace_upload_writes_immutable_payload_hidden_sidecar_and_first_manifest(
+        self,
+    ):
+        self.assertSuccess(*self.trace_args)
+        traces = self.prefix + "traces/"
+        payload = traces + self.trace.name
+        sidecar = traces + ".qbench/" + self.trace.name + ".json"
+        self.assertEqual(self.s3.objects[payload], self.trace.read_bytes())
+        meta = json.loads(self.s3.objects[sidecar])
+        self.assertEqual(
+            (meta["file"], meta["name"], meta["sha256"], meta["bytes"], meta["status"]),
+            (self.trace.name, "sample", self.sha, self.trace.stat().st_size, "live"),
+        )
+        for k in (
+            "format",
+            "endpoint",
+            "prefix_caching_required",
+            "collected",
+            "retired_reason",
+        ):
+            self.assertIn(k, meta)
+        # qbd/sync.py::_sync_workload_files accepts every immediate child of traces/, regardless of suffix.
+        visible = {k[len(traces) :] for k in self.s3.objects if k.startswith(traces) and "/" not in k[len(traces) :]}
+        self.assertEqual(visible, {self.trace.name, "SHA256SUMS"})
+        self.check_manifest()
+        self.assertEqual(self.manifest_writes(), [(None, "*")])
+        self.assertTrue(all(m is None and n == "*" for _, m, n in self.s3.puts))
+
+    def test_append_checks_observed_etag_and_preserves_existing_lines(self):
+        before = b"a" * 64 + b"  old.jsonl\n"
+        self.s3.objects[self.sums] = before
+        self.assertSuccess(*self.trace_args)
+        self.check_manifest(before)
+        self.assertEqual(self.manifest_writes(), [(self.s3.etag(before), None)])
+        self.assertTrue(all(key == self.sums or (match is None and none == "*") for key, match, none in self.s3.puts))
+
+    def test_same_manifest_filename_and_digest_is_noop(self):
+        before = (self.sha + "  " + self.trace.name + "\n").encode()
+        self.s3.objects[self.sums] = before
+        self.assertSuccess(*self.trace_args)
+        self.assertEqual(self.s3.objects[self.sums], before)
+        self.assertEqual(self.manifest_writes(), [])
+
+    def test_manifest_already_claims_filename_for_another_digest(self):
+        before = ("e" * 64 + "  " + self.trace.name + "\n").encode()
+        self.s3.objects[self.sums] = before
+        self.assertRefusal(self.trace_args, self.trace.name)
+        self.assertEqual(self.s3.objects[self.sums], before)
+        self.assertEqual(self.manifest_writes(), [])
+
+    def test_manifest_create_race_rereads_and_merges_winning_line(self):
+        rival = b"a" * 64 + b"  won.jsonl\n"
+
+        def win_create(key):
+            if key == self.sums and key not in self.s3.objects:
+                self.s3.objects[key] = rival
+
+        self.s3.before_put = win_create
+        self.assertSuccess(*self.trace_args)
+        self.check_manifest(rival)
+        self.assertEqual(self.manifest_writes(), [(None, "*"), (self.s3.etag(rival), None)])
+        self.assertGreaterEqual(self.s3.reads.count(self.sums), 1)
+
+    def test_manifest_contention_stops_after_three_writes_and_names_manifest(self):
+        initial = b"a" * 64 + b"  existing.jsonl\n"
+        self.s3.objects[self.sums] = initial
+        versions = []
+
+        def beat_each_put(key):
+            if key == self.sums:
+                versions.append(self.s3.objects[key])
+                self.s3.objects[key] += ("b" * 64 + f"  rival-{len(versions)}.jsonl\n").encode()
+                if len(versions) > 3:
+                    self.fail("more than three SHA256SUMS attempts")
+
+        self.s3.before_put = beat_each_put
+        code, output = self.cli(*self.trace_args)
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("SHA256SUMS", output)
+        self.assertRegex(
+            output.lower(),
+            r"contention|conflict|concurr|rac(e|ing)|chang|attempt|412|precondition|retr(y|ies)",
+        )
+        self.assertEqual(len(versions), 3)
+        self.assertEqual(self.manifest_writes(), [(self.s3.etag(v), None) for v in versions])
+        self.assertNotIn(self.trace.name.encode(), self.s3.objects[self.sums])
+
+    def test_a_file_listed_with_two_digests_is_refused_before_any_write(self):
+        # The later line matches this upload, but the earlier one says the name held other bytes.
+        self.s3.objects[self.sums] = f"{'e' * 64}  {self.trace.name}\n{self.sha}  {self.trace.name}\n".encode()
+        self.assertRefusal(self.trace_args, f"lists {self.trace.name} as {'e' * 64}")
+        self.assertEqual(self.s3.puts, [])
+
+    def test_a_trace_upload_cut_short_is_finished_by_an_explicit_resume(self):
+        def cut(key):
+            if key == self.prefix + "traces/.qbench/sample.jsonl.json":
+                raise EndpointConnectionError(endpoint_url="cut before the sidecar")
+
+        self.s3.before_put = cut
+        self.assertRefusal(self.trace_args, "cut before the sidecar")
+        self.s3.before_put = lambda key: None
+        self.assertRefusal(self.trace_args, "claim")
+        self.assertRefusal((*self.trace_args, "--resume", "--prefix-caching-required"), "claim")
+        output = self.assertSuccess(*self.trace_args, "--resume")
+        self.assertIn(f"keep {self.root}/traces/{self.trace.name}", output)
+        self.assertEqual(self.s3.puts.count((self.prefix + "traces/" + self.trace.name, None, "*")), 1)
+        self.assertIn(self.sha, self.assertSuccess("fetch", "sample", "--root", self.root))
+        # A finished upload is refused by name, as is a trace file there with other bytes.
+        self.assertRefusal(self.trace_args, ".qbench/sample.jsonl.json already there")
+        del self.s3.objects[self.prefix + "traces/.qbench/sample.jsonl.json"]
+        self.s3.objects[self.prefix + "traces/sample.jsonl"] = b'{"prompt_len": 3}\n'
+        self.assertRefusal(self.trace_args, "sample.jsonl already there with other bytes")
+
+    def test_two_uploads_cannot_both_make_one_name_live(self):
+        rival = self.tmp / "another.jsonl"
+        rival.write_bytes(b'{"prompt_len":22}\n')
+        rival_args = ("upload", "--trace", rival, "--name", "sample", "--root", self.root)
+        rival_code = []
+
+        def rival_uploads_meanwhile(key):
+            if key == self.prefix + "traces/.qbench/claims/sample/1" and not rival_code:
+                rival_code.append(None)
+                rival_code.append(self.cli(*rival_args)[0])
+
+        self.s3.before_put = rival_uploads_meanwhile
+        code, output = self.cli(*self.trace_args)
+        self.assertEqual(sorted([code, rival_code[-1]]), [0, 1], output)
+        self.assertIn("claim", output)
+        self.assertNotIn(self.trace.name.encode(), self.s3.objects[self.sums])
+        self.assertIn(
+            hashlib.sha256(rival.read_bytes()).hexdigest(), self.assertSuccess("fetch", "sample", "--root", self.root)
+        )
+        # Once the version holding the name is retired, the next live upload takes the name over.
+        previous = self.prefix + "traces/.qbench/another.jsonl.json"
+        live = json.loads(self.s3.objects[previous])
+        self.s3.objects[previous] = json.dumps(dict(live, status="retired", retired_reason="new collection")).encode()
+        self.s3.before_put = lambda key: None
+        self.assertSuccess(*self.trace_args, "--resume")
+        self.assertIn(self.sha, self.assertSuccess("fetch", "sample", "--root", self.root))
+        self.assertIn(self.prefix + "traces/.qbench/claims/sample/2", self.s3.objects)
+
+    def test_racing_names_cannot_claim_the_same_trace_file(self):
+        rival = ("upload", "--trace", self.trace, "--name", "rival", "--root", self.root)
+        result = []
+
+        def compete(key):
+            if key == self.sums:
+                self.s3.before_put = lambda key: None
+                result.append(self.cli(*rival))
+
+        self.s3.before_put = compete
+        self.assertSuccess(*self.trace_args)
+        self.assertEqual(result[0][0], 1)
+        self.assertIn(".qbench-uploads/traces/sample.jsonl.json", result[0][1])
+        self.assertNotIn(self.prefix + "traces/.qbench/claims/rival/1", self.s3.objects)
+        other = self.trace.with_name("other.jsonl")
+        other.write_bytes(self.trace.read_bytes())
+        self.assertSuccess("upload", "--trace", other, "--name", "rival", "--root", self.root)
+
+    def test_resume_requires_the_file_claim_and_recovers_a_missing_generation(self):
+        file_key = self.prefix + ".qbench-uploads/traces/sample.jsonl.json"
+        generation = self.prefix + "traces/.qbench/claims/sample/1"
+
+        def interrupt(key):
+            if key == generation:
+                raise EndpointConnectionError(endpoint_url="cut before name claim")
+
+        self.s3.before_put = interrupt
+        self.assertRefusal(self.trace_args, "cut before name claim")
+        self.assertEqual(set(self.s3.objects), {file_key})
+        self.assertEqual(self.s3.puts, [(file_key, None, "*"), (generation, None, "*")])
+        self.s3.before_put = lambda key: None
+        self.s3.puts.clear()
+        self.assertRefusal(self.trace_args, "claim")
+        self.assertRefusal((*self.trace_args, "--resume", "--prefix-caching-required"), "claim")
+        self.s3.puts.clear()
+        self.assertSuccess(*self.trace_args, "--resume", "--dry-run")
+        self.assertEqual(self.s3.puts, [])
+        self.assertSuccess(*self.trace_args, "--resume")
+        self.assertEqual(self.s3.objects[generation], self.s3.objects[file_key])
+        self.assertIn(self.sha, self.assertSuccess("fetch", "sample", "--root", self.root))
+
+        # An older name claim alone cannot authorize a resume.
+        self.s3.objects = {generation: self.s3.objects[generation]}
+        self.s3.puts.clear()
+        self.assertRefusal((*self.trace_args, "--resume"), file_key)
+        self.assertEqual(self.s3.puts, [])
+
 
 class S3Root(P4Case):
     """An s3:// trace root resolves and caches a trace as a local one does, through the bucket's listing and reads."""
@@ -173,6 +391,14 @@ class UploadRefusals(P4Case):
             (run / file).write_text(text)
         return run
 
+    def trace_file(self, name, *rows):
+        path = self.tmp / name
+        path.write_text("".join(row if isinstance(row, str) else json.dumps(row) + "\n" for row in rows))
+        return path
+
+    def upload_trace(self, path, *flags):
+        return ("upload", "--trace", path, "--name", "t", *flags, "--root", self.root)
+
     def test_a_run_dir_the_layout_cannot_place_or_that_holds_a_key_is_refused_before_any_write(self):
         self.assertRefusal(("upload", self.run_dir("NVIDIA A100"), "--root", self.root), "none of the catalog's GPU")
         shutil.rmtree(self.tmp / "r")
@@ -186,6 +412,40 @@ class UploadRefusals(P4Case):
         self.assertIn(f"would write s3://bucket/runs/h200/{self.name}/run.json", output)
         self.assertEqual(self.s3.puts, [])
         self.assertRefusal(("upload", self.tmp / "r", "--root", str(self.tmp)), "writes to a bucket")
+
+    def test_a_name_keeps_one_live_version_and_a_retired_upload_goes_under_retired(self):
+        first = self.trace_file("a.jsonl", {"prompt_len": 8, "output_length": 2})
+        self.assertSuccess(*self.upload_trace(first))
+        second = self.trace_file("b.jsonl", {"prompt_len": 9, "output_length": 2})
+        self.assertRefusal(self.upload_trace(second), "t already has a live version, a.jsonl")
+        self.assertSuccess(*self.upload_trace(second, "--status", "retired", "--retired-reason", "a later collection"))
+        sidecar = json.loads(self.s3.objects["traces/.qbench/retired/b.jsonl.json"])
+        self.assertEqual((sidecar["status"], sidecar["retired_reason"]), ("retired", "a later collection"))
+        self.assertEqual(self.s3.objects["traces/retired/b.jsonl"], second.read_bytes())
+        self.assertIn(b"  retired/b.jsonl\n", self.s3.objects["traces/SHA256SUMS"])
+
+    def test_a_traces_format_comes_from_its_first_row_and_every_line_must_be_json(self):
+        turn = {"messages": [], "prompt_tokens": 1, "osl_tokens": 1}
+        agent = self.trace_file("agent.jsonl", {"session_id": "s", "turns": [turn]})
+        output = self.assertSuccess(*self.upload_trace(agent, "--dry-run"))
+        sidecar = json.loads(output.split("traces/.qbench/agent.jsonl.json: ", 1)[1].splitlines()[0])
+        self.assertEqual(
+            (sidecar["format"], sidecar["endpoint"], sidecar["prefix_caching_required"]),
+            ("trajectory", "/v1/chat/completions", True),
+        )
+        self.assertEqual(self.s3.puts, [])
+        self.assertRefusal(self.upload_trace(self.trace_file("x.jsonl", {"text": "hi"})), "not a trajectory")
+        broken = self.trace_file("y.jsonl", {"prompt_len": 8, "output_length": 2}, "{cut\n")
+        self.assertRefusal(self.upload_trace(broken), "y.jsonl:2 is not JSON")
+
+    def test_every_record_is_read_by_its_formats_reader_before_anything_is_written(self):
+        turn = {"messages": [{"role": "user", "content": "hi"}], "prompt_tokens": 5, "osl_tokens": 2}
+        request = {"session_id": "t", "prompt_token_ids": [11], "output_length": 2}
+        mixed = self.trace_file("mix.jsonl", {"session_id": "s", "turns": [turn]}, request)
+        self.assertRefusal(self.upload_trace(mixed), "mix.jsonl:2: not an agent session")
+        empty = self.trace_file("e.jsonl", {"prompt_len": 2}, {})
+        self.assertRefusal(self.upload_trace(empty), "e.jsonl:2: need prompt_token_ids, prompt_len, or input_length")
+        self.assertEqual(self.s3.puts, [])
 
     def test_a_run_is_named_by_its_run_json_so_a_copy_cannot_make_a_second_record(self):
         self.assertSuccess("upload", self.run_dir(name="copy-one"), "--root", self.root)
@@ -297,6 +557,24 @@ class UploadRefusals(P4Case):
         self.assertSuccess(*args, "--resume")
         self.assertTrue(all(none == "*" for _, _, none in self.s3.puts))
 
+    def test_retired_matching_bytes_do_not_release_an_in_progress_live_claim(self):
+        old = self.trace_file("old.jsonl", {"prompt_len": 8})
+        current = self.trace_file("current.jsonl", {"prompt_len": 8})
+        rival = self.trace_file("rival.jsonl", {"prompt_len": 9})
+        self.assertSuccess(*self.upload_trace(old, "--status", "retired", "--retired-reason", "old"))
+        nested = []
+
+        def compete(key):
+            if key.endswith("/current.jsonl") and not nested:
+                nested.append(True)
+                nested.append(self.cli(*self.upload_trace(rival))[0])
+
+        self.s3.before_put = compete
+        self.assertSuccess(*self.upload_trace(current))
+        self.assertEqual(nested, [True, 1])
+        self.assertNotIn(b"rival.jsonl", self.s3.objects["traces/SHA256SUMS"])
+        self.assertSuccess("fetch", "t", "--root", self.root)
+
     def test_sglang_observed_and_configured_data_parallelism_are_in_the_run_name(self):
         for dp, log in [(1, {}), (2, {}), (4, {"data_parallel_size": 4})]:
             run = self.run_dir(name=str(dp))
@@ -376,6 +654,73 @@ class UploadRefusals(P4Case):
             self.assertIn(f"REFUSED {bad}", output)
             self.assertEqual(self.s3.objects[f"runs/h200/{self.name}/run.json"], (good / "run.json").read_bytes())
 
+    def test_competing_successors_write_only_the_claim_winner_at_generation_two(self):
+        old = self.trace_file("old.jsonl", {"prompt_len": 1})
+        ours = self.trace_file("ours.jsonl", {"prompt_len": 2})
+        rival = self.trace_file("rival.jsonl", {"prompt_len": 3})
+        self.assertSuccess(*self.upload_trace(old))
+        old_key = sidecar_key(old.name)
+        old_live = self.s3.objects[old_key]
+        self.s3.objects[old_key] = json.dumps(
+            {**json.loads(old_live), "status": "retired", "retired_reason": "old"}
+        ).encode()
+        nested = []
+        claim = "traces/.qbench/claims/t/2"
+
+        def compete(key):
+            if key == claim and not nested:
+                nested.append(True)
+                nested.append(self.cli(*self.upload_trace(rival))[0])
+
+        self.s3.before_put = compete
+        self.assertRefusal(self.upload_trace(ours), "claim")
+        self.assertEqual(nested, [True, 0])
+        self.assertEqual(self.s3.puts.count((claim, None, "*")), 2)
+        self.assertNotIn(b"ours.jsonl", self.s3.objects["traces/SHA256SUMS"])
+        self.assertNotIn("traces/ours.jsonl", self.s3.objects)
+        self.assertIn(
+            hashlib.sha256(rival.read_bytes()).hexdigest(), self.assertSuccess("fetch", "t", "--root", self.root)
+        )
+
+        # If statuses change independently, the highest still-live generation wins.
+        self.s3.objects[old_key] = old_live
+        self.assertIn(
+            hashlib.sha256(rival.read_bytes()).hexdigest(), self.assertSuccess("fetch", "t", "--root", self.root)
+        )
+        key = sidecar_key(rival.name)
+        self.s3.objects[key] = json.dumps({**json.loads(self.s3.objects[key]), "status": "retired"}).encode()
+        self.assertIn(
+            hashlib.sha256(old.read_bytes()).hexdigest(), self.assertSuccess("fetch", "t", "--root", self.root)
+        )
+
+    def test_a_pending_legacy_claim_cannot_be_skipped_or_resumed_without_its_complete_identity(self):
+        old = self.trace_file("old.jsonl", {"prompt_len": 1})
+        new = self.trace_file("new.jsonl", {"prompt_len": 2})
+        legacy = "traces/.qbench-live/t.json"
+        digest = hashlib.sha256(old.read_bytes()).hexdigest()
+        self.s3.objects[legacy] = json.dumps({"file": old.name, "sha256": digest}).encode()
+        self.assertRefusal(self.upload_trace(new), "legacy")
+        self.assertRefusal(self.upload_trace(old, "--resume"), "legacy")
+        self.assertEqual(self.s3.puts, [])
+        self.s3.objects[sidecar_key(old.name)] = json.dumps(
+            {
+                "name": "t",
+                "file": old.name,
+                "sha256": digest,
+                "bytes": old.stat().st_size,
+                "format": "jsonl",
+                "endpoint": "/v1/completions",
+                "prefix_caching_required": False,
+                "collected": None,
+                "status": "retired",
+                "retired_reason": "new collection",
+            }
+        ).encode()
+        self.s3.objects["traces/" + old.name] = old.read_bytes()
+        self.assertSuccess(*self.upload_trace(new))
+        self.assertIn("traces/.qbench/claims/t/1", self.s3.objects)
+        self.assertIn(legacy, self.s3.objects)
+
     def test_a_prebind_failure_keeps_observed_hardware_and_is_archivable(self):
         out = self.tmp / "attempt"
         cfg = helpers.bench_config("early")
@@ -392,3 +737,10 @@ class UploadRefusals(P4Case):
         saved = json.loads(self.s3.objects[keys[0]])
         self.assertEqual(saved["provenance"]["gpu"], "NVIDIA H200")
         self.assertEqual(saved["run_status"]["status"], "failed")
+
+    def test_a_sidecar_cannot_occupy_a_claim_key(self):
+        doc = helpers.trace_sidecar("t", b"a", fmt="jsonl", file="claims/t/1")
+        with self.assertRaisesRegex(ValueError, "reserved trace claim key"):
+            traces.check_sidecar(doc, sidecar_key(doc["file"]))
+        doc["file"] = "claims"
+        self.assertEqual(traces.check_sidecar(doc, sidecar_key("claims")), doc)

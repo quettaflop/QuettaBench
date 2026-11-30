@@ -9,7 +9,7 @@ The README has the short version. This file is the reference: what each field me
 ## Trace files
 
 - Each turn's prompt is the session's whole context so far, with the `prompt_tokens` and `osl_tokens` the serving engine reported when the session was recorded. A turn without the counts refuses the file; nothing is estimated.
-- A recorded trace runs as a named trace (`workload.trace`): its sidecar under `workload.trace_root` pins its sha256, and the run reads the trace cache's copy, which must hash to that pin. `data/build_trajectories.py` rebuilds the agent files from the recorded runs. A retired trace runs only pinned by its sha256, and a file given as `workload.source` has no sidecar; either run says `summary.trace.comparable: false` with the reason, and `compare` withholds every ratio. A trajectory trace replays every recorded session and turn.
+- A recorded trace runs as a named trace (`workload.trace`): its sidecar under `workload.trace_root` pins its sha256, and the run reads the trace cache's copy, which must hash to that pin. `data/build_trajectories.py` rebuilds the agent files from the recorded runs, and `qbench upload --trace` puts one in the bucket with its sidecar. A retired trace runs only pinned by its sha256, and a file given as `workload.source` has no sidecar; either run says `summary.trace.comparable: false` with the reason, and `compare` withholds every ratio. A trajectory trace replays every recorded session and turn.
 
 ## Agents and sessions
 

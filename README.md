@@ -1,6 +1,6 @@
 # QuettaBench
 
-Measures LLM serving engines on production-shaped workloads, and compares the QuettaServe engine against vLLM per decode step. One command, `qbench`, with five subcommands: `run | profile | compare | xval | export`, and `just provision` for box setup.
+Measures LLM serving engines on production-shaped workloads, and compares the QuettaServe engine against vLLM per decode step. One command, `qbench`, with seven subcommands: `run | profile | compare | xval | export | fetch | upload`, and `just provision` for box setup.
 
 ## Quickstart
 
@@ -210,7 +210,7 @@ llama is verified. deepseek, qwen, qwen3, glm53 and glm53flash are bring-up (`ve
 ## Layout
 
 ```
-quettabench/cli.py        qbench: run | profile | compare | xval | export
+quettabench/cli.py        qbench: run | profile | compare | xval | export | fetch | upload
 quettabench/runner.py     run: load, build the Trace, translate, launch, drive, serve, write
 quettabench/provision.py  box setup, --dry-run plan, MISSING: and stop
 quettabench/config/       schema (with topology rules), loader (yaml + --set + env), env_map
@@ -219,6 +219,7 @@ quettabench/workloads/    traces: live (with the profiles registry), sessions, g
 quettabench/engines/      adapters (vllm, sglang, quettaserve), drivers (with the reference adapter), launcher
 quettabench/compare.py   pairs two runs' cells; serving table; withhold rules; agreement rows
 quettabench/xval.py      one yaml per engine through the runner, then compare's tables
+quettabench/upload.py    qbench upload: run dirs and traces to the bucket, never overwriting
 quettabench/modes/serve.py  the one measurement procedure: replay, sessions, grid cells
 quettabench/metrics/      percentiles, step fit, the results writer
 quettabench/profiling/    sources the profiler attaches with
@@ -249,6 +250,8 @@ The bucket, an `s3://` trace root:
 Run `qbench upload <run dir>...` on the box with bucket credentials. The catalog name comes from run.json and includes model, precision, parallelism (including DP), engine version, workload and concurrency. Failed and partial runs keep their status and an attempt name derived from the run name and full start timestamp. A malformed run is reported by directory and the batch continues.
 
 A normal run upload first creates its manifest claim under `.qbench-uploads/` with `If-None-Match: *`. A competitor that cannot create the claim stops before writing files. The final `run.json` publishes the run. After an interruption use `qbench upload --resume <run dir>`. The claim must match the local inventory, including the SHA256 of run.json. Resume verifies existing objects against that inventory and conditionally creates missing ones. A completed publication or conflicting bytes cause a refusal.
+
+`qbench upload --trace <file> --name <name>` validates the records before publication. A live upload reserves its file at `.qbench-uploads/traces/<file>.json` and then its name at `traces/.qbench/claims/<name>/<n>`. Both use `If-None-Match: *`. The payload and checksum precede the sidecar that makes the version resolvable. Use the same trace arguments with `--resume` after an interruption. The file claim must match. Resume checks an existing name claim or creates the missing generation. Retire an existing version by changing its sidecar status to `retired` and recording the reason. Its payload and claim stay in place. A new live version can then claim the next generation. An initially retired upload with `--status retired` goes under `traces/retired/`. The shared `SHA256SUMS` listing uses conditional appends. `qbench fetch <name[@sha256]>` verifies the bytes and prints the cached path.
 
 ## Known open items
 

@@ -12,7 +12,19 @@ from pathlib import Path
 from quettabench.config import env_map
 from quettabench.config.schema import ConfigError
 from quettabench.workloads.base import sha256_file
-from quettabench.workloads.traces import S3Bucket
+from quettabench.workloads.live import RealTrace
+from quettabench.workloads.sessions import TrajectorySessionTrace
+from quettabench.workloads.traces import (
+    CLAIMS,
+    FORMATS,
+    RETIRED,
+    SUMS,
+    TRACES,
+    TRAJECTORY,
+    S3Bucket,
+    check_sidecar,
+    sidecar_key,
+)
 
 # The catalog's GPU folders under runs/, by the family provenance.gpu names.
 GPU_FOLDERS = (
@@ -26,6 +38,8 @@ GPU_FOLDERS = (
 # kept here rather than under a GPU folder made up for it; the catalog reads runs/ only.
 NO_GPU = "archive/failed-no-gpu"
 PARTIAL_NO_GPU = "archive/partial-no-gpu"
+# Original single-generation claim format, read when a name has no numbered claims.
+LEGACY_LIVE_NAMES = f"{TRACES}/.qbench-live"
 # Claims outside the catalog identify the immutable files of an interrupted publication.
 UPLOAD_CLAIMS = ".qbench-uploads"
 # S3's limit for one PUT, and qbench writes each object in one, so If-None-Match covers it whole.
@@ -35,6 +49,10 @@ SECRETS = re.compile(
     rb"hf_[A-Za-z0-9]{30,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}"
     rb"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
+# Writes to SHA256SUMS that lose a race before the upload gives up; each rereads what the other writer left.
+SUMS_ATTEMPTS = 3
+# A trace row's keys that say which reader replays it: a trajectory is agent sessions, a jsonl row one request.
+FORMAT_KEYS = {TRAJECTORY: ("turns",), "jsonl": ("prompt_token_ids", "prompt_len", "input_length")}
 # run.json's engine.dtype as a run name spells it.
 PRECISION = {"bfloat16": "bf16", "float16": "fp16", "half": "fp16", "float32": "fp32"}
 
@@ -224,9 +242,176 @@ def upload_run(bucket, run, dry, resume) -> None:
                 bucket.create(key, body)
 
 
+def listed_sums(text, file) -> set[str]:
+    """The sha256s a sha256sum listing gives file; a line that is not one is kept in the file but not read here."""
+    out = set()
+    for line in text.splitlines():
+        parts = line.split(maxsplit=1)
+        if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{64}", parts[0]) and parts[1].strip().removeprefix("*") == file:
+            out.add(parts[0])
+    return out
+
+
+def checksum_update(bucket, file, sha256, found):
+    text, etag = found if found else (b"", None)
+    listed = listed_sums(text.decode(), file)
+    if listed - {sha256}:
+        others = ", ".join(sorted(listed - {sha256}))
+        raise ConfigError(f"{bucket.url(SUMS)} lists {file} as {others}, not {sha256}; name the file otherwise")
+    body = (
+        None if listed else text + (b"" if not text or text.endswith(b"\n") else b"\n") + f"{sha256}  {file}\n".encode()
+    )
+    return body, etag
+
+
+def add_checksum(bucket, file, sha256, update, dry) -> None:
+    """Append one checksum over the version read, merging any concurrent additions."""
+    for attempt in range(SUMS_ATTEMPTS):
+        if attempt:
+            update = checksum_update(bucket, file, sha256, bucket.versioned(SUMS))
+        body, etag = update
+        if body is None:
+            print(f"{bucket.url(SUMS)} lists {file} already")
+            return
+        print(f"{'would add' if dry else 'add'} {sha256}  {file} to {bucket.url(SUMS)}")
+        if dry or bucket.replace(SUMS, body, etag):
+            return
+    raise ConfigError(
+        f"{bucket.url(SUMS)} changed under each of {SUMS_ATTEMPTS} attempts to add {file}: another upload is writing "
+        "it; nothing was added, so run this upload again"
+    )
+
+
+def trace_format(path) -> str:
+    """The format a trace file's first row shows; a row no reader takes is refused, as is a line that is not JSON."""
+    first = None
+    with path.open() as f:
+        for number, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                raise ConfigError(f"{path}:{number} is not JSON") from None
+            if first is None:
+                first = row
+    if isinstance(first, dict):
+        for fmt, keys in FORMAT_KEYS.items():
+            if any(k in first for k in keys):
+                return fmt
+    raise ConfigError(
+        f"{path}: its first row is not a trajectory ({', '.join(FORMAT_KEYS[TRAJECTORY])}) or a request "
+        f"({', '.join(FORMAT_KEYS['jsonl'])})"
+    )
+
+
+def check_records(path, fmt) -> None:
+    """Read every record through the reader a run replays the format with, leaving nothing out (no turn window, cap or
+    sample), so a record it would refuse is refused here, by file and line, before anything is written."""
+    try:
+        if fmt == TRAJECTORY:
+            TrajectorySessionTrace(
+                str(path), min_turns=1, max_turns=None, num_sessions=None, max_isl_tokens=None, max_osl_tokens=None
+            )
+        else:
+            RealTrace.from_jsonl(str(path))
+    except ValueError as e:
+        raise ConfigError(str(e)) from None
+
+
+def live_generation(bucket, name, versions, resume) -> tuple[str, bool]:
+    """The generation key and whether a pending claim already owns it."""
+    claims = bucket.generations(name)
+    number = max(claims, default=0)
+    held = claims.get(number)
+    if not held:
+        legacy = bucket.versioned(f"{LEGACY_LIVE_NAMES}/{name}.json")
+        if legacy:
+            try:
+                held = json.loads(legacy[0])
+            except ValueError:
+                held = None
+            if (
+                not isinstance(held, dict)
+                or not isinstance(held.get("file"), str)
+                or not isinstance(held.get("sha256"), str)
+            ):
+                raise ConfigError(f"invalid legacy live claim for {name}")
+    if held:
+        exact = next((s for s in versions if s["file"] == held["file"] and s["sha256"] == held["sha256"]), None)
+        if exact is None or exact["status"] != "retired":
+            if not number:
+                raise ConfigError(f"legacy live claim for {name} has no retired sidecar for its exact file and digest")
+            key = f"{CLAIMS}/{name}/{number}"
+            if not resume:
+                raise ConfigError(f"{bucket.url(key)}: upload claim already exists")
+            return key, True
+    return f"{CLAIMS}/{name}/{number + 1}", False
+
+
+def upload_trace(bucket, path, name, status, reason, collected, prefix_caching, dry, resume) -> None:
+    """Reserve the file, then the live name. Publishing the sidecar makes the trace visible."""
+    fmt = trace_format(path)
+    check_records(path, fmt)
+    refuse_unsafe(path)
+    file = path.name if status == "live" else f"{RETIRED}{path.name}"
+    payload, side = f"{TRACES}/{file}", sidecar_key(file)
+    sidecar = {
+        "name": name,
+        "file": file,
+        "sha256": sha256_file(path),
+        "bytes": path.stat().st_size,
+        "format": fmt,
+        "endpoint": FORMATS[fmt],
+        "prefix_caching_required": fmt == TRAJECTORY or prefix_caching,
+        "collected": collected,
+        "status": status,
+        "retired_reason": reason,
+    }
+    check_sidecar(sidecar, side)
+    if side in bucket.keys(side):
+        raise ConfigError(f"{bucket.url(side)} already there; qbench upload never overwrites")
+    versions = [s for s in bucket.sidecars() if s["name"] == name]
+    live = [s for s in versions if s["status"] == "live"]
+    if status == "live" and live:
+        raise ConfigError(f"{name} already has a live version, {live[0]['file']} ({live[0]['sha256'][:12]})")
+    kept = payload in bucket.keys(payload)
+    if kept and bucket.sha256(payload) != sidecar["sha256"]:
+        raise ConfigError(f"{bucket.url(payload)} already there with other bytes; qbench upload never overwrites")
+    if kept and not resume:
+        raise ConfigError(f"{bucket.url(payload)} already there; use --resume with its original claim")
+    update = checksum_update(bucket, file, sidecar["sha256"], bucket.versioned(SUMS))
+    generation = live_generation(bucket, name, versions, resume) if status == "live" else None
+    claim(bucket, f"{UPLOAD_CLAIMS}/{payload}.json", sidecar, dry, resume)
+    if generation:
+        key, pending = generation
+        claim(bucket, key, sidecar, dry, resume=pending)
+    add_checksum(bucket, file, sidecar["sha256"], update, dry)
+    if kept:
+        print(f"keep {bucket.url(payload)}: an earlier upload of this file wrote these bytes")
+    else:
+        print(f"{'would write' if dry else 'write'} {bucket.url(payload)} ({sidecar['bytes']} bytes)")
+    print(f"{'would write' if dry else 'write'} {bucket.url(side)}: {json.dumps(sidecar)}")
+    if not dry:
+        if not kept:
+            with path.open("rb") as body:
+                bucket.create(payload, body)
+        bucket.create(side, (json.dumps(sidecar, indent=1) + "\n").encode())
+
+
 def parser():
     ap = argparse.ArgumentParser(prog="qbench upload", description=__doc__)
-    ap.add_argument("runs", nargs="+", metavar="RUN_DIR", help="results/<run>/ dirs, failed and partial runs too")
+    ap.add_argument("runs", nargs="*", metavar="RUN_DIR", help="results/<run>/ dirs, failed and partial runs too")
+    ap.add_argument("--trace", metavar="FILE", help="upload this trace file instead, with --name")
+    ap.add_argument("--name", help="the trace's name, what workload.trace resolves: a-z, 0-9, '.', '_' and '-'")
+    ap.add_argument("--status", choices=("live", "retired"), default="live", help="retired goes under traces/retired/")
+    ap.add_argument("--retired-reason", help="why a retired trace was replaced, for its sidecar")
+    ap.add_argument("--collected", metavar="JSON", help="a JSON file of how the trace was collected, for its sidecar")
+    ap.add_argument(
+        "--prefix-caching-required",
+        action="store_true",
+        help="a jsonl trace's replay needs prefix caching on (a trajectory's always does)",
+    )
     ap.add_argument("--root", help="s3://<bucket>[/<prefix>] (default: $QBENCH_TRACE_ROOT)")
     ap.add_argument(
         "--resume", action="store_true", help="finish an interrupted upload whose claim matches these files"
@@ -239,11 +424,32 @@ def main(argv=None) -> int:
     """Exit 1 when a run dir or the trace was refused; the other run dirs still go up."""
     ap = parser()
     args = ap.parse_args(argv)
+    if bool(args.trace) == bool(args.runs):
+        ap.error("name run dirs, or one trace file with --trace FILE --name NAME")
+    if args.trace and not args.name:
+        ap.error("--trace needs --name, the name workload.trace resolves")
+    trace_only = (args.name, args.retired_reason, args.collected, args.prefix_caching_required, args.status != "live")
+    if args.runs and any(trace_only):
+        ap.error("--name, --status, --retired-reason, --collected and --prefix-caching-required describe a --trace")
     root = args.root or env_map.read_env(only=("QBENCH_TRACE_ROOT",)).get("workload.trace_root")
     if not root or not root.startswith("s3://"):
         ap.error("qbench upload writes to a bucket: --root s3://<bucket>[/<prefix>], or QBENCH_TRACE_ROOT")
     try:
         bucket = S3Bucket(root)
+        if args.trace:
+            collected = json.loads(Path(args.collected).read_text()) if args.collected else None
+            upload_trace(
+                bucket,
+                Path(args.trace),
+                args.name,
+                args.status,
+                args.retired_reason,
+                collected,
+                args.prefix_caching_required,
+                args.dry_run,
+                args.resume,
+            )
+            return 0
     except (ConfigError, OSError, ValueError) as e:
         sys.exit(str(e))
     refused = 0
