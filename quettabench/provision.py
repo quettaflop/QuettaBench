@@ -201,15 +201,47 @@ def bench_binary(plan, name, bench, prov, qs):
     return built
 
 
+def git_commit(checkout, ref) -> str | None:
+    done = subprocess.run(
+        ["git", "-C", str(checkout), "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def pin_problem(prov, qs) -> str | None:
+    """Why the QuettaServe checkout at qs cannot be the commit provision pins."""
+    pin = prov["quettaserve_commit"]
+    if prov.get("bench_bin"):
+        return f"a prebuilt bench_bin cannot show it was built at {pin}; build it from {qs}"
+    head = git_commit(qs, "HEAD")
+    if not head or head != git_commit(qs, pin):
+        return f"{qs} is at {head or 'no commit'}, not the pinned {pin}"
+    status = subprocess.run(
+        ["git", "-C", str(qs), "status", "--porcelain"], text=True, capture_output=True, check=False
+    )
+    if status.returncode or status.stdout:
+        return f"{qs} has uncommitted changes, so its bench would not be {pin}"
+    return None
+
+
 def run(plan, name, cfg, py, qs):
     """The vLLM line only when the model yaml has no quettaserve: block."""
     prov, bench = cfg.hardware.provision, cfg.engine.extra.get("quettaserve")
     sglang = cfg.engine.name == "sglang"
-    binary = None
+    binary = revision = None
     if sglang:
         bench = None
         plan.log(f"{name}: sglang run; no QuettaServe bench")
     elif bench:
+        qs = Path(prov.get("quettaserve_dir") or qs)
+        if prov.get("quettaserve_commit") and not plan.dry:
+            if why := pin_problem(prov, qs):
+                plan.need(f"{name}: {why}")
+                return []
+            revision = git_commit(qs, "HEAD")
         binary = bench_binary(plan, name, bench, prov, qs)
         if not prov.get("quettaserve_checkpoint"):
             plan.need(f"{name} engine checkpoint: set {name}:hardware.provision.quettaserve_checkpoint")
@@ -248,6 +280,7 @@ def run(plan, name, cfg, py, qs):
             ("engine.name", "quettaserve"),
             ("engine.model", prov.get("quettaserve_checkpoint")),
             ("engine.extra.bench_bin", binary),
+            ("provenance.engine_sha", revision),
             ("engine.extra.quettaserve_config", prov.get("quettaserve_config")),
         ]
         lines.append(

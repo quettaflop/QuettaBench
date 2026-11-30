@@ -5,6 +5,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from quettabench import provision
@@ -221,6 +222,32 @@ class DockerCheck(unittest.TestCase):
         self.assertEqual([c for c in calls if c[0] == "docker"], [])
         lines, _ = self.provision("llama-tp1", "--backend", "docker", "--dry-run")
         self.assertIn("[provision] MISSING: llama-tp1: hardware.launcher=docker needs engine.image", lines)
+
+
+class QuettaServePin(unittest.TestCase):
+    def cfg(self, **prov):
+        return SimpleNamespace(
+            hardware=SimpleNamespace(provision={"quettaserve_commit": "requested", **prov}),
+            engine=SimpleNamespace(name="quettaserve", extra={"quettaserve": {"family": "dense"}}),
+        )
+
+    def test_a_checkout_at_another_commit_stops_before_the_build(self):
+        with (
+            mock.patch.object(provision, "git_commit", side_effect=["other", "requested"]),
+            mock.patch.object(provision, "bench_binary") as build,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            plan = provision.Plan(dry=False)
+            self.assertEqual(provision.run(plan, "test", self.cfg(), "python", Path("checkout")), [])
+        self.assertEqual(plan.missing, 1)
+        build.assert_not_called()
+
+    def test_a_prebuilt_bench_cannot_stand_for_a_pin(self):
+        with mock.patch.object(provision, "bench_binary") as build, contextlib.redirect_stderr(io.StringIO()):
+            plan = provision.Plan(dry=False)
+            self.assertEqual(provision.run(plan, "test", self.cfg(bench_bin="/b"), "python", Path("checkout")), [])
+        self.assertEqual(plan.missing, 1)
+        build.assert_not_called()
 
 
 if __name__ == "__main__":
