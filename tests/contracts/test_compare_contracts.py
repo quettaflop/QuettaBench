@@ -955,6 +955,17 @@ class Band(unittest.TestCase):
         short = [logit_row(0, [5, 6], [0, 0], [-0.1, -0.2])]
         self.assertEqual(compare.band_counts(self.ONE_FLIP, REF, [short])["verdict"], "WITHHELD")
 
+    def test_flips_in_another_cell_cannot_cover_a_regression(self):
+        def grid(first, second):
+            return [
+                {**logit_row(i, ids, [0.0, 0.0], [-0.7, -0.7]), "cell": {"ctx": 3, "bs": bs, "tp": 1}}
+                for i, (bs, ids) in enumerate(((1, first), (2, second), (2, [0, 0])))
+            ]
+
+        row = compare.band_counts(grid([1, 1], [0, 0]), grid([0, 0], [0, 0]), [grid([0, 0], [1, 1])])
+        self.assertEqual((row["flips"], row["floor"], row["verdict"]), (2, 2, "FAIL"))
+        self.assertIn("BAND cell=3x1 flips=2 floor=0", compare.render_agreement([row]))
+
     def test_rows_without_run_records_are_withheld(self):
         runs = [compare.ScoredRun(name, {}, rows) for name, rows in (("ours", self.ONE_FLIP), ("anchor", REF))]
         self.assertEqual(compare.band(*runs, [compare.ScoredRun("floor", {}, REF)])["verdict"], "WITHHELD")
@@ -1143,6 +1154,13 @@ class FidelityCoverage(unittest.TestCase):
         self.assertEqual(band["floor_flips"], [1, 0])
         self.assertEqual([f["path"] for f in band["floor_runs"]], [floor1, floor2])
         self.assertTrue(all(f["finished"] == "2026-11-29T00:00:00+00:00" for f in band["floor_runs"]))
+
+    def test_with_a_floor_band_sets_the_exit_code(self):
+        ours, floor, anchor = self.run_dir("ours"), self.run_dir("floor", engine="reference"), self.anchor()
+        for run in (ours, floor):
+            self.edit_rows(run, lambda rows: rows[0]["logits"]["argmax"].__setitem__(0, 2))
+        self.assertEqual(self.verdicts([ours, anchor], 1), ["FAIL"])
+        self.assertEqual(self.verdicts([ours, anchor, "--floor", floor], 0), ["FAIL", "PASS"])
 
 
 NOW = calendar.timegm(time.strptime("2026-09-21T14:13:20Z", "%Y-%m-%dT%H:%M:%SZ")) + 2.5 * 86400
@@ -1508,19 +1526,23 @@ class Subcommand(unittest.TestCase):
         self.assertIn("QUANT MISMATCH engine=nvfp4 vllm=float16; ratios withheld", text)
 
     def test_fidelity_or_band_fail_exits_1_after_the_json(self):
-        for kind in ("logit_summary", "band"):
+        # BAND decides with --floor, FIDELITY without.
+        for target, verdict, floor in (
+            ("compare_runs", [{"kind": "logit_summary", "verdict": "FAIL"}], False),
+            ("band", {"kind": "band", "verdict": "FAIL"}, True),
+        ):
             with (
-                self.subTest(kind),
+                self.subTest(target),
                 tempfile.TemporaryDirectory() as td,
                 mock.patch.object(compare, "read_side"),
                 mock.patch.object(compare, "read_rows"),
                 mock.patch.object(compare, "render", return_value=""),
                 mock.patch.object(compare, "pair", return_value=mock.Mock(rows=[], agreement=[])),
                 mock.patch.object(compare, "report_json", return_value={}),
-                mock.patch.object(compare, "compare_runs", return_value=[{"kind": kind, "verdict": "FAIL"}]),
+                mock.patch.object(compare, target, return_value=verdict),
             ):
                 with self.assertRaises(SystemExit) as e:
-                    run([td, td, "--json", Path(td) / "r.json"])
+                    run([td, td, *(["--floor", td] if floor else []), "--json", Path(td) / "r.json"])
                 self.assertEqual(e.exception.code, 1)
                 self.assertTrue((Path(td) / "r.json").is_file())
 

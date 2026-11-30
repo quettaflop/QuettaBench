@@ -612,14 +612,6 @@ def logit(ours_rows, theirs_rows):
     return rows
 
 
-def flips(rows, anchor_rows):
-    """(positions, argmax flips) against anchor_rows."""
-    summary = logit(rows, anchor_rows)
-    if not summary or summary[-1]["kind"] != "logit_summary":
-        return 0, 0
-    return summary[-1]["positions"], summary[-1]["positions"] - summary[-1]["argmax_agree"]
-
-
 # A checkpoint a logits run can be held to: a local checkpoint's sha256 or a Hugging Face commit.
 VERIFIED_CHECKPOINT = re.compile(r"sha256:[0-9a-f]{64}|hub:[^@]+@[0-9a-f]{40}")
 SCORE_DTYPES = {"float32": "fp32", "float": "fp32", "bfloat16": "bf16", "float16": "fp16", "half": "fp16"}
@@ -798,20 +790,52 @@ def floor_blocker(candidate, anchor, floors) -> str | None:
     return None
 
 
-def band_counts(ours_rows, anchor_rows, floor_runs) -> dict:
-    """Ours' flips at most the worst floor run's; withheld if positions differ."""
-    positions, ours = flips(ours_rows, anchor_rows)
-    floors = [flips(rows, anchor_rows) for rows in floor_runs]
-    if not positions or not floors or any(p != positions for p, _ in floors):
-        return withheld_row("BAND", "the scored positions do not line up with the anchor")
-    worst = max(f for _, f in floors)
+def cell_flips(rows, anchor) -> dict | None:
+    """Per grid cell (positions, argmax flips) against the indexed anchor; None unless the scored positions match."""
+    ours = returned(rows, "logits")
+    if not ours or ours.keys() != anchor.keys():
+        return None
+    counts: dict[str, tuple[int, int]] = {}
+    for key, ref in anchor.items():
+        pred, target = ours[key]["argmax"], ref["argmax"]
+        if not target or len(pred) != len(target):
+            return None
+        cell = key.partition(" #")[0] if " #" in key else "ungrouped"
+        positions, flips = counts.get(cell, (0, 0))
+        counts[cell] = (positions + len(target), flips + sum(p != t for p, t in zip(pred, target)))
+    return counts
+
+
+def band_counts(rows, anchor_rows, floor_runs) -> dict:
+    """PASS when rows flip the anchor's argmax no more than the worst floor run, over the grid and in every cell: a
+    pooled count alone lets one cell's regression hide behind another cell's floor noise."""
+    anchor = returned(anchor_rows, "logits")
+    ours = cell_flips(rows, anchor)
+    if not ours:
+        return withheld_row("BAND", "the candidate's scored positions do not line up with the anchor's")
+    floors = []
+    for floor_rows in floor_runs:
+        counts = cell_flips(floor_rows, anchor)
+        if counts is None:
+            return withheld_row("BAND", "a floor's scored positions do not line up with the anchor's")
+        floors.append(counts)
+    if not floors:
+        return withheld_row("BAND", "no floor run")
+    totals = [sum(n for _, n in f.values()) for f in floors]
+    cells = [
+        {"cell": cell, "positions": positions, "flips": n, "floor": max(f[cell][1] for f in floors)}
+        for cell, (positions, n) in ours.items()
+    ]
+    flips = sum(c["flips"] for c in cells)
+    passed = flips <= max(totals) and all(c["flips"] <= c["floor"] for c in cells)
     return {
         "kind": "band",
-        "positions": positions,
-        "flips": ours,
-        "floor_flips": [f for _, f in floors],
-        "floor": worst,
-        "verdict": "PASS" if ours <= worst else "FAIL",
+        "positions": sum(c["positions"] for c in cells),
+        "flips": flips,
+        "floor_flips": totals,
+        "floor": max(totals),
+        "cells": cells,
+        "verdict": "PASS" if passed else "FAIL",
     }
 
 
@@ -864,6 +888,11 @@ def render_agreement(rows):
                 )
             lines.append(f"FIDELITY verdict={r['verdict']} hard_disagreements={r['hard_disagreements']}")
         elif kind == "band":
+            lines += [
+                f"BAND cell={c['cell']} flips={c['flips']} floor={c['floor']}"
+                for c in r["cells"]
+                if c["flips"] > c["floor"]
+            ]
             lines.append(
                 f"BAND verdict={r['verdict']} flips={r['flips']} floor={r['floor']} "
                 f"floor_flips={','.join(map(str, r['floor_flips']))} "
@@ -1597,5 +1626,7 @@ def main(argv=None):
     out.write_text(json.dumps(doc, indent=2) + "\n")
     if not report.rows and not report.agreement and not serving:
         sys.exit("no overlapping (ctx, bs, tp) points")
-    if any(v in ("FAIL", "WITHHELD") for check in ("FIDELITY", "BAND") for v in verdicts(report.agreement, check)):
+    # A layer-cut candidate fails FIDELITY by design (bf16 router flips); its floor is the gate.
+    gate = "BAND" if args.floor else "FIDELITY"
+    if any(v in ("FAIL", "WITHHELD") for v in verdicts(report.agreement, gate)):
         sys.exit(1)
