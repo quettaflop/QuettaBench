@@ -427,6 +427,11 @@ class LoaderRules(unittest.TestCase):
             with self.subTest(item), self.assertRaisesRegex(ConfigError, message):
                 self.one({}, [item])
 
+    def test_a_server_cap_below_the_agents_is_refused(self):
+        with self.assertRaisesRegex(ConfigError, "max_running=4 is below mode.concurrency=8"):
+            self.one({}, ["mode.grid=null", "engine.max_running=4", "mode.concurrency=8"])
+        self.one({}, ["mode.grid=null", "engine.max_running=8", "mode.concurrency=8"])
+
     def test_one_engine_flag_is_set_inside_its_extra_block(self):
         run = {"engine": {"extra": {"vllm": {"language_model_only": True, "max_num_seqs": 8}}}}
         cfg = self.one(run, ["engine.extra.vllm.max_num_seqs=64", "engine.extra.vllm.served_model_name=m"])

@@ -407,6 +407,18 @@ def _validate(values, origins, allow_unverified, where):
             f"{where}: arrival {values['workload.arrival']!r} is open-loop "
             "offered load; set mode.load=open or arrival=steady"
         )
+    running = values["engine.max_running"]
+    if (
+        running is not None
+        and values["mode.grid"] is None
+        and values["mode.load"] == "closed"
+        and values["engine.serving_style"] == "aggregated"
+        and running < values["mode.concurrency"]
+    ):
+        raise ConfigError(
+            f"{where}: engine.max_running={running} is below mode.concurrency={values['mode.concurrency']}: the "
+            "server would queue the rest and the run would time the queue; raise max_running or lower concurrency"
+        )
     if values["mode.goodput_sweep"] and (
         values["mode.load"] != "open" or not (values["mode.sla_ttft_ms"] or values["mode.sla_tpot_ms"])
     ):
