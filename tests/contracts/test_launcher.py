@@ -677,15 +677,20 @@ class Backends(unittest.TestCase):
         return start.call_args.args[0]
 
     def test_the_server_gets_its_backends_devices(self):
-        for backend, launch in (("rocm", "local"), ("tpu", "docker"), ("neuron", "local")):
+        # The yaml's image is the container's; a local server takes none.
+        for backend, sets in (
+            ("rocm", ["hardware.launcher=local", "engine.image=null"]),
+            ("tpu", ["hardware.launcher=docker"]),
+            ("neuron", ["hardware.launcher=local", "engine.image=null"]),
+        ):
             with self.subTest(backend=backend):
-                spec = self.child_spec(backend, f"hardware.launcher={launch}", "hardware.server_env=inherit")
+                spec = self.child_spec(backend, *sets, "hardware.server_env=inherit")
                 want, unset = launcher.visible_env(backend, "0,1")
                 self.assertEqual({k: spec.env[k] for k in want}, want)
                 self.assertEqual(set(unset) <= set(spec.env_drop), True)
         # Controlled, a name to unset is simply not in the empty environment, even when the shell has it.
         with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "7"}):
-            spec = self.child_spec("neuron", "hardware.launcher=local")
+            spec = self.child_spec("neuron", "hardware.launcher=local", "engine.image=null")
         want, unset = launcher.visible_env("neuron", "0,1")
         self.assertTrue(spec.env_clear)
         self.assertEqual({k: spec.env[k] for k in want}, want)

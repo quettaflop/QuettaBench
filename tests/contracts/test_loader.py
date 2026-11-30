@@ -114,6 +114,15 @@ class LoaderRules(unittest.TestCase):
             with self.subTest(sets=sets), self.assertRaisesRegex(ConfigError, refusal):
                 self.one(overrides=sets)
 
+    def test_an_image_is_refused_unless_the_server_runs_in_docker(self):
+        image = "engine.image=lmsysorg/sglang:v0.5.23"
+        self.assertEqual(
+            self.one(overrides=[image, "hardware.launcher=docker"]).engine.image, "lmsysorg/sglang:v0.5.23"
+        )
+        for launcher in ("local", "attach"):
+            with self.subTest(launcher), self.assertRaisesRegex(ConfigError, "engine.image runs only under"):
+                self.one(overrides=[image, f"hardware.launcher={launcher}"])
+
     def test_link_profile_picks_the_hardware_yaml(self):
         cfg = self.one(env={"QBENCH_LINK_PROFILE": "nvlink"})
         self.assertEqual(cfg.hardware.collective, {"NCCL_ALGO": ""})

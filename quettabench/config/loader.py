@@ -332,6 +332,11 @@ def _validate(values, origins, allow_unverified, where):
         raise ConfigError(f"{where}: engine.graph_max_batch sizes CUDA graphs, which engine.cudagraph=false turns off")
     if backend in OTHER_ACCELERATORS and values["engine.instrumentation"] == "nsys":
         raise ConfigError(f"{where}: nsys traces CUDA; hardware.backend={backend} has none")
+    if values["engine.image"] is not None and values["hardware.launcher"] != "docker":
+        raise ConfigError(
+            f"{where}: engine.image runs only under hardware.launcher=docker; a {values['hardware.launcher']} server "
+            "would not use it"
+        )
     _nsys_window(values, where)
     if values["engine.name"] == "quettaserve" and backend in OTHER_ACCELERATORS:
         raise ConfigError(f"{where}: engine.name=quettaserve runs on CUDA only; hardware.backend={backend}")
