@@ -624,6 +624,21 @@ def test_vllm_allreduce_records_each_point_as_it_is_timed_so_a_crash_keeps_them(
     assert rows[1].value == {"vllm_us": 3.0, "nccl_us": 4.0}
 
 
+def test_moe_records_each_point_as_it_is_timed_so_a_crash_keeps_them():
+    moe = import_without_torch("moe")
+    argv = ["--gpu-label", "H100", "--geometries", "qwen3-30b-a3b", "--tp", "1", "--tokens", "1,2,4"]
+    with (
+        recorded_rows(moe) as rows,
+        mock.patch.object(moe, "torch", mock.MagicMock()),
+        mock.patch.object(moe, "_fused_experts", return_value=(mock.Mock(), mock.MagicMock())),
+        mock.patch.object(moe, "_time", side_effect=[5.0, 6.0, KeyboardInterrupt]),
+        mock.patch.object(moe._timing, "device_name", return_value="H100"),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        moe.main([*argv, "--skip-routing", "--max-mem-gb", "1000"])
+    assert [(r.key["tokens"], r.value["latency_us"]) for r in rows] == [(1, 5.0), (2, 6.0)]
+
+
 def test_moe_rotates_routings():
     moe = import_without_torch("moe")
     seen = []

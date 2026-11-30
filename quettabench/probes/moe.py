@@ -102,12 +102,13 @@ def _fp8_quant_config(e, inter, hidden, dev):
 
 
 def sweep_expert_kernel(name, e, k, inter, hidden, tokens_axis, dev, max_mem_gb):
+    """Yields each token point's row as it is timed, so the caller records it before the next point runs."""
     fused_experts, fused_topk = _fused_experts()
     w_bytes = 1 if _FP8 else DT_BYTES
     w_gb = (e * 2 * inter * hidden + e * hidden * inter) * w_bytes / 1e9
     if w_gb > max_mem_gb:
         print(f"  skip {name} E={e} inter={inter}: weights {w_gb:.1f} GB > {max_mem_gb}", flush=True)
-        return []
+        return
     w1 = torch.randn(e, 2 * inter, hidden, device=dev, dtype=DT) * 0.02
     w2 = torch.randn(e, hidden, inter, device=dev, dtype=DT) * 0.02
     qc = None
@@ -115,7 +116,6 @@ def sweep_expert_kernel(name, e, k, inter, hidden, tokens_axis, dev, max_mem_gb)
         w1 = w1.to(torch.float8_e4m3fn)
         w2 = w2.to(torch.float8_e4m3fn)
         qc = _fp8_quant_config(e, inter, hidden, dev)
-    rows = []
     for m in tokens_axis:
         try:
             x = torch.randn(m, hidden, device=dev, dtype=DT)
@@ -157,21 +157,18 @@ def sweep_expert_kernel(name, e, k, inter, hidden, tokens_axis, dev, max_mem_gb)
         except Exception as ex:  # noqa: BLE001
             print(f"  skip {name} tokens={m}: {type(ex).__name__}: {ex}", flush=True)
             continue
-        rows.append(
-            {
-                "tokens": m,
-                "n_experts": e,
-                "top_k": k,
-                "intermediate": inter,
-                "hidden": hidden,
-                "dtype_bytes": (1 if _FP8 else DT_BYTES),
-                "latency_us": round(us, 3),
-            }
-        )
         print(f"  {name:16s} E={e:4d} k={k} inter={inter:6d} h={hidden:5d} tok={m:5d}: {us:9.2f} us", flush=True)
+        yield {
+            "tokens": m,
+            "n_experts": e,
+            "top_k": k,
+            "intermediate": inter,
+            "hidden": hidden,
+            "dtype_bytes": (1 if _FP8 else DT_BYTES),
+            "latency_us": round(us, 3),
+        }
     del w1, w2
     _timing.empty_cache()
-    return rows
 
 
 def fit_affine(points) -> tuple[float, float] | None:
@@ -484,14 +481,14 @@ def main(argv=None) -> None:
         flush=True,
     )
 
-    rows = []
+    sweeps = []
     seen: set[tuple[int, int, int, int]] = set()
     for spec in (a.geometry_spec or "").split(","):
         if not spec.strip():
             continue
         e, k, inter, hidden = (int(x) for x in spec.strip().split(":"))
         seen.add((e, k, inter, hidden))
-        rows += sweep_expert_kernel(f"ep/{spec.strip()}", e, k, inter, hidden, tokens_axis, dev, a.max_mem_gb)
+        sweeps.append((f"ep/{spec.strip()}", e, k, inter, hidden))
     for key in ("" if a.geometry_spec else a.geometries).split(","):
         key = key.strip()
         if not key:
@@ -504,22 +501,25 @@ def main(argv=None) -> None:
             if (e, k, shard, hidden) in seen:  # tp shards can collide across models
                 continue
             seen.add((e, k, shard, hidden))
-            rows += sweep_expert_kernel(f"{key}/tp{tp}", e, k, shard, hidden, tokens_axis, dev, a.max_mem_gb)
+            sweeps.append((f"{key}/tp{tp}", e, k, shard, hidden))
 
     # The eager grid overprices graphed decode (2.3x measured); use --graph for decode.
     timing = "graph_replay" if _GRAPH else "eager"
     table = f"moe/{a.gpu_label}{'' if a.dtype == 'bf16' else '_' + a.dtype}.csv"
-    for r in rows:
-        emit(
-            ProbeRow(
-                "moe",
-                table,
-                {c: r[c] for c in KEY},
-                {"dtype_bytes": r["dtype_bytes"], "latency_us": r["latency_us"]},
-                timing,
+    rows = 0
+    for sweep in sweeps:
+        for r in sweep_expert_kernel(*sweep, tokens_axis, dev, a.max_mem_gb):
+            emit(
+                ProbeRow(
+                    "moe",
+                    table,
+                    {c: r[c] for c in KEY},
+                    {"dtype_bytes": r["dtype_bytes"], "latency_us": r["latency_us"]},
+                    timing,
+                )
             )
-        )
-    print(f"[moe] {len(rows)} rows of {table}{', --append' if a.append else ''}", flush=True)
+            rows += 1
+    print(f"[moe] {rows} rows of {table}{', --append' if a.append else ''}", flush=True)
 
     if not a.skip_routing and a.dtype == "bf16":
         # Routing moves indices and bf16 hidden states either way: an fp8 run must not rewrite the fit.
