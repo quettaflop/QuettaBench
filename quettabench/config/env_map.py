@@ -97,6 +97,8 @@ def read_env(env=None, only=None):
 # and caches. A launched server sees these besides its LaunchSpec.env.
 SERVER_ENV_PREFIXES = (
     "VLLM_",
+    "SGLANG_",
+    "SGL_",
     "NCCL_",
     "CUDA_",
     "PYTORCH_",
@@ -116,6 +118,8 @@ CONTROLLED_ENV_PREFIXES = (
     "NVSHMEM_",
     "UCX_",
     "VLLM_",
+    "SGLANG_",
+    "SGL_",
     "HF_",
     "TRANSFORMERS_",
     "TORCH",

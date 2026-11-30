@@ -16,6 +16,7 @@ import yaml
 
 from quettabench.config import env_map
 from quettabench.config.schema import MATCHED, config_diff, serving_style_compatible
+from quettabench.engines.launcher import LAUNCH_TOKEN
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIGS = REPO / "configs"
@@ -295,7 +296,8 @@ def not_comparable(run) -> str | None:
 
 # Environment names that change what a server computes or how fast: the launch's own and the libraries under it.
 SERVER_ENV = (*env_map.SERVER_ENV_PREFIXES, "NVSHMEM_", "UCX_", "TRITON_", "FLASHINFER_", "PYTHONPATH", "LD_PRELOAD")
-# What observe.log_settings reads from a startup log.
+# What observe.log_settings reads from a startup log, but kv_pool_fit: the blocks vLLM measures its memory holds move
+# between launches of one server.
 SERVER_LOG_KEYS = (
     "tensor_parallel_size",
     "pipeline_parallel_size",
@@ -309,15 +311,24 @@ SERVER_LOG_KEYS = (
     "max_concurrency",
     "max_running",
     "prefill_chunk_tokens",
+    "graph_max_batch",
+    "page_size",
 )
+# SERVER_LOG_KEYS an engine's startup log can leave out, so two read logs that both lack one show no difference
+# there. Both engines log the KV pool at every start, so a read log without it was misread and is not covered here.
+UNLOGGED_SETTINGS = {
+    "vllm": ("expert_parallel", "max_running", "cudagraph_capture_sizes", "graph_max_batch", "page_size"),
+    "sglang": ("max_concurrency", "graph_max_batch", "cudagraph_capture_sizes"),
+}
 
 
 def server_facts(run) -> dict:
-    """The server facts server_parity compares; --port is dropped so runs on different ports still match."""
+    """The server facts server_parity compares; --port and each launch's own token are dropped, so two launches of one
+    server still match."""
     prov = run.get("provenance") or {}
     seen = prov.get("server_observed") or {}
     proc, log = seen.get("process") or {}, seen.get("log") or {}
-    argv = list(proc.get("argv") or [])
+    argv = ["<launch token>" if LAUNCH_TOKEN.fullmatch(a) else a for a in proc.get("argv") or []]
     if "--port" in argv:
         del argv[argv.index("--port") : argv.index("--port") + 2]
     env = proc.get("env")
@@ -332,16 +343,23 @@ def server_facts(run) -> dict:
 
 
 def server_parity(a, b) -> list[str]:
-    """Name each server difference that blocks ranking two runs; a fact one run did not observe counts as a difference."""
+    """Name each server difference that blocks ranking two runs; a fact one run did not observe counts as a difference,
+    and so does one neither did, but for a setting both startup logs were read for and both runs' engines can leave
+    out (UNLOGGED_SETTINGS)."""
     unseen = [
         side for side, run in (("ours", a), ("theirs", b)) if not (run.get("provenance") or {}).get("server_observed")
     ]
     if unseen:
         return [f"server not observed in {' and '.join(unseen)} (a run made before server_observed)"]
     fa, fb = server_facts(a), server_facts(b)
+    logs_read = all("why" not in (run["provenance"]["server_observed"].get("log") or {"why": ""}) for run in (a, b))
+    engines = [((run.get("config") or {}).get("engine") or {}).get("name") or "" for run in (a, b)]
+    unlogged = set(UNLOGGED_SETTINGS.get(engines[0], ())) & set(UNLOGGED_SETTINGS.get(engines[1], ()))
     out = []
     for key in sorted(set(fa) | set(fb)):
         x, y = fa.get(key), fb.get(key)
+        if x is None and y is None and logs_read and key in unlogged:
+            continue  # neither engine's log prints it
         if x is None or y is None:
             out.append(f"{key}: not observed in {'both runs' if x is None and y is None else 'one run'}")
         elif x != y:

@@ -30,6 +30,7 @@ from quettabench.metrics.summary import TPOT_RULE
 from quettabench.workloads.base import synth_ids
 from quettabench.workloads.live import RealTrace
 from tests.contracts.helpers import bench_config, bench_run_dir, grid_run_dir
+from tests.contracts.test_launcher import SGLANG_LOG, VLLM_034_LOG
 from tests.golden._harness import FIXTURES, grid_argv, run_grid_cli
 
 REPO = Path(__file__).resolve().parents[2]
@@ -1030,12 +1031,23 @@ class NotComparableGate(unittest.TestCase):
         )
 
 
-def observed_run(port=8000, version="0.31.0", env=None, kv=1234567, spec="None", weights="dba1be0"):
-    log = dict.fromkeys(compare.SERVER_LOG_KEYS, 1)
-    log.update(kv_cache_tokens=[kv], speculative_config=spec, cudagraph_capture_sizes=[1, 8])
+def startup_log(text, adapter="vllm"):
+    """observe.log_settings' record of a startup log, as a launched server's run.json holds it."""
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "server.log"
+        path.write_text(text)
+        return observe.log_settings(path, adapter)
+
+
+def observed_run(port=8000, version="0.34.0", env=None, kv=819200, spec="None", weights="dba1be0"):
+    log = {**startup_log(VLLM_034_LOG), "kv_cache_tokens": [kv], "speculative_config": spec}
     process = {"argv": ["vllm", "serve", "m", "--port", str(port), "--tp", "8"], "env": env or {"VLLM_X": "1"}}
     seen = {"version": version, "models": ["m"], "process": process, "log": log}
-    return {"provenance": {"server_observed": seen, "weights_revision": weights}, "summary": {}}
+    return {
+        "config": {"engine": {"name": "vllm"}},
+        "provenance": {"server_observed": seen, "weights_revision": weights},
+        "summary": {},
+    }
 
 
 MIX = {
@@ -1076,23 +1088,75 @@ class WorkloadMixGate(unittest.TestCase):
 
 
 class ServerParity(unittest.TestCase):
+    def test_two_launches_of_one_server_pass_whatever_their_launch_token(self):
+        a, b = observed_run(), observed_run()
+        for run, token in ((a, "qbench-668107162b5ac704"), (b, "qbench-391048b418058c4f")):
+            run["provenance"]["server_observed"]["process"]["argv"] += ["--served-model-name", "m", token]
+        self.assertEqual(compare.server_parity(a, b), [])
+
     def test_two_runs_on_one_server_config_pass_whatever_their_port_and_shell(self):
         a = observed_run(port=8000, env={"VLLM_X": "1", "PWD": "/a", "SSH_TTY": "/dev/pts/1"})
         b = observed_run(port=8001, env={"VLLM_X": "1", "PWD": "/b"})
         self.assertEqual(compare.server_parity(a, b), [])
 
+    def test_two_launches_of_a_matched_server_pass_though_the_memory_it_measures_moves(self):
+        a, b = observed_run(), observed_run()
+        b["provenance"]["server_observed"]["log"]["kv_pool_fit"] = {"pinned": 12800, "measured": 13093}
+        self.assertEqual(compare.server_parity(a, b), [])
+
+    def test_sglang_process_env_differences_withhold_same_engine_ratios(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = (compare.ServeRun.read(serving_run(td, name, "sglang")) for name in ("a", "b"))
+            for run, env in (
+                (a, {"SGLANG_ENABLE_TORCH_COMPILE": "0", "SGL_KERNEL_ENABLE_FP8": "1"}),
+                (b, {"SGLANG_ENABLE_TORCH_COMPILE": "1"}),
+            ):
+                run.provenance["server_observed"]["process"]["env"] = env
+                run.provenance["server_observed"]["log"] = startup_log(SGLANG_LOG, "sglang")
+            table = compare.ServingComparison.of([a, b])
+        self.assertEqual(
+            table.withheld["b"],
+            [
+                "server env SGLANG_ENABLE_TORCH_COMPILE: '0' vs '1'",
+                "server env SGL_KERNEL_ENABLE_FP8: not observed in one run",
+            ],
+        )
+        self.assertTrue(all(r["vs_first"] == [None] for r in table.rows))
+
+    def test_a_setting_neither_startup_log_states_is_no_difference(self):
+        # vLLM 0.34 prints no expert-parallel switch and SGLang no maximum concurrency.
+        a, b = observed_run(), observed_run()
+        self.assertIsNone(a["provenance"]["server_observed"]["log"]["expert_parallel"])
+        sglang = [observed_run(), observed_run()]
+        for run in sglang:
+            run["config"]["engine"]["name"] = "sglang"
+            run["provenance"]["server_observed"]["log"] = startup_log(SGLANG_LOG, "sglang")
+        self.assertEqual((compare.server_parity(a, b), compare.server_parity(*sglang)), ([], []))
+        b["provenance"]["server_observed"]["log"]["expert_parallel"] = False
+        self.assertEqual(compare.server_parity(a, b), ["expert_parallel: not observed in one run"])
+        # Both engines print their KV pool at every start, so two read logs without it were misread.
+        for run in (a, *sglang):
+            run["provenance"]["server_observed"]["log"]["kv_cache_tokens"] = None
+        b["provenance"]["server_observed"]["log"].update(kv_cache_tokens=None, expert_parallel=None)
+        self.assertEqual(compare.server_parity(a, b), ["kv_cache_tokens: not observed in both runs"])
+        self.assertEqual(compare.server_parity(*sglang), ["kv_cache_tokens: not observed in both runs"])
+        # Logs not read at all leave every setting unknown, which still counts.
+        for run in (a, b):
+            run["provenance"]["server_observed"]["log"] = {"why": "no server log: qbench did not start the server"}
+        self.assertIn("expert_parallel: not observed in both runs", compare.server_parity(a, b))
+
     def test_every_difference_is_named(self):
         a = observed_run()
-        b = observed_run(version="0.31.1", env={"VLLM_X": "2"}, kv=1000, spec="SpeculativeConfig(method='dspark')")
+        b = observed_run(version="0.34.1", env={"VLLM_X": "2"}, kv=1000, spec="SpeculativeConfig(method='dspark')")
         b["provenance"]["server_observed"]["log"]["tensor_parallel_size"] = None
         self.assertEqual(
             compare.server_parity(a, b),
             [
                 "env VLLM_X: '1' vs '2'",
-                "kv_cache_tokens: [1234567] vs [1000]",
+                "kv_cache_tokens: [819200] vs [1000]",
                 "speculative_config: 'None' vs \"SpeculativeConfig(method='dspark')\"",
                 "tensor_parallel_size: not observed in one run",
-                "version: '0.31.0' vs '0.31.1'",
+                "version: '0.34.0' vs '0.34.1'",
             ],
         )
         self.assertEqual(

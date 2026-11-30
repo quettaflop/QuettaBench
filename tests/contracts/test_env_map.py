@@ -156,6 +156,12 @@ class NoEnviron(unittest.TestCase):
         ):
             self.assertEqual(env_map.server_env(), {"HF_TOKEN": "x", "NCCL_IB_DISABLE": "1", "VLLM_USE_V1": "1"})
 
+    def test_sglang_settings_are_recorded_and_passed_to_controlled_launches(self):
+        settings = {"SGLANG_ENABLE_TORCH_COMPILE": "1", "SGL_KERNEL_ENABLE_FP8": "1"}
+        with mock.patch.dict(os.environ, {**settings, "SGLTEST": "outside the prefix"}, clear=True):
+            self.assertEqual(env_map.server_env(), settings)
+            self.assertEqual(env_map.controlled_server_env(), settings)
+
     def test_allowlist_has_no_stale_entries(self):
         stale = sorted(ALLOWLIST - env_readers())
         self.assertEqual(stale, [], "no longer reads env: drop it from ALLOWLIST")

@@ -147,8 +147,12 @@ def _edit_run_json(path, edit):
 
 def grid_run_dir(out):
     out = Path(out)
-    fake_git = types.SimpleNamespace(stdout=FAKE_BENCH_SHA + "\n")
-    with mock.patch("subprocess.run", return_value=fake_git):
+
+    def fake_git(argv, **kw):
+        """A clean checkout at FAKE_BENCH_SHA: rev-parse names it, status lists nothing."""
+        return types.SimpleNamespace(stdout=FAKE_BENCH_SHA + "\n" if "rev-parse" in argv else "", returncode=0)
+
+    with mock.patch("subprocess.run", side_effect=fake_git):
         run = run_grid_cli(grid_argv("llama", "--set", f"run_name={out.name}", "--results-dir", str(out.parent)), {})
     if run["exit"] is not None:
         raise RuntimeError(f"grid run exited: {run['exit']}")

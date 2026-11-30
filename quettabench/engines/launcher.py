@@ -546,6 +546,10 @@ def docker_secrets(spec):
     return {k: v for k, v in spec.env.items() if secret(k)}
 
 
+# The name start() adds to a server's served models, to tell a foreign server on the port apart; compare masks it.
+LAUNCH_TOKEN = re.compile(r"qbench-[0-9a-f]{16}")
+
+
 def start(spec, results_dir, *, backend="local", cfg=None, gpus="", timeout_s=1800, poll_s=1.0):
     if not spec.server_argv:
         raise ValueError(f"{spec.adapter}: the spec has no server to launch")

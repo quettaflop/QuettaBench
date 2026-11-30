@@ -4,7 +4,7 @@ The README has the short version. This file is the reference: what each field me
 
 ## Measuring a running server
 
-`hardware.launcher: attach` measures the server already answering on `engine.port`. qbench checks it is healthy and serves the model, sending the server's own key (`engine.extra.vllm.api_key`) on those calls as it does on every request, then starts and stops nothing, so qbench and another harness can measure the same server back to back. `engine.json` records what the server serves, its `/version`, and the launch spec qbench would have used; the server's real argv and environment are the operator's to record.
+`hardware.launcher: attach` measures the server already answering on `engine.port`. qbench checks it is healthy and serves the model, sending the server's own key (`engine.extra.vllm.api_key`) on those calls as it does on every request, then starts and stops nothing, so qbench and another harness can measure the same server back to back. `engine.json` records what the server serves, the version it reports (`/version`, SGLang's `/server_info`), and the launch spec qbench would have used; the server's real argv and environment are the operator's to record.
 
 ## Trace files
 

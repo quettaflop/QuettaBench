@@ -40,6 +40,21 @@ table names why (law 4: a number that is not comparable is withheld, not footnot
 | Latency rules (percentile method, TPOT rule, schema) | A metric must mean the same on both sides | each section states its rules |
 | The window's workload mix within 5% | A different realized mix is different work | the steady section's `workload_mix`; across engines without uncached prefill, which is each engine's cache's answer |
 
+The matched pool is allocated two ways. SGLang's `--max-total-tokens` caps a pool it sizes from memory as it does
+stock, rounded down to the page size its log states (64 or 128 tokens under some SM100 attention backends). vLLM 0.34
+has no flag that sets its pool and keeps stock allocation: `--num-gpu-blocks-override` (and `--kv-cache-memory-bytes`)
+turn its extensible KV cache off (config/vllm.py:3203-3212) and allocate that pool whatever its memory measures
+(v1/core/kv_cache_planning.py:1612-1633), where a stock vLLM run sizes the pool from the memory left after CUDA graph
+capture. So qbench refuses before launch a matched pool the GPUs cannot hold beside the weights within `gpu_util` of
+their memory, at the bytes per element of `engine.kv_cache_dtype` (1 for fp8, 2 for 16-bit; another dtype only with
+`engine.kv_bytes_per_token` set), when it can tell the weights' size, the GPU memory and that dtype (under `auto` on a
+ModelOpt checkpoint that names its own KV dtype it cannot), and fails the run before it measures when the pool is over
+the blocks vLLM measured its memory holds; run.json keeps both counts as `server_observed.log.kv_pool_fit`, which
+server parity leaves out, as the measured count moves between launches. A matched vLLM run is held to the pool size
+vLLM logs, its blocks over the blocks one request of its `max_model_len` takes, times that length, rounded down
+(v1/core/kv_cache_utils.py:1141-1175), the length the same log line states; it refuses a hybrid model, whose log
+counts several KV cache groups.
+
 Chunk gap ratios rank runs of one engine only: a chunk is as many tokens as the engine puts in one stream event.
 
 The rules were checked against vLLM's `bench serve`, SGLang's benchmark, InferenceX, NVIDIA's and AIPerf's metric

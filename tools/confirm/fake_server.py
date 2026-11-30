@@ -72,7 +72,7 @@ def prompt_size(body, chat):
     return len(prompt), max(1, math.ceil(len(prompt) / 4))
 
 
-# The version and prefix-cache reset paths each engine mounts (SGLang 0.5.22 has no /version).
+# The version and prefix-cache reset paths each engine mounts (SGLang's version is on /server_info).
 ROUTES = {"vllm": ("/version", "/reset_prefix_cache"), "sglang": ("/server_info", "/flush_cache")}
 METRIC_NAMES = {
     "vllm": {

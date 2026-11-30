@@ -1024,7 +1024,9 @@ class ServerObserved(unittest.TestCase):
         )
         self.assertFalse(unchunked["chunked_prefill"])
         self.assertEqual(as_vllm["tensor_parallel_size"], None)
-        self.assertEqual(set(got) ^ set(compare.SERVER_LOG_KEYS), {"page_size", "kv_pool_fit"})
+        # compare takes SGLang's decode graph cap from its capture sizes, and leaves out the pool fit, whose measured
+        # side moves between launches.
+        self.assertEqual(set(got) ^ set(compare.SERVER_LOG_KEYS), {"graph_max_batch", "kv_pool_fit"})
         self.assertIn("no startup log settings for quettaserve", observe.log_settings(log, "quettaserve")["why"])
 
     def test_a_matched_run_reads_each_pinned_setting_back_from_the_startup_log(self):
