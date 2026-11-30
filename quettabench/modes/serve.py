@@ -1137,9 +1137,9 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     if slow:
         withhold_throughput(core)
     if by_turn is not None:
-        print_multi_turn_summary(summary.turns, core)
+        print_multi_turn_summary(summary.turns, core, withheld)
     else:
-        print_summary(core)
+        print_summary(core, withheld)
         enforce(transient_gate(len(trace.requests()), mode.concurrency), writer, summary)
     enforce(success_rate_gate(core, mode.min_success_rate, len(not_sent)), writer, summary)
     enforce(usage_gate(core, mode.allow_missing_usage), writer, summary)

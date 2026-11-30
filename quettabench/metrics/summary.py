@@ -1198,8 +1198,10 @@ def _ms_cell(value) -> str:
     return f"{'withheld':>10}" if value is None else f"{value:>8.1f}ms"
 
 
-def print_multi_turn_summary(turn_summaries: list, overall: BenchmarkSummary) -> None:
-    print_summary(overall)
+def print_multi_turn_summary(
+    turn_summaries: list, overall: BenchmarkSummary, latency_withheld: str | None = None
+) -> None:
+    print_summary(overall, latency_withheld)
     print(f"{'=' * 98}")
     print(" Per-Turn Breakdown (Max hit: the prompt share an ideal cache could reuse; Server hit: what it did)")
     print(f"{'=' * 98}")
@@ -1223,7 +1225,8 @@ def print_multi_turn_summary(turn_summaries: list, overall: BenchmarkSummary) ->
     print(f"{'=' * 98}\n")
 
 
-def print_summary(s: BenchmarkSummary) -> None:
+def print_summary(s: BenchmarkSummary, latency_withheld: str | None = None) -> None:
+    """latency_withheld: why the latency figures were withheld, as run.json's summary.withheld records it."""
     print(f"\n{'=' * 52}")
     print(f" Benchmark Results: {s.profile} | concurrency={s.concurrency}")
     print(f"{'=' * 52}")
@@ -1317,7 +1320,7 @@ def print_summary(s: BenchmarkSummary) -> None:
         print(f"          mode.warmup at least {s.max_inflight_requests}, so warmup sends that many at once.")
     print(f"{'─' * 52}")
     if s.mean_ttft_ms is None:
-        print(" Latency:                  withheld (failed requests; the survivors leave out the slowest)")
+        print(f" Latency:                  withheld ({latency_withheld or 'run.json summary.withheld says why'})")
     else:
         for label, name in (("TTFT ", "ttft"), ("TPOT ", "tpot"), ("ITL  ", "itl"), ("E2EL ", "e2el")):
             values = [getattr(s, f"{k}_{name}_ms") for k in ("mean", "median", "p90", "p99")]

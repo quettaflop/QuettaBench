@@ -37,6 +37,7 @@ from quettabench.metrics.summary import (
     parse_prometheus,
     pcts,
     percentile,
+    print_multi_turn_summary,
     print_summary,
     sla_verdict,
     spec_decode_counts,
@@ -50,6 +51,7 @@ from quettabench.metrics.summary import (
     transient_gate,
     usage_gate,
     width_weighted,
+    withhold_latency,
     workload_mix,
 )
 from quettabench.workloads.base import Request
@@ -525,6 +527,19 @@ class PrintedAdvice(unittest.TestCase):
         ):
             self.assertIn(advice, out)
         self.assertEqual(set(re.findall(r"(?<![\w-])--[a-z][\w-]*", out)), {"--set"})
+
+    def test_withheld_latency_says_why(self):
+        s = aggregate([_req(0, 1)], duration_s=1.0, concurrency=1)
+        withhold_latency(s)
+        for show, why in (
+            (lambda: print_summary(s, "client stalls moved ttft p50"), "client stalls moved ttft p50"),
+            (lambda: print_multi_turn_summary([], s, "2 requests failed"), "2 requests failed"),
+            (lambda: print_summary(s), "run.json summary.withheld says why"),
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                show()
+            self.assertIn(f"Latency:                  withheld ({why})\n", buf.getvalue())
 
 
 class TestFailureTaxonomy(unittest.TestCase):

@@ -21,6 +21,7 @@ import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest import mock
+from unittest.mock import patch
 
 from quettabench import compare, runner
 from quettabench.config import loader
@@ -221,7 +222,7 @@ class SingleTurn(unittest.TestCase):
         self.assertEqual((s["serve"]["ttft_ms"], s["serve"]["tpot_ms"]), (None, None))
         self.assertIn("1 requests failed", s["withheld"]["latency_percentiles"])
         self.assertGreater(s["output_token_throughput"], 0)  # throughput and counts stay
-        self.assertIn("Latency:                  withheld", out)
+        self.assertIn(f"Latency:                  withheld ({s['withheld']['latency_percentiles']})", out)
         self.assertIn("SERVE_SUMMARY n=7 ttft_ms=withheld tpot_ms=withheld req_s=", out)
         # With no failure the percentiles are there.
         clean, _ = run(single_trace(8), FakeDriver(), ModeCfg(concurrency=2, warmup=0))
@@ -288,6 +289,17 @@ class SingleTurn(unittest.TestCase):
         run(single_trace(2), driver, ModeCfg(warmup=0, trace_request_ids=True, concurrency=4))
         ids = sorted(rid for _, rid, _ in driver.sent)
         self.assertEqual(ids[0], "agenticbench__p=t.jsonl__c=4__t=0__s=0__i=0")
+
+
+def test_stall_only_console_agrees_with_record(tmp_path):
+    with patch.object(serve.ClientHealth, "stall_s", side_effect=lambda a, b: (b - a) / 2):
+        result, out = run(single_trace(16), FakeDriver(), ModeCfg(concurrency=1, warmup=0), results_dir=tmp_path)
+    doc = json.loads((tmp_path / "run.json").read_text())["summary"]
+    assert result.core.failed_requests == 0 and result.core.successful_requests == 16
+    assert "stall" in doc["withheld"]["latency_percentiles"]
+    line = next(l.lower() for l in out.splitlines() if "withheld" in l.lower() and "latency" in l.lower())  # noqa: E741
+    assert "failed requests" not in line
+    assert "stall" in line or "withheld" in line
 
 
 class TimedDriver(FakeDriver):
