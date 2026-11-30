@@ -7,12 +7,14 @@ import copy
 import gc
 import hashlib
 import http.client
+import http.server
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import asynccontextmanager
@@ -37,14 +39,18 @@ from tests.golden._harness import DENSE_CONFIG, RUNS, grid_argv, run_grid_cli
 
 class FakeDriver:
     model, version = "m", None
+    in_flight = 0
 
     def __init__(self, fail=lambda r: False, short=None):
         self.fail, self.sent, self.resets = fail, [], 0
         self.short = short or {}  # (session, turn) -> output tokens to return instead of the planned length
 
     @asynccontextmanager
-    async def session(self, concurrency, open_loop=False):
+    async def session(self, concurrency, open_loop=False, read_timeout_s=None):
         yield None
+
+    def quiet_s(self):
+        return 0.0
 
     async def send(self, request, request_id=None, capture_text=False, **sampling):
         self.sent.append((copy.deepcopy(request.messages), request_id, sampling))
@@ -1779,6 +1785,89 @@ class ModelConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as model:
             Path(model, "config.json").write_text(json.dumps(DENSE_CONFIG))
             self.assertEqual(serve.resolve_kv_bytes_per_token(EngineCfg(model=model)), 131072)
+
+
+class ServerStall(unittest.TestCase):
+    """A server that stops sending with its streams still open, against one that is slow but still sending."""
+
+    def driver(self, chunks, gap_s, hang):
+        """Each request gets chunks text lines gap_s apart, then either hangs or ends with usage and [DONE]; self.posts
+        counts the requests the server got."""
+        release = threading.Event()
+        posts = self.posts = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                posts.append(self.path)
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for _ in range(chunks):
+                    self.wfile.write(b'data: {"choices": [{"text": "t"}]}\n\n')
+                    self.wfile.flush()
+                    time.sleep(gap_s)
+                if hang:
+                    release.wait(30)
+                    return
+                usage = {"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": chunks}}
+                self.wfile.write(f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        url = f"http://127.0.0.1:{server.server_port}/v1/completions"
+        return HttpDriver("completions", url=url, model="m", timeout=5)
+
+    def test_a_server_that_goes_quiet_ends_the_run_failed_naming_the_stall(self):
+        driver = self.driver(chunks=1, gap_s=0.0, hang=True)
+        mode = ModeCfg(concurrency=2, warmup=0, stall_abort_s=0.3)
+        with tempfile.TemporaryDirectory() as td:
+            started = time.perf_counter()
+            code, out = run(single_trace(4), driver, mode, results_dir=td)
+            took = time.perf_counter() - started
+            status = json.loads((Path(td) / "run.json").read_text())["run_status"]
+        self.assertEqual(code, 1)
+        self.assertLess(took, 3)  # the stall limit, not the 5 s request timeout
+        self.assertEqual(status["status"], "failed")
+        self.assertIn("ABORT: the server stalled: 2 requests in flight and nothing from it for", status["reason"])
+        self.assertIn("(mode.stall_abort_s=0.3)", out)
+
+    def test_a_recycled_run_on_a_quiet_server_stops_every_agent_at_the_stall(self):
+        driver = self.driver(chunks=1, gap_s=0.0, hang=True)
+        mode = ModeCfg(concurrency=2, warmup=0, duration_s=30.0, stall_abort_s=0.3)
+        with tempfile.TemporaryDirectory() as td:
+            started = time.perf_counter()
+            code, _ = run(recorded_trace(5, 2), driver, mode, results_dir=td)
+            took = time.perf_counter() - started
+            rows = (Path(td) / "requests.jsonl").read_text().splitlines()
+            status = json.loads((Path(td) / "run.json").read_text())["run_status"]["status"]
+        self.assertEqual((code, status), (1, "failed"))
+        self.assertLess(took, 3)  # not the 30 s deadline
+        self.assertEqual(rows, [])  # the cut requests are no rows
+        self.assertEqual(len(self.posts), 2)  # one per agent: none sent anything after the stall
+
+    def test_a_healthy_stream_with_gaps_just_under_the_limit_finishes(self):
+        # Each gap is 70% of the limit and each reply spans three and a half limits: only a silence is a stall.
+        driver = self.driver(chunks=5, gap_s=0.35, hang=False)
+        summary, out = run(single_trace(2), driver, ModeCfg(concurrency=2, warmup=0, stall_abort_s=0.5))
+        self.assertIsInstance(summary, serve.Summary, out)
+        self.assertNotIn("stalled", out)
+        self.assertEqual([r.success for r in summary.rows], [True, True])
+        self.assertTrue(all(r.stream_closed_s > 1.5 for r in summary.rows))
+
+    def test_a_slow_server_that_keeps_sending_is_no_stall(self):
+        driver = self.driver(chunks=4, gap_s=0.1, hang=False)
+        summary, out = run(single_trace(4), driver, ModeCfg(concurrency=2, warmup=0, stall_abort_s=0.25))
+        # Each reply takes 0.4 s, over the limit, but a line arrives every 0.1 s.
+        self.assertIsInstance(summary, serve.Summary, out)
+        self.assertNotIn("stalled", out)
+        self.assertEqual([r.success for r in summary.rows], [True] * 4)
 
 
 class ClientErrors(unittest.TestCase):

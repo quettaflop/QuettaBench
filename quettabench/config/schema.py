@@ -175,6 +175,9 @@ class ModeCfg:
     # Recycled replay: the agents draw the sample in a cycle for this long, each play salted; 0 plays each once.
     duration_s: float = 0.0
     timeout: int = 120
+    # A serve run whose requests in flight all get nothing from the server for this long ends failed; one request
+    # alone quiet for twice this fails as a timeout. How the default was chosen: docs/session-replay.md.
+    stall_abort_s: float = 900.0
     min_success_rate: float = 0.75
     reset_prefix_cache: bool = False  # POST the engine's prefix-cache reset after warmup
     allow_missing_usage: bool = False

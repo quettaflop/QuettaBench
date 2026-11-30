@@ -248,6 +248,8 @@ async def _stream_chat(
     cache_salt: str | None = None,
     chunk_usage: bool = False,
     pin_sampling: bool = False,
+    heard: Callable[[float], None] | None = None,
+    read_timeout_s: float | None = None,
 ) -> RequestResult:
     """A chunk whose delta carries output (has_streamed_output) is a token event; each records its delta characters
     and, under chunk_usage, the server's cumulative completion_tokens. heard gets the arrival time of every parsed
@@ -277,6 +279,7 @@ async def _stream_chat(
     usage_reported = False
     done = False
     bad_line: str | None = None  # the first line the client could not read
+    last_data = start_time
     server_cached_tokens = None
     text_parts: list[str] = []
     chunk_chars = array("q")
@@ -306,6 +309,9 @@ async def _stream_chat(
                     continue
 
                 if data is None:
+                    # aiohttp's read timeout restarts on any line, a front end's keep-alive comment included.
+                    if read_timeout_s is not None and time.perf_counter() - last_data > read_timeout_s:
+                        raise asyncio.TimeoutError
                     continue
 
                 if chunk is None:
@@ -326,7 +332,9 @@ async def _stream_chat(
                         error_kind="server_error",
                     )
 
-                now = time.perf_counter()
+                now = last_data = time.perf_counter()
+                if heard is not None:
+                    heard(now)
 
                 if chunk.get("usage"):
                     input_tokens, output_tokens, server_cached_tokens, usage_reported = _read_usage(chunk["usage"])
@@ -436,6 +444,8 @@ async def _stream_completions(
     cache_salt: str | None = None,
     chunk_usage: bool = False,
     pin_sampling: bool = False,
+    heard: Callable[[float], None] | None = None,
+    read_timeout_s: float | None = None,
 ) -> RequestResult:
     if tools:
         return RequestResult(
@@ -474,7 +484,7 @@ async def _stream_completions(
     usage_reported = False
     done = False
     bad_line: str | None = None  # the first line the client could not read
-    last_choices_time = start_time
+    last_data = last_choices_time = start_time
     server_cached_tokens = None
     chunk_chars = array("q")
     chunk_tokens = array("q")
@@ -503,6 +513,9 @@ async def _stream_completions(
                     continue
 
                 if data is None:
+                    # aiohttp's read timeout restarts on any line, a front end's keep-alive comment included.
+                    if read_timeout_s is not None and time.perf_counter() - last_data > read_timeout_s:
+                        raise asyncio.TimeoutError
                     continue
 
                 if chunk is None:
@@ -523,7 +536,9 @@ async def _stream_completions(
                         error_kind="server_error",
                     )
 
-                now = time.perf_counter()
+                now = last_data = time.perf_counter()
+                if heard is not None:
+                    heard(now)
 
                 if chunk.get("usage"):
                     input_tokens, output_tokens, server_cached_tokens, usage_reported = _read_usage(chunk["usage"])
@@ -644,6 +659,11 @@ class HttpDriver(Driver):
         self.url, self.model, self.api_key, self.timeout = url, model, api_key, timeout
         self._http = None
         self._cell = None  # Last grid batch; a new one resets the cache.
+        # Requests sent and not yet answered in full, and the last time the server sent a line on one of them (or
+        # the time one went out to an idle server): serve's stall watchdog reads quiet_s() from these.
+        self.in_flight = 0
+        self.heard_at = 0.0
+        self._read_timeout_s: float | None = None
 
     def device(self):
         return launcher.accelerator(self.accelerator)
@@ -662,25 +682,40 @@ class HttpDriver(Driver):
             return None
 
     async def send_request(self, *args, **kwargs) -> RequestResult:
-        result = await self._stream(*args, **kwargs)
+        if not self.in_flight:
+            self.heard_at = time.perf_counter()  # a spell with nothing in flight is not a silence
+        self.in_flight += 1
+        try:
+            result = await self._stream(*args, heard=self._heard, read_timeout_s=self._read_timeout_s, **kwargs)
+        finally:
+            self.in_flight -= 1
         result.ttft_rule = self.ttft_rule
         return result
 
+    def _heard(self, now: float) -> None:
+        self.heard_at = now
+
+    def quiet_s(self) -> float:
+        """Seconds the server has sent nothing on any request in flight; 0 when none is in flight."""
+        return time.perf_counter() - self.heard_at if self.in_flight else 0.0
+
     @asynccontextmanager
-    async def session(self, concurrency, open_loop=False):
+    async def session(self, concurrency, open_loop=False, read_timeout_s=None):
         """Open loop gets no connection limit, which would silently cap its concurrency. An idle connection is
         dropped after IDLE_CONNECTION_S, before the server's own keep-alive closes it, so a request after an
-        agent's tool wait never goes out on a connection the server has just closed."""
+        agent's tool wait never goes out on a connection the server has just closed. read_timeout_s fails a
+        request that receives no data line for that long, well before mode.timeout cuts it: aiohttp times a
+        silent socket, the stream readers a socket that sends only keep-alive comments."""
         connector = aiohttp.TCPConnector(
             limit=0 if open_loop else concurrency + 10, keepalive_timeout=IDLE_CONNECTION_S
         )
-        timeout = aiohttp.ClientTimeout(total=self.timeout)
+        timeout = aiohttp.ClientTimeout(total=self.timeout, sock_read=read_timeout_s)
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as http:
-            self._http = http
+            self._http, self._read_timeout_s = http, read_timeout_s
             try:
                 yield http
             finally:
-                self._http = None
+                self._http, self._read_timeout_s = None, None
 
     async def send(
         self,

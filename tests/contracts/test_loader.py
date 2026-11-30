@@ -170,15 +170,6 @@ class LoaderRules(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "unknown salt 'prefix'; use"):
             self.load(overrides=["workload.salt=prefix"])
 
-    def test_a_session_run_needs_a_timeout_that_covers_its_longest_turn(self):
-        # swebench-qwen-multiturn-medium caps output at 8192 tokens: 1638.4 s at 200 ms a token.
-        swe = ["workload.kind=sessions", "workload.source=swebench-qwen-multiturn-medium"]
-        with self.assertRaisesRegex(ConfigError, r"mode.timeout=1638 s cannot cover .*8192-token turns .*\(1638 s\)"):
-            self.load(overrides=[*swe, "mode.timeout=1638"])
-        self.assertEqual(self.one(overrides=[*swe, "mode.timeout=1639"]).mode.timeout, 1639)
-        # Single-turn runs keep the default.
-        self.assertEqual(self.one(overrides=["workload.source=mooncake-trace"]).mode.timeout, 120)
-
     def test_a_trajectory_profile_forces_exact_output_length(self):
         swe = ["workload.kind=sessions", "workload.source=swebench-qwen-multiturn-medium", "mode.timeout=3600"]
         self.assertTrue(self.one(overrides=swe).mode.exact_output_length)
@@ -461,6 +452,18 @@ class LoaderRules(unittest.TestCase):
         ):
             with self.subTest(item), self.assertRaisesRegex(ConfigError, message):
                 self.one({}, [item])
+
+    def test_the_stall_limit_is_seconds_over_zero(self):
+        self.assertEqual(self.one({}, []).mode.stall_abort_s, 900.0)
+        self.assertEqual(self.one({}, ["mode.stall_abort_s=60"]).mode.stall_abort_s, 60)
+        for value, why in (
+            ("0", r"in \(0, inf\], got 0"),
+            ("-5", r"in \(0, inf\]"),
+            ("null", "a number"),
+            ("soon", "a number"),
+        ):
+            with self.subTest(value), self.assertRaisesRegex(ConfigError, f"mode.stall_abort_s must be {why}"):
+                self.one({}, [f"mode.stall_abort_s={value}"])
 
     def test_a_server_cap_below_the_agents_is_refused(self):
         with self.assertRaisesRegex(ConfigError, "max_running=4 is below mode.concurrency=8"):

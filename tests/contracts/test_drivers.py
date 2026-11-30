@@ -1011,6 +1011,96 @@ class TestReasoningChunksCounted(unittest.TestCase):
         self.assertEqual(len(r.itl), 2)
 
 
+class ServerSilence(unittest.TestCase):
+    """What the stall watchdog reads, and the read timeout that ends one request the server went quiet on."""
+
+    def test_quiet_counts_while_a_request_is_out_and_not_across_a_spell_with_none_out(self):
+        drv = HttpDriver("chat")
+        lines = _chat_sse([_delta("a"), _delta("b")])
+
+        async def request(session):
+            await drv.send_request(
+                session=session, url="u", model="m", messages=[{"role": "user", "content": "hi"}], max_tokens=2
+            )
+
+        async def go():
+            seen = [(drv.in_flight, drv.quiet_s())]
+            await request(_ChatSession(lines))
+            await asyncio.sleep(0.15)  # nothing in flight: not a silence
+            # The next request's server takes 0.15 s to send its first line.
+            first = b'data: {"choices": [{"delta": {"content": "a"'
+            out = asyncio.ensure_future(request(_ChatSession(lines, pause_before=first, pause_s=0.15)))
+            await asyncio.sleep(0.06)
+            seen.append((drv.in_flight, drv.quiet_s()))
+            await out
+            seen.append((drv.in_flight, drv.quiet_s()))
+            return seen
+
+        before, during, after = asyncio.run(go())
+        self.assertEqual(before, (0, 0.0))
+        self.assertEqual(during[0], 1)
+        self.assertTrue(0.04 < during[1] < 0.14, during)  # from the send, not from the first request's last line
+        self.assertEqual(after, (0, 0.0))
+
+    @unittest.skipUnless(HAVE_AIOHTTP, "aiohttp not installed")
+    def test_a_request_that_receives_nothing_for_the_read_timeout_fails_as_a_timeout(self):
+        async def go():
+            release = asyncio.Event()
+
+            async def hung(request):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(request)
+                await resp.write(_sse(_chunk({"content": "t"})))
+                await release.wait()  # the engine stopped; its HTTP front end keeps the stream open
+                return resp
+
+            async with _web_server(hung) as base:
+                drv = HttpDriver("chat", url=base + "/v1/chat/completions", model="m", timeout=30)
+                started = time.perf_counter()
+                async with drv.session(1, read_timeout_s=0.2):
+                    result = await drv.send(
+                        Request([], 0, output_length=4, messages=[{"role": "user", "content": "x"}])
+                    )
+                took = time.perf_counter() - started
+                release.set()
+            return result, took
+
+        result, took = asyncio.run(go())
+        self.assertEqual((result.success, result.error_kind), (False, "timeout"))
+        self.assertIsNotNone(result.ttft)
+        self.assertLess(took, 5)  # the read timeout, not the 30 s total
+
+    @unittest.skipUnless(HAVE_AIOHTTP, "aiohttp not installed")
+    def test_keep_alive_comments_do_not_hold_off_the_read_timeout(self):
+        async def go():
+            release = asyncio.Event()
+
+            async def pinging(request):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(request)
+                await resp.write(_sse(_chunk({"content": "t"})))
+                while not release.is_set():  # the engine stopped; its front end still pings
+                    await resp.write(b": ping\n\n")
+                    await asyncio.sleep(0.05)
+                return resp
+
+            async with _web_server(pinging) as base:
+                drv = HttpDriver("chat", url=base + "/v1/chat/completions", model="m", timeout=30)
+                started = time.perf_counter()
+                async with drv.session(1, read_timeout_s=0.3):
+                    result = await drv.send(
+                        Request([], 0, output_length=4, messages=[{"role": "user", "content": "x"}])
+                    )
+                took = time.perf_counter() - started
+                release.set()
+            return result, took
+
+        result, took = asyncio.run(go())
+        self.assertEqual((result.success, result.error_kind), (False, "timeout"))
+        self.assertIsNotNone(result.ttft)
+        self.assertLess(took, 5)  # the read timeout, not the 30 s total
+
+
 FAKE = Path(__file__).with_name("fake_bench.py")
 
 

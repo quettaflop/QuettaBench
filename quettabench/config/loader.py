@@ -54,11 +54,6 @@ RATE_ARRIVALS = ("poisson", "ramp", "burst")
 # Engines whose OpenAI server takes stream_options.continuous_usage_stats and cache_salt; SGLang has both
 # (protocol.py StreamOptions and CompletionRequest/ChatCompletionRequest), its salt keyed into the radix tree.
 REQUEST_FIELD_ENGINES = ("vllm", "sglang")
-# A session timeout must cover the profile's longest turn at this pace, the floor; a server decoding slower than
-# 5 tokens/s needs mode.timeout raised above it.
-SLOWEST_TOKEN_S = 0.2
-# The AgentX corpora, largest context first: workload.source=agentx takes the first the served context holds.
-AGENTX_PROFILES = ("agentx-1m", "agentx-256k")
 # Ranged paths whose None means the engine's own default.
 UNSET_OK = (
     "engine.gpu_util",
@@ -88,6 +83,8 @@ RANGES = {
     "mode.min_success_rate": (0.0, 1.0),
     "workload.tool_wait_ms": (0.0, None),
     "workload.human_wait_ms": (0.0, None),
+    # 0 would end every run at its first request.
+    "mode.stall_abort_s": (0, None, True),
 }
 
 
@@ -442,23 +439,6 @@ def _validate(values, origins, allow_unverified, where):
         values["mode.load"] != "open" or not (values["mode.sla_ttft_ms"] or values["mode.sla_tpot_ms"])
     ):
         raise ConfigError(f"{where}: goodput sweep needs open load and mode.sla_ttft_ms and/or sla_tpot_ms")
-    source = values["workload.source"]
-    if values["workload.kind"] == "sessions" and source in live.PROFILES:
-        osl = live.get_profile(source).osl_tokens
-        if values["mode.timeout"] < osl * SLOWEST_TOKEN_S:
-            raise ConfigError(
-                f"{where}: mode.timeout={values['mode.timeout']} s cannot cover {source}'s {osl}-token turns at "
-                f"{SLOWEST_TOKEN_S * 1000:g} ms a token ({osl * SLOWEST_TOKEN_S:.0f} s); a cut turn ends its session"
-            )
-    if (
-        source in live.PROFILES
-        and live.get_profile(source).dataset == "agentx"
-        and values["workload.pacing"] != "per-session"
-    ):
-        raise ConfigError(
-            f"{where}: {source} plays subagents beside their root, which a barrier per turn index cannot place; "
-            "use workload.pacing=per-session"
-        )
     if values["mode.chunk_usage"] and values["engine.name"] not in REQUEST_FIELD_ENGINES:
         raise ConfigError(
             f"{where}: mode.chunk_usage asks the server for continuous_usage_stats; "

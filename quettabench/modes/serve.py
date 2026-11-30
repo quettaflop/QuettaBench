@@ -74,6 +74,12 @@ class RunAborted(Exception):
     status = "aborted"
 
 
+class ServerStalled(RunAborted):
+    """Requests were in flight and the server sent nothing on any of them for mode.stall_abort_s."""
+
+    status = "failed"
+
+
 @asynccontextmanager
 async def no_limit():
     yield
@@ -198,6 +204,26 @@ def abort_on_client_error(result):
     rather than measure on with a broken client."""
     if result.error_kind == "client_error":
         raise RunAborted(f"ABORT: the client failed a request: {result.error}")
+
+
+async def unless_server_stalls(work, driver, limit_s):
+    """Await work, unless requests are in flight and the server has sent nothing on any of them for limit_s: a hung
+    engine behind a live HTTP front end holds every stream open, and each would wait out mode.timeout."""
+    task = asyncio.ensure_future(work)
+    try:
+        while not task.done():
+            quiet = driver.quiet_s()
+            if quiet >= limit_s:
+                raise ServerStalled(
+                    f"ABORT: the server stalled: {driver.in_flight} requests in flight and nothing from it for "
+                    f"{quiet:.1f} s (mode.stall_abort_s={limit_s:g})"
+                )
+            await asyncio.wait({task}, timeout=limit_s - quiet)
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def warmup(trace, driver, mode, count, multi_turn):
@@ -673,9 +699,12 @@ async def measure(trace, driver, mode, emit, workload, request_id, plan=None) ->
             trace, mode, workload, lambda r, **kw: driver.send(r, **kw, **sampling(mode, r)), request_id, emit, plan
         )
         sessions.announce()
-    async with driver.session(mode.concurrency, mode.load == "open"):
+    limit_s = mode.stall_abort_s
+    # Twice the stall limit: a server quiet on every request is the watchdog's to end, as a stall; this read timeout
+    # ends a request the server dropped while others still stream.
+    async with driver.session(mode.concurrency, mode.load == "open", read_timeout_s=2 * limit_s):
         if mode.warmup > 0:
-            await warmup(trace, driver, mode, mode.warmup, multi)
+            await unless_server_stalls(warmup(trace, driver, mode, mode.warmup, multi), driver, limit_s)
         # After warmup, so the run starts cold whatever warmup left behind.
         if mode.reset_prefix_cache:
             print(f"Prefix cache: {await driver.reset()}")
@@ -685,10 +714,12 @@ async def measure(trace, driver, mode, emit, workload, request_id, plan=None) ->
         try:
             if sessions is not None:
                 sessions.stall = health.stall_s
-                results, by_turn, pairs, start = await sessions.run(executed)
+                results, by_turn, pairs, start = await unless_server_stalls(sessions.run(executed), driver, limit_s)
             else:
-                pairs, start = await replay(
-                    trace, driver, mode, emit, offsets, request_id, executed, plan, health.stall_s
+                pairs, start = await unless_server_stalls(
+                    replay(trace, driver, mode, emit, offsets, request_id, executed, plan, health.stall_s),
+                    driver,
+                    limit_s,
                 )
                 results, by_turn = [r for _, r in pairs], None
             duration = time.perf_counter() - start
@@ -1760,14 +1791,7 @@ class SessionDispatcher:
                         f"succeeds any more. Last error: {self.last_error}"
                     )
 
-        # The first abort cancels the other agents, whose requests would otherwise hang on to their timeouts.
-        tasks = [asyncio.create_task(agent(a)) for a in range(agents)]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for task in done:
-            task.result()
+        await gather_cancel_on_error(*(agent(a) for a in range(agents)))
 
     async def _interleaved(self):
         for turn in range(self.max_turns):

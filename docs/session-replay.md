@@ -56,7 +56,10 @@ The README has the short version. This file is the reference: what each field me
 
 ## A server that stops answering
 
+- `mode.stall_abort_s` (default 900, over 0): when requests are in flight and none has received a data line for that long (an SSE comment or ping does not count), the run ends `failed` (exit 1) and the reason names the stall and the requests in flight. A hung engine behind a live HTTP front end keeps every stream open, so without it each request would wait out `mode.timeout`, which session profiles hold at hours. The 900 s default is chosen, not measured: far past a slow first token, far short of those hours. Warmup is watched the same way.
 - A launched server whose startup log shows a failure line ends the run `failed` before it measures, the line in the reason, and one written during the measured pass fails the finished run (its `run.json` rewritten). A shared server's log is read from where the last look stopped, so each point answers for its own lines. The lines (`engines/observe.py` `LOG_FAILURES`, each cited to its source line): for SGLang 0.5.23 a manager that hit an exception, or a JIT kernel that failed to build and left a slower path in its place; for vLLM 0.34.0 a worker or the engine core that failed, a CUDA kernel extension that did not import, FlashInfer kernels off for want of a toolchain, or MNNVL collectives that fell back to NCCL.
+- Each request also has a read timeout of twice `mode.stall_abort_s`, timed on data lines as the stall is, so a front end's keep-alive comments do not hold it off: a request the server stopped answering while others still stream fails as a `timeout`. It is longer than the stall limit so that a server quiet on every request is ended as a stall, not as a run of timeouts.
+
 ## Workload identity
 
 - `workload.plan_hash` is frozen before anything is sent: the file's sha256, the sample, the session order, the play rule, and a digest of every planned request (messages, tools, max_tokens).
