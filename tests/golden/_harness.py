@@ -157,15 +157,15 @@ class Reply:
     status = 200
 
     def __init__(self, chunks):
-        self.lines = [f"data: {json.dumps(c)}".encode() for c in chunks] + [b"data: [DONE]"]
+        self.lines = [f"data: {json.dumps(c)}\n".encode() for c in chunks] + [b"data: [DONE]\n"]
 
     @property
     def content(self):
-        async def lines():
-            for line in self.lines:
-                yield line
+        return self
 
-        return lines()
+    async def iter_any(self):
+        for line in self.lines:
+            yield line
 
     async def text(self):
         return ""

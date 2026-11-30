@@ -21,16 +21,20 @@ import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
+from unittest.mock import MagicMock
 
 import pytest
+from aiohttp import StreamReader
 
 from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.metrics.results import RunWriter
 from quettabench.metrics.summary import parse_prometheus
-from quettabench.probes import base as probes_base
+from quettabench.probes import base as probes_base, serving_decode_grid as grid
 from quettabench.probes.base import ProbeRow, emit, launch_vllm, out_root, run_id, run_recorded
+from tests.contracts.helpers import Reply
 
 PROBES = Path(__file__).resolve().parents[2] / "quettabench" / "probes"
 NOW = datetime(2026, 10, 11, 12, 0, 0, 123456, tzinfo=timezone.utc)
@@ -70,6 +74,22 @@ class DecodeGridCells(unittest.TestCase):
         ):
             (row,) = asyncio.run(serving_decode_grid._run_shard([spec], 1, "k", "m", "ignore_eos", None))
         self.assertEqual(row["lag_p99_ms"], 10.0)
+
+
+def test_grid_counts_long_choice():
+    async def case():
+        data = b"data: " + json.dumps({"choices": [{"text": "x" * 600000}]}).encode() + b"\n\ndata: [DONE]\n\n"
+        proto = MagicMock()
+        proto._reading_paused = False
+        reader = StreamReader(proto, 2**18, loop=asyncio.get_running_loop())
+        reader.feed_data(data[:350000])
+        reader.feed_data(data[350000:])
+        reader.feed_eof()
+        r = Reply([], [])
+        r.content = reader
+        return await grid._stream_once(SimpleNamespace(post=lambda *a, **kw: r), "http://stub", {}, {})
+
+    assert len(asyncio.run(case())) == 1
 
 
 class RunRecorded(unittest.TestCase):

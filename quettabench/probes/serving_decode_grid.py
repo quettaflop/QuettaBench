@@ -19,6 +19,7 @@ from pathlib import Path
 
 import aiohttp
 
+from quettabench.engines.drivers import sse_lines
 from quettabench.metrics.summary import SUMMARY_FIELDS, summarize_cell
 from quettabench.probes.base import launch_vllm, run_recorded
 
@@ -119,7 +120,7 @@ async def _stream_once(session, url: str, headers: dict, payload: dict) -> list[
     async with session.post(url, json=payload, headers=headers) as resp:
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}: {(await resp.text())[:300]}")
-        async for raw in resp.content:
+        async for raw in sse_lines(resp.content):
             if not raw.startswith(b"data:"):
                 continue
             if raw[5:12].strip().startswith(b"[DONE]"):

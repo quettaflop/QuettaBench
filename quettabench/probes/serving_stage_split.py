@@ -16,6 +16,7 @@ from pathlib import Path
 
 import aiohttp
 
+from quettabench.engines.drivers import sse_lines
 from quettabench.metrics.summary import counter_total
 from quettabench.probes.base import launch_vllm, run_recorded
 from quettabench.profiling.engine_side import scrape_metrics
@@ -86,7 +87,7 @@ async def ttft_once(session, url, model, content, request_id=None):
             raise RuntimeError(f"HTTP {resp.status}: {(await resp.text())[:200]}")
         ttft_ms = None
         usage = None
-        async for raw in resp.content:
+        async for raw in sse_lines(resp.content):
             line = raw.decode("utf-8").strip()
             if not line.startswith("data:"):
                 continue

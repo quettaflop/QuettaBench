@@ -49,11 +49,7 @@ class _Resp:
 
     @property
     def content(self):
-        async def gen():
-            for line in self._lines:
-                yield line
-
-        return gen()
+        return _ChatResp._Lines(self._lines)
 
     async def text(self):
         return "stub"
@@ -439,14 +435,11 @@ class _ChatResp:
         def __init__(self, lines, pause_before=None, pause_s=0.0):
             self._lines, self._pause_before, self._pause_s = lines, pause_before, pause_s
 
-        def __aiter__(self):
-            async def gen():
-                for line in self._lines:
-                    if self._pause_before and line.startswith(self._pause_before):
-                        await asyncio.sleep(self._pause_s)
-                    yield line
-
-            return gen()
+        async def iter_any(self):
+            for line in self._lines:
+                if self._pause_before and line.startswith(self._pause_before):
+                    await asyncio.sleep(self._pause_s)
+                yield line
 
     async def text(self):
         return "stub"
@@ -826,11 +819,22 @@ def _chunk(delta, finish_reason=None):
     return {"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
 
 
+@asynccontextmanager
+async def _web_server(handler):
+    """A real HTTP server on this loop answering /v1/chat/completions with handler; yields its base URL."""
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    try:
+        yield f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+    finally:
+        await runner.cleanup()
+
+
 async def _serve_and_request(chunks):
-    from quettabench.engines.drivers import HttpDriver
-
-    send_request = HttpDriver("chat", "openai").send_request
-
     async def handler(request):
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await resp.prepare(request)
@@ -839,24 +843,44 @@ async def _serve_and_request(chunks):
         await resp.write(b"data: [DONE]\n\n")
         return resp
 
-    app = web.Application()
-    app.router.add_post("/v1/chat/completions", handler)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]
-    try:
-        async with aiohttp.ClientSession() as session:
-            return await send_request(
-                session,
-                f"http://127.0.0.1:{port}/v1/chat/completions",
-                model="m",
-                messages=[{"role": "user", "content": "hi"}],
-                max_tokens=16,
-            )
-    finally:
-        await runner.cleanup()
+    async with _web_server(handler) as base, aiohttp.ClientSession() as session:
+        return await send_request(
+            session,
+            base + "/v1/chat/completions",
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+        )
+
+
+class SseLines(unittest.TestCase):
+    """sse_lines gives exactly the lines aiohttp's line iterator gave, wherever the chunks break."""
+
+    class _Chunks:
+        def __init__(self, chunks):
+            self._chunks = chunks
+
+        async def iter_any(self):
+            for c in self._chunks:
+                yield c
+
+    def lines_of(self, chunks):
+        async def collect():
+            return [line async for line in drivers.sse_lines(self._Chunks(chunks))]
+
+        return asyncio.run(collect())
+
+    def test_any_chunking_gives_the_same_lines(self):
+        stream = b"".join(_sse(_chunk({"content": "t" * n})) for n in range(1, 40)) + b"data: [DONE]\n\n"
+        want = stream.splitlines(keepends=True)
+        rng = np.random.default_rng(0)
+        for _ in range(200):
+            cuts = sorted(rng.choice(np.arange(1, len(stream)), size=int(rng.integers(0, 60)), replace=False))
+            chunks = [stream[a:b] for a, b in zip([0, *cuts], [*cuts, len(stream)])]
+            self.assertEqual(self.lines_of(chunks), want)
+
+    def test_a_last_line_without_a_newline_is_kept(self):
+        self.assertEqual(self.lines_of([b"data: a\nda", b"ta: b"]), [b"data: a\n", b"data: b"])
 
 
 @unittest.skipUnless(HAVE_AIOHTTP, "aiohttp not installed")
@@ -898,6 +922,15 @@ class TestReasoningChunksCounted(unittest.TestCase):
         self.assertTrue(r.success)
         # 7 chunks with choices (role, 5 content, finish): ttft + 6 gaps, vllm bench serve's count.
         self.assertEqual(len(r.itl), 6)
+
+    def test_an_event_over_aiohttps_line_limit_is_read(self):
+        # vLLM 0.33 sent single events over 512 KB for prompts over 100k tokens; aiohttp's line reader refused them.
+        big = _chunk({"role": "assistant", "content": ""})
+        big["prompt_token_ids"] = list(range(200_000))
+        chunks = [big] + [_chunk({"content": "t"}) for _ in range(3)]
+        r = asyncio.run(_serve_and_request(chunks))
+        self.assertTrue(r.success, r.error)
+        self.assertEqual(len(r.itl), 3)
 
 
 FAKE = Path(__file__).with_name("fake_bench.py")

@@ -181,3 +181,82 @@ def bench_config(run_name):
         hardware=HardwareCfg(),
         run_name=run_name,
     )
+
+
+# (clock seconds, chunk): the role chunk vLLM opens a chat reply with, then the first output.
+CHAT_ROLE_THEN_OUTPUT = [
+    (0.03, {"choices": [{"delta": {"role": "assistant", "content": ""}}]}),
+    (0.30, {"choices": [{"delta": {"content": "hello"}}]}),
+]
+# A usage-only completions chunk, then a token that decodes to no text, then text.
+COMPLETIONS_USAGE_THEN_TEXT = [
+    (0.03, {"choices": [], "usage": {"prompt_tokens": 3}}),
+    (0.30, {"choices": [{"text": ""}], "usage": {"prompt_tokens": 3}}),
+    (0.49, {"choices": [{"text": "more"}]}),
+]
+
+
+class TimedStream:
+    """A streamed reply whose chunks arrive at set times: clock[0] moves to each chunk's time as it is read. It reads
+    as an aiohttp response (status, content.iter_any(), async lines) and as a urllib one (lines)."""
+
+    def __init__(self, clock, frames):
+        self.clock, self.frames, self.status = clock, frames, 200
+        self.content = self
+
+    def __iter__(self):
+        for at, chunk in self.frames:
+            self.clock[0] = at
+            yield b"data: " + json.dumps(chunk).encode() + b"\n"
+        yield b"data: [DONE]\n"
+
+    async def __aiter__(self):
+        for line in self:
+            yield line
+
+    def iter_any(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class Reply:
+    """TimedStream with [DONE] only where frames put None, at that frame's time, and each event's blank line."""
+
+    def __init__(self, clock, frames):
+        self.clock, self.frames, self.content, self.status = clock, frames, self, 200
+
+    def __iter__(self):
+        for at, payload in self.frames:
+            self.clock[0] = at
+            data = "[DONE]" if payload is None else json.dumps(payload)
+            yield f"data: {data}\n\n".encode()
+
+    async def __aiter__(self):
+        for line in self:
+            yield line
+
+    def iter_any(self):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass

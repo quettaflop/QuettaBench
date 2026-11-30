@@ -130,6 +130,23 @@ def _delta_chars(delta: dict) -> int:
     return n
 
 
+async def sse_lines(content):
+    """The stream's lines, however long. aiohttp's own line iterator fails a line over twice its read buffer
+    (512 KB by default), and vLLM 0.33 sent single events longer than that for prompts over 100k tokens."""
+    parts: list[bytes] = []
+    async for chunk in content.iter_any():
+        start = 0
+        while (end := chunk.find(b"\n", start)) != -1:
+            parts.append(chunk[start : end + 1])
+            yield b"".join(parts)
+            parts = []
+            start = end + 1
+        if start < len(chunk):
+            parts.append(chunk[start:])
+    if parts:
+        yield b"".join(parts)
+
+
 # vLLM closes a connection idle for VLLM_HTTP_TIMEOUT_KEEP_ALIVE, 5 s by default; aiohttp keeps one 15 s. Reusing a
 # connection the server closed fails the request about 1 ms after it is sent ("Server disconnected").
 IDLE_CONNECTION_S = 4.0
@@ -206,7 +223,7 @@ async def _stream_chat(
                     error_kind="http_error",
                 )
 
-            async for raw_line in resp.content:
+            async for raw_line in sse_lines(resp.content):
                 line = raw_line.decode("utf-8").strip()
 
                 if not line.startswith("data:"):
@@ -406,7 +423,7 @@ async def _stream_completions(
                     error_kind="http_error",
                 )
 
-            async for raw_line in resp.content:
+            async for raw_line in sse_lines(resp.content):
                 line = raw_line.decode("utf-8").strip()
 
                 if not line.startswith("data:"):
