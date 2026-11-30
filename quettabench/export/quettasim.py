@@ -656,7 +656,7 @@ def build_tpn(n: int, tpn_csv: Path, out_json: Path, tp1_csv: Path, gpu: str) ->
             f"TOTAL tp{n} comm per new token (NOT per-extra-rank). Pinned in the "
             f"deployment JSON key prefill_tp_comm_ms_per_token of the {gpu}x{n} config; "
             "every config without the pin keeps PREFILL_TP_COMM_MS_PER_TOKEN*(tp-1). "
-            "Regenerate: just export. Sources: "
+            "Regenerate: qbench export. Sources: "
             f"serving_stage_split.py --tensor-parallel-size {{1,{n}}} on {gpu}."
         ),
     }
@@ -696,7 +696,7 @@ def build_tp2(tp1_csv: Path, tp2_csv: Path, out_json: Path, gpu: str) -> None:
         "constants": {"PREFILL_TP_COMM_MS_PER_TOKEN": comm},
         "nccl_physics_band_ms_per_1k": list(NCCL_PHYSICS_BAND_MS_PER_1K),
         "within_physics_band_plus_1": in_band,
-        "_notes": "comm = tp2 prefill span minus half of tp1; regenerate with just export",
+        "_notes": "comm = tp2 prefill span minus half of tp1; regenerate with qbench export",
     }
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(payload, indent=2) + "\n")

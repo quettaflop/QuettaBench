@@ -88,7 +88,7 @@ the 74-session bytes that window replays 34 sessions, 980 turns and 2,373,453 ou
 4,146,255 whole. A run of the yaml now, on the 89-session trace with the pool pinned, is a new point, not a rerun of
 the archived one.
 
-1. `qbench fetch terminalbench89` (with `QBENCH_TRACE_ROOT` naming the bucket) copies the trace into the trace cache and
+1. `just fetch terminalbench89` (with `QBENCH_TRACE_ROOT` naming the bucket) copies the trace into the trace cache and
    checks its sha256; the run does the same before it starts.
 2. Set up one venv per engine. SGLang 0.5.23 compiles prefill CUDA graphs at start with `ninja` from its venv, and
    finds its CUDA toolkit at `nvidia/cu13` inside the venv. A server starts from an empty environment (law 6), so

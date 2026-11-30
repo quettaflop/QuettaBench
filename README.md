@@ -5,29 +5,31 @@ Measures LLM serving engines on production-shaped workloads, and compares the Qu
 ## Quickstart
 
 ```bash
-pip install -e .                       # gives the qbench command; add .[probe] on a GPU host
-just fetch                             # trajectories from R2 (gitignored)
+pip install -e .                       # gives the qbench command; add .[probe] on a GPU host, .[s3] for a bucket
+export QBENCH_TRACE_ROOT=s3://<bucket>   # or a local folder with the bucket's traces/
+just fetch terminalbench89             # a named trace into the trace cache; prints its path there
 
 just provision configs/runs/llama.yaml --dry-run \
     --set hardware.provision.py=/venv/bin/python --set llama:hardware.provision.weights=/w/llama
-just dry-run configs/runs/llama.yaml --set engine.model=/w/llama   # Config + LaunchSpec, starts nothing
+just run configs/runs/llama.yaml --dry-run --set engine.model=/w/llama   # Config + LaunchSpec, starts nothing
 just confirm configs/runs/llama.yaml --agents 256 --allow-unverified   # new box: yaml, data, client; add --server PORT once the server is up
 just run configs/runs/llama.yaml --set engine.model=/w/llama   # -> results/llama/
-just profile --run results/llama --source metrics --source energy
-just compare results/<ours> results/<theirs>       # compares two results dirs
+qbench profile --run results/llama --source metrics --source energy
+qbench compare results/<ours> results/<theirs>     # compares two results dirs
 just xval configs/runs/xval-llama-terminalbench.yaml --engines vllm,sglang \
     --set vllm:hardware.provision.py=<vLLM venv python> --set sglang:hardware.provision.py=<SGLang venv python>   # one yaml per engine, then one table
-just export --results results/llama --dest <export dir>   # the builders but kernel_tables
-just export --only kernel_tables --results results/probes --kernel-dest ../QuettaSim/data   # -> kernel_data/{graph,eager}/
+qbench export --results results/llama --dest <export dir>   # the builders but kernel_tables
+qbench export --only kernel_tables --results results/probes --kernel-dest ../QuettaSim/data   # -> kernel_data/{graph,eager}/
+just upload results/llama              # on the box with the bucket keys: -> runs/<gpu>/<name from run.json>/
 ```
 
-Without `just`, every recipe is one line: `python3 -m quettabench.cli run ...`, `python3 -m quettabench.provision ...` for `just provision`. `just test` and `just lint` run pytest and ruff.
+Without `just`, every recipe is one line: `python3 -m quettabench.cli run ...`, `python3 -m quettabench.provision ...` for `just provision`. `just test` runs pytest; `just lint` runs the pre-commit hooks (ruff, mypy, typos and the rest) when pre-commit is installed, else ruff alone.
 
 ## Config
 
 A run is one yaml in `configs/runs/` naming a model (`configs/models/`), a workload, a mode and optionally a `matrix:` sweep. Grids and step points live in `configs/grids.yaml`, link-profile facts in `configs/hardware/<profile>.yaml`. Matrix axes and `--set` overrides are in [docs/config.md](docs/config.md).
 
-Precedence, highest first: `--set` > env > run yaml > model yaml > hardware yaml > schema defaults. Unknown keys are refused. `just dry-run` prints every value with its origin.
+Precedence, highest first: `--set` > env > run yaml > model yaml > hardware yaml > schema defaults. Unknown keys are refused. `just run <yaml> --dry-run` prints every value with its origin.
 
 `workload.trace` names a recorded trace, `<name>` or `<name>@<sha256>` (8 or more hex digits of it), found under `workload.trace_root` (env `QBENCH_TRACE_ROOT`): `s3://<bucket>[/<prefix>]`, read through boto3 (the `s3` extra) with its standard credential chain and region, or a local folder with the same layout. A trace is `traces/<file>` with its sidecar `traces/.qbench/<file>.json` (name, file, sha256, bytes, format, endpoint, prefix_caching_required, collected, status `live` or `retired`, retired_reason). A sidecar is refused wherever it is read when a live file is under `traces/retired/` or a trajectory disables required prefix caching. For uploaded generations a bare name resolves to the newest generation with a live sidecar. A catalog without claims requires exactly one live sidecar for that name; a pin resolves to the version whose sha256 starts with it, whatever its status, and a run on a retired one finishes marked `comparable: false`, which compare withholds. The loader resolves each trace once per matrix, pins `workload.trace` to the full sha256 and keeps the sidecar in the Config (`config.trace` in run.json), so every point replays one version. Before the first point each trace is copied once into `${XDG_CACHE_HOME:-~/.cache}/qbench/traces/<sha256>`, kept only when it has its sidecar's size and sha256, and every run reads that copy; a cached copy that no longer does is fetched again. A `trajectory` trace replays as sessions with its recorded output lengths and prefix caching on, every recorded session and turn unless the run yaml sets a session window, chosen before the sample: `workload.min_turns` (sessions of at least that many recorded turns), `max_turns` (each to that turn), and `osl_tokens` and `isl_tokens` (each cut before a turn whose output, or prompt and output, pass them); a record that is not a session is refused by file and line, never skipped; a `jsonl` trace sends each line as one request. `workload.source` takes a profile of `configs/workloads.yaml` (ShareGPT and the smoke prompt) or a file, and a run on a file is not comparable: no sidecar pins what it held.
 
@@ -92,7 +94,7 @@ docker run --rm --gpus '"device=0"' --network host --ipc host \
 
 ```bash
 docker pull vllm/vllm-openai:v0.26.0
-just dry-run configs/runs/llama-tp1-docker.yaml --set engine.model=/w/llama   # prints the docker command
+just run configs/runs/llama-tp1-docker.yaml --dry-run --set engine.model=/w/llama   # prints the docker command
 just run configs/runs/llama-tp1-docker.yaml --set engine.model=/w/llama
 ```
 
@@ -101,7 +103,7 @@ just run configs/runs/llama-tp1-docker.yaml --set engine.model=/w/llama
 | file | written by | holds |
 |---|---|---|
 | `run.json` | run | schema_version, provenance (secrets redacted), config, origins, summary, steps, run_status |
-| `rows.jsonl` | probe run | one `ProbeRow` per measured row (probe, table, key, value, timing); `just export` builds the kernel tables from them |
+| `rows.jsonl` | probe run | one `ProbeRow` per measured row (probe, table, key, value, timing); `qbench export` builds the kernel tables from them |
 | `requests.jsonl` | run | one row per request (grid: per request of every batch, `cell` tells them apart), appended as each finishes |
 | `engine.json`, `server.log` | launcher | endpoint, pid, launch spec of a launched server |
 | `bench.log` | QuettaServe runs | the bench's stdout per cell |
@@ -112,9 +114,9 @@ just run configs/runs/llama-tp1-docker.yaml --set engine.model=/w/llama
 
 `qbench run` refuses a `results/<run>/` that already holds files; `--overwrite` empties it first: every file and subdirectory there belongs to the old run, so `profile.json` and the nsys export go with it. A run whose `run.json` says failed is replaced without `--overwrite`. Only a real dir directly under the results dir that holds `run.json`, `requests.jsonl` or `engine.json` is ever emptied; a symlink or a dir qbench did not make is refused. `run_name` (the yaml stem or `--set run_name=`) matches `[A-Za-z0-9][A-Za-z0-9._-]*` and is none of `probes`, `compare`, `baselines`; matrix suffixes are cut to that charset. `--reuse-server` runs consecutive matrix points that share an engine and hardware config against one server, started by the first point and stopped after the last; each point keeps its own run dir with a copy of `engine.json`, and every point must set `mode.reset_prefix_cache` so it measures from an empty prefix cache.
 
-Grid runs write no `results/baselines/*.json`; `qbench compare` reads the run dir, and also reads baselines json files. Each probe run writes its own `results/probes/<gpu>/<probe>/<run-id>/` (the run id is its UTC start, e.g. `20261011T120000.000000Z`): `run.json` (argv, provenance, run_status) and `rows.jsonl`, one `ProbeRow` (probe, table, key, value, timing) per measured row. `just export` builds every kernel table from those rows, unioning every ok run's rows per table on the probe's row key, the run that finished last winning a key, and takes a table with no row key from the run that finished last (`docs/runbooks/probes.md`). It merges into the tables QuettaSim already holds, keeping their rows unless a run supersedes them, and stops where it would drop one unless given `--replace-tables`, which replaces just the tables that would stop. It is the only route to QuettaSim.
+Grid runs write no `results/baselines/*.json`; `qbench compare` reads the run dir, and also reads baselines json files. Each probe run writes its own `results/probes/<gpu>/<probe>/<run-id>/` (the run id is its UTC start, e.g. `20261011T120000.000000Z`): `run.json` (argv, provenance, run_status) and `rows.jsonl`, one `ProbeRow` (probe, table, key, value, timing) per measured row. `qbench export` builds every kernel table from those rows, unioning every ok run's rows per table on the probe's row key, the run that finished last winning a key, and takes a table with no row key from the run that finished last (`docs/runbooks/probes.md`). It merges into the tables QuettaSim already holds, keeping their rows unless a run supersedes them, and stops where it would drop one unless given `--replace-tables`, which replaces just the tables that would stop. It is the only route to QuettaSim.
 
-Softmax is timed only where it is its own kernel. `just softmax <gpu>` (`probes/softmax.py`) times the sampler's and MoE routing's softmax (torch and vLLM's `topk_softmax`), and an unfused attention stand-in: QK^T, softmax and PV as three ops beside the fused kernel at flash_attn's shapes, which shows what softmax costs as a separate pass, not inside the fused kernel. Softmax inside fused attention has no kernel boundary and no tool times it; `--ncu` adds the fused kernel's instruction share per pipe, whose XU share bounds its exp work as a share of instructions, not a time. `qbench profile --source kernels` reports the `softmax (MoE routing)` and `softmax (standalone)` families with per-call p50 and p99 (`docs/runbooks/probes.md` "Softmax").
+Softmax is timed only where it is its own kernel. `just probe softmax "--gpu-label <gpu>"` (`probes/softmax.py`) times the sampler's and MoE routing's softmax (torch and vLLM's `topk_softmax`), and an unfused attention stand-in: QK^T, softmax and PV as three ops beside the fused kernel at flash_attn's shapes, which shows what softmax costs as a separate pass, not inside the fused kernel. Softmax inside fused attention has no kernel boundary and no tool times it; `--ncu` adds the fused kernel's instruction share per pipe, whose XU share bounds its exp work as a share of instructions, not a time. `qbench profile --source kernels` reports the `softmax (MoE routing)` and `softmax (standalone)` families with per-call p50 and p99 (`docs/runbooks/probes.md` "Softmax").
 
 ## Compare
 
@@ -199,7 +201,7 @@ qbench run <run>.yaml --set engine.name=reference --set engine.layers=N --set en
 qbench compare results/truncated-vllm results/truncated-f32 --floor results/truncated-bf16
 ```
 
-To check floor determinism, score twice in separate runs and verify argmax agreement at every position and a maximum log-probability delta of zero. `qbench profile --source kernels` gives per-kernel GPU time per decode step from an nsys-armed run, and `just moe-routing <model>` (`probes/moe.py --routing`) dumps one MoE block for an engine-side diff.
+To check floor determinism, score twice in separate runs and verify argmax agreement at every position and a maximum log-probability delta of zero. `qbench profile --source kernels` gives per-kernel GPU time per decode step from an nsys-armed run, and `just probe moe "--routing --gpu-label <gpu> --model <model>"` (`probes/moe.py --routing`) dumps one MoE block for an engine-side diff.
 
 `qbench profile --source timeline [--kernel-window <nvtx range or START:END seconds>]` draws the same capture as a timeline: it writes `kernels.trace.json`, which https://ui.perfetto.dev opens (Open trace file). Each GPU is a process and each CUDA stream a track; each kernel is a bar named by its kernel, with its family (the `kernels` table's) as the category and its grid, block, registers and shared memory in its args, so gaps between kernels (launch overhead, host stalls) and the order of GEMM, attention and collective kernels within a step are visible. A capture over 1,000,000 events is refused rather than cut, since a timeline missing events reads as idle GPU time; name an NVTX range, or a span of seconds from the capture's first kernel (`--kernel-window 60:61`, also read by the kernels source), since a server's own capture has no NVTX range around the part worth drawing. qbench arms nsys with `--cuda-graph-trace=node`, so each kernel inside a CUDA graph (a vLLM or SGLang decode step) is listed; both sources refuse a capture with graphs traced whole, nsys's default, whose kernels it does not hold. A torch-armed run's `torch_trace.json` opens in the same viewer as it is.
 

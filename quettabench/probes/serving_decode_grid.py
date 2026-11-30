@@ -452,7 +452,7 @@ def main(argv=None) -> None:
                 w.writerow({k: row.get(k, "") for k in SUMMARY_FIELDS})
         print(f"\nwrote {out_raw} + {out_sum}", flush=True)
         print(
-            "authoritative grid CSV: just export --only serving_decode_grid "
+            "authoritative grid CSV: qbench export --only serving_decode_grid "
             f"--results <dir holding {out_raw.name}> --dest <dir>",
             flush=True,
         )

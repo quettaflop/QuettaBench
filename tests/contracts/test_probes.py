@@ -1619,11 +1619,24 @@ def test_remote_probe_refuses_odd_names(argv, tmp_path, monkeypatch):
     assert host.calls == []
 
 
-def test_the_r2_mirror_has_its_own_prefix_and_never_deletes():
+def test_the_justfile_keeps_its_eleven_recipes_and_no_r2_settings():
     text = JUSTFILE.read_text()
-    assert 'r2_prefix := "profiling/qbench_probes"' in text
-    assert "--delete" not in text and "mirror-up-prune" not in text
-    assert "kernel_data" not in "".join(ln for ln in text.splitlines() if "r2_" in ln)
+    recipes = re.findall(r"^([a-z][a-z0-9-]*)(?: [^\n]*)?:$", text, re.M)
+    assert recipes == [
+        "default",
+        "provision",
+        "run",
+        "xval",
+        "confirm",
+        "fetch",
+        "upload",
+        "probe",
+        "remote-probe",
+        "image",
+        "test",
+        "lint",
+    ]
+    assert "r2" not in text.lower() and "mirror" not in text
 
 
 def test_probes_import_their_siblings_at_the_top():
@@ -1688,7 +1701,9 @@ def runbook_drift(path: Path) -> list[str]:
             missing = flags - argparse_flags(PROBES_DIR / f"{probe}.py")
             if missing:
                 found.append(f"{where} {probe} lacks {sorted(missing)}")
-        for recipe in re.findall(r"`just (?:[a-z_]+=\S+ )*([a-z][a-z0-9-]*)", line):
+        named = re.findall(r"`just (?:[a-z_]+=\S+ )*([a-z][a-z0-9-]*)", line)
+        named += re.findall(r"recipe: `([a-z][\w-]*)", line)
+        for recipe in named:
             if recipe not in recipes:
                 found.append(f"{where} no recipe {recipe}")
         for script in re.findall(r"((?:quettabench/)?(?:profiling|scripts)/[\w./-]+\.py)", line):

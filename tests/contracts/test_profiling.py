@@ -512,8 +512,6 @@ class LiveProbes(unittest.TestCase):
         self.assertNotIn("HERE", text)
         top = {n.module for n in tree.body if isinstance(n, ast.ImportFrom)}
         self.assertLessEqual({"engine.sim.closed_loop", "kernel_composed.types"}, top)
-        justfile = (here.parents[1] / "justfile").read_text()
-        self.assertIn("--device-yaml {{quettasim_root}}/device_spec/{{lowercase(gpu)}}.yaml", justfile)
 
 
 QUETTASIM_MODULES = (
