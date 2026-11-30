@@ -30,7 +30,7 @@ from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCf
 from quettabench.engines import launcher
 from quettabench.engines.drivers import HttpDriver
 from quettabench.metrics.results import RunStopped, RunWriter, jsonl_row, summary_tag_lines
-from quettabench.metrics.summary import SPEC_NOT_TOTALLED, RequestResult
+from quettabench.metrics.summary import SPEC_NOT_TOTALLED, RequestResult, steady_window
 from quettabench.modes import serve
 from quettabench.workloads.base import Request
 from quettabench.workloads.live import RealTrace
@@ -49,7 +49,7 @@ class FakeDriver:
         self.short = short or {}  # (session, turn) -> output tokens to return instead of the planned length
 
     @asynccontextmanager
-    async def session(self, concurrency, open_loop=False, read_timeout_s=None):
+    async def session(self, concurrency, open_loop=False, read_timeout_s=None, *, drain_timeout_s=None):
         yield None
 
     def quiet_s(self):
@@ -329,6 +329,77 @@ class TimedDriver(FakeDriver):
 
 
 class Sessions(unittest.TestCase):
+    def test_a_failed_http_drain_preserves_its_close_but_a_failure_without_sse_close_uses_wall_time(self):
+        row = RequestResult(success=False, error_kind="connection_error", sent_perf_s=101.0, stream_closed_s=0.025)
+        with mock.patch.object(serve.time, "perf_counter", return_value=101.075):
+            self.assertAlmostEqual(serve.completed_at(row, 100), 1.025)
+            row.stream_closed_s = None
+            self.assertAlmostEqual(serve.completed_at(row, 100), 1.075)
+
+    def test_transport_cleanup_does_not_extend_measured_requests_or_double_count_tool_waits(self):
+        mode = ModeCfg(concurrency=1, warmup=0)
+        for kind, wait_ms, drain in (
+            ("single", 0, 0.05),
+            ("session", 0, 0),
+            ("session", 0, 0.05),
+            ("session", 20, 0.05),
+            ("session", 100, 0.05),
+        ):
+            with self.subTest(kind=kind, wait_ms=wait_ms, drain=drain):
+                clock = [100.0]
+                rows = []
+
+                async def send(request, **kwargs):
+                    sent = clock[0]
+                    clock[0] += 0.025 + drain  # DONE at 25 ms; reuse waits until HTTP EOF.
+                    return RequestResult(
+                        success=True,
+                        sent_perf_s=sent,
+                        stream_closed_s=0.025,
+                        ttft=0.005,
+                        e2el=0.01,
+                        input_tokens=4,
+                        output_tokens=2,
+                        usage_reported=True,
+                    )
+
+                async def sleep(delay):
+                    clock[0] += delay
+
+                def emit(request, row):
+                    rows.append(row)
+
+                def request_id(*args):
+                    return "r"
+
+                with (
+                    mock.patch.object(time, "perf_counter", side_effect=lambda: clock[0]),
+                    mock.patch.object(asyncio, "sleep", sleep),
+                ):
+                    if kind == "single":
+                        driver = mock.Mock(send=send)
+                        asyncio.run(serve.replay(single_trace(1), driver, mode, emit, [0.0], request_id, {}))
+                    else:
+                        trace = session_trace(3, 2)
+                        trace.pacing = TurnPacing("per-session", tool_wait_ms=wait_ms)
+                        dispatcher = serve.SessionDispatcher(
+                            trace, mode, serve.DEFAULT_WORKLOAD, send, request_id, emit
+                        )
+                        asyncio.run(dispatcher.run({}))
+                for row in rows:
+                    self.assertAlmostEqual(row.completed_at_s - row.sent_at_s, 0.025)
+                    self.assertAlmostEqual(row.client_request_wall_s, 0.025)
+                summary = serve.aggregate(rows, clock[0] - 100)
+                self.assertAlmostEqual(summary.busy_time_s, len(rows) * 0.025)
+                if kind == "session":
+                    self.assertAlmostEqual(rows[1].sent_at_s - rows[0].completed_at_s, max(drain, wait_ms / 1000))
+                    window = steady_window(dispatcher.session_times, 1, agent_of=dispatcher.agent_of)
+                    self.assertAlmostEqual(dispatcher.session_times[0][2], rows[1].sent_at_s + 0.025)
+                    if drain:
+                        self.assertIn("an agent was idle 0.050 s", window["reason"])
+                    else:
+                        self.assertAlmostEqual(window["start_s"], rows[1].sent_at_s + 0.025)
+
     def test_an_agent_holds_its_slot_from_first_turn_to_last(self):
         driver = TimedDriver()
         summary, out = run(session_trace(12, 3), driver, ModeCfg(concurrency=3, warmup=0))

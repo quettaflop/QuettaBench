@@ -19,7 +19,7 @@ from pathlib import Path
 
 import aiohttp
 
-from quettabench.engines.drivers import sse_lines
+from quettabench.engines.drivers import drain_response, sse_lines
 from quettabench.metrics.summary import SUMMARY_FIELDS, summarize_cell
 from quettabench.probes.base import launch_vllm, run_recorded
 
@@ -126,6 +126,7 @@ async def _stream_once(session, url: str, headers: dict, payload: dict) -> list[
                 continue
             data = raw[5:].strip()
             if data == b"[DONE]":
+                await drain_response(resp, session.timeout.sock_read or session.timeout.total)
                 break
             now = time.perf_counter()
             if json.loads(data).get("choices"):

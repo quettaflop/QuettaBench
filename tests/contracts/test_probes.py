@@ -25,8 +25,10 @@ from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock
 
+import aiohttp
 import pytest
-from aiohttp import StreamReader
+from aiohttp import StreamReader, web
+from aiohttp.test_utils import TestServer
 
 from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
@@ -59,6 +61,10 @@ def recorded(argv, main, name="gemm", **kw):
 def measures(argv):
     """A probe main that records one row."""
     emit(ProbeRow("gemm", "gemm/H100.csv", {"M": 1, "N": 2, "K": 3}, {"latency_us": 4.5}, "eager"))
+
+
+def probe_session(post):
+    return SimpleNamespace(post=post, timeout=aiohttp.ClientTimeout(total=1))
 
 
 class DecodeGridCells(unittest.TestCase):
@@ -97,10 +103,97 @@ class DecodeGridCells(unittest.TestCase):
 
         clock = [0.0]
         stream = helpers.TimedStream(clock, helpers.COMPLETIONS_USAGE_THEN_TEXT)
-        session = types.SimpleNamespace(post=lambda *a, **kw: stream)
+        session = probe_session(lambda *a, **kw: stream)
         with mock.patch.object(serving_decode_grid.time, "perf_counter", lambda: clock[0]):
             times = asyncio.run(serving_decode_grid._stream_once(session, "http://stub", {}, {}))
         self.assertEqual(times, [0.30, 0.49])
+
+
+@pytest.mark.parametrize("probe, budgets", [(stage, [300, 300]), (grid, [600])], ids=["stage", "grid"])
+def test_probe_passes_its_configured_read_budget_to_the_eof_drain(probe, budgets, monkeypatch, tmp_path):
+    reply = helpers.TimedStream([0.0], helpers.CHAT_ROLE_THEN_OUTPUT)
+    monkeypatch.setattr(aiohttp.ClientSession, "post", mock.Mock(return_value=reply))
+    drain = mock.AsyncMock()
+    monkeypatch.setattr(probe, "drain_response", drain)
+    if probe is stage:
+        monkeypatch.setattr(stage, "histogram_sums", lambda url: dict.fromkeys(stage._PROM_METRICS))
+        asyncio.run(stage.run_sweep("http://stub", "m", [2], [0], 1, tmp_path / "stage.csv", "k"))
+    else:
+        spec = {"req": 0, "prompt_tokens": 4, "osl": 2, "nominal_T": 8, "cell_b": 1}
+        asyncio.run(grid._run_shard([spec], 1, "k", "m", "ignore_eos", None))
+    assert drain.await_args_list == [mock.call(reply, budget) for budget in budgets]
+
+
+@pytest.mark.parametrize("probe", [stage, grid])
+@pytest.mark.parametrize("tail", ["split", "disconnect", "malformed", "trickle"])
+def test_probe_checks_the_http_end_after_its_timed_events(probe, tail, monkeypatch):
+    async def run():
+        seen = asyncio.Event()
+        connections = []
+        token = b'data: {"choices":[{"text":"x","delta":{"content":"x"}}]}\n\n'
+        usage = b'data: {"choices":[],"usage":{"prompt_tokens":3}}\n\n'
+
+        async def stream(request):
+            connections.append(request.transport)
+            reply = web.StreamResponse()
+            await reply.prepare(request)
+            await reply.write(token * 2 + usage + b"data: [DONE]\n\n")
+            await seen.wait()  # force the HTTP terminator into a later read than [DONE]
+            with contextlib.suppress(ConnectionResetError):
+                if tail == "disconnect":
+                    request.transport.abort()
+                elif tail == "malformed":
+                    request.transport.write(b"invalid-chunk-size\r\n")
+                elif tail == "trickle":
+                    while True:
+                        await reply.write(b": ping\n\n")
+                        await asyncio.sleep(0.01)
+                else:
+                    await reply.write_eof(token + b"data: {invalid}\n\n")
+            return reply
+
+        clock = [0]
+        lines = probe.sse_lines
+
+        async def observe(content):
+            async for line in lines(content):
+                if line.startswith(b"data:"):
+                    clock[0] += 1
+                if line.strip() == b"data: [DONE]":
+                    seen.set()
+                yield line
+
+        monkeypatch.setattr(probe, "sse_lines", observe)
+        monkeypatch.setattr(probe, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+        app = web.Application()
+        app.router.add_post("/", stream)
+        timeout = aiohttp.ClientTimeout(total=10, sock_read=0.2 if tail == "trickle" else 2)
+        async with TestServer(app) as server, aiohttp.ClientSession(timeout=timeout) as session:
+            url = server.make_url("/")
+            for _ in range(5 if tail == "split" else 1):
+                seen.clear()
+                clock[0] = 0
+                request = (
+                    stage.ttft_once(session, url, "m", "hi")
+                    if probe is stage
+                    else grid._stream_once(session, url, {}, {})
+                )
+                if tail in {"disconnect", "malformed"}:
+                    with pytest.raises((aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, ConnectionError)):
+                        await request
+                elif tail == "trickle":
+                    with pytest.raises(asyncio.TimeoutError):
+                        await request
+                elif probe is stage:
+                    assert await request == {"ttft_ms": 1000.0, "client_connect_ms": 0.0, "prompt_tokens": 3}
+                else:
+                    assert await request == [1, 2]
+        if tail == "split":
+            assert len(connections) == 5
+            assert len(set(connections)) == 1
+
+    # The outer deadline expires outside pytest.raises, so only the probe can satisfy the timeout check.
+    asyncio.run(asyncio.wait_for(run(), timeout=4))
 
 
 def test_grid_counts_long_choice():
@@ -114,7 +207,7 @@ def test_grid_counts_long_choice():
         reader.feed_eof()
         r = Reply([], [])
         r.content = reader
-        return await grid._stream_once(SimpleNamespace(post=lambda *a, **kw: r), "http://stub", {}, {})
+        return await grid._stream_once(probe_session(lambda *a, **kw: r), "http://stub", {}, {})
 
     assert len(asyncio.run(case())) == 1
 
@@ -475,7 +568,7 @@ def stage_split_ttft(frames):
     from quettabench.probes import serving_stage_split as sss
 
     clock = [0.0]
-    session = types.SimpleNamespace(post=lambda *a, **kw: helpers.TimedStream(clock, frames))
+    session = probe_session(lambda *a, **kw: helpers.TimedStream(clock, frames))
     with mock.patch.object(sss.time, "perf_counter", lambda: clock[0]):
         return asyncio.run(sss.ttft_once(session, "http://stub", "m", "hi"))["ttft_ms"]
 
@@ -528,7 +621,7 @@ def test_stage_complete_cell_or_refusal(monkeypatch, missing_index):
         frames.append((base + 1, None))
         responses.append(frames)
     streams = iter(responses)
-    session = SimpleNamespace(post=lambda *a, **kw: Reply(clock, next(streams)))
+    session = probe_session(lambda *a, **kw: Reply(clock, next(streams)))
     monkeypatch.setattr(stage, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
     monkeypatch.setattr(stage, "histogram_sums", lambda *args: {k: 0.0 for k in stage._PROM_METRICS})
     if missing_index is None:
@@ -542,7 +635,7 @@ def test_stage_complete_cell_or_refusal(monkeypatch, missing_index):
 def stage_cell(scrapes):
     """measure() over three replies with output, one unscored and two scored, reading these scrapes in turn."""
     clock = [0.0]
-    session = SimpleNamespace(post=lambda *a, **kw: helpers.TimedStream(clock, helpers.CHAT_ROLE_THEN_OUTPUT))
+    session = probe_session(lambda *a, **kw: helpers.TimedStream(clock, helpers.CHAT_ROLE_THEN_OUTPUT))
     sums = iter(scrapes)
     with (
         mock.patch.object(stage, "time", SimpleNamespace(perf_counter=lambda: clock[0])),

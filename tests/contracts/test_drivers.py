@@ -37,20 +37,18 @@ from quettabench.engines.drivers import (
 )
 from quettabench.metrics.results import RunWriter, jsonl_row
 from quettabench.metrics.step_fit import fit_run
-from quettabench.metrics.summary import RequestResult, annotate_request_observability
+from quettabench.metrics.summary import RequestResult, aggregate, annotate_request_observability
 from quettabench.modes import serve
 from quettabench.workloads.base import Request
+from quettabench.workloads.live import RealTrace
 from tests.contracts import helpers
 from tests.golden._harness import DENSE_CONFIG, FIXTURES, REPO, compare_path, fresh_import, grid_argv, run_grid_cli
 
 
 class _Resp:
     def __init__(self, lines, status=200):
-        self.status, self._lines = status, lines
-
-    @property
-    def content(self):
-        return _ChatResp._Lines(self._lines)
+        self.status = status
+        self.content = _ChatResp._Lines(lines)
 
     async def text(self, errors="strict"):
         return "stub"
@@ -451,7 +449,7 @@ class _ChatResp:
         """A stream that stalls before a given line, like a slow tail."""
 
         def __init__(self, lines, pause_before=None, pause_s=0.0):
-            self._lines, self._pause_before, self._pause_s = lines, pause_before, pause_s
+            self._lines, self._pause_before, self._pause_s = iter(lines), pause_before, pause_s
 
         async def iter_any(self):
             for line in self._lines:
@@ -493,7 +491,215 @@ def _run(session):
     )
 
 
+@contextlib.contextmanager
+def _client_read_done():
+    """Let the server send HTTP EOF only after the real client has read the SSE marker."""
+    seen = asyncio.Event()
+    lines = drivers.sse_lines
+
+    async def observe(content):
+        async for line in lines(content):
+            if line.strip() == b"data: [DONE]":
+                seen.set()
+            yield line
+
+    with mock.patch.object(drivers, "sse_lines", observe):
+        yield seen
+
+
 class IdleConnectionTests(unittest.TestCase):
+    def test_serve_counts_an_unfinished_body_without_aborting_the_other_requests(self):
+        async def run(endpoint, stall):
+            # One quick EOF, one between the two drain budgets, and one missing EOF.
+            tails = iter((0.03, 0.24, None))
+            release = asyncio.Event()
+            token = _sse(_chunk({"content": "x"}) if endpoint == "chat" else {"choices": [{"text": "x"}]})
+
+            async def stream(request):
+                tail = next(tails)
+                reply = web.StreamResponse()
+                await reply.prepare(request)
+                await reply.write(token)
+                if tail is None:
+                    # Leave little time on the generation watchdog when [DONE] itself arrives.
+                    await asyncio.sleep(0.8 * stall)
+                await reply.write(
+                    _sse({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}) + b"data: [DONE]\n\n"
+                )
+                if tail is None:
+                    await release.wait()
+                else:
+                    await asyncio.sleep(tail)
+                with contextlib.suppress(ConnectionResetError):
+                    await reply.write_eof()
+                return reply
+
+            path = "/v1/chat/completions" if endpoint == "chat" else "/v1/completions"
+            prompt = [{"role": "user", "content": "x"}]
+            trace = RealTrace(
+                [Request([], 0, order=i, output_length=1, messages=prompt) for i in range(3)], "t", "jsonl"
+            )
+            emitted = []
+            mode = ModeCfg(concurrency=1, warmup=0, stall_abort_s=stall)
+            async with _web_server(stream, path) as base:
+                driver = HttpDriver(endpoint, url=base + path, model="m")
+                outstanding = []
+                drain_body = drivers.drain_response
+
+                async def observe_drain(response, timeout_s):
+                    outstanding.append((driver.in_flight, driver.quiet_s(), timeout_s))
+                    await drain_body(response, timeout_s)
+
+                try:
+                    with (
+                        mock.patch.object(driver, "spec_decode_counters", return_value=None),
+                        mock.patch.object(drivers, "drain_response", side_effect=observe_drain),
+                    ):
+                        measured = await serve.measure(
+                            trace, driver, mode, lambda _, r: emitted.append(r), serve.DEFAULT_WORKLOAD, lambda *_: None
+                        )
+                finally:
+                    release.set()
+            self.assertEqual(outstanding, [(0, 0.0, stall / 2)] * 3)
+            self.assertEqual(measured.results, emitted)
+            self.assertEqual([r.success for r in emitted], [True, stall > 0.48, False])
+            for row in emitted:
+                self.assertIsNotNone(row.ttft)
+                self.assertEqual(row.e2el, row.ttft)
+                self.assertEqual(list(row.itl), [])
+                if not row.success:
+                    self.assertEqual(row.error_kind, "timeout")
+                    self.assertIn("HTTP EOF", row.error)
+
+        for endpoint in ("chat", "completions"):
+            for stall in (0.32, 0.8):
+                with self.subTest(endpoint=endpoint, stall=stall):
+                    asyncio.run(asyncio.wait_for(run(endpoint, stall), timeout=7))
+
+    def test_reset_drains_its_success_body_before_the_next_reset(self):
+        async def run():
+            peers = []
+            release = asyncio.Event()
+            headers_sent = asyncio.Event()
+
+            async def reset(req):
+                peers.append(req.transport)
+                reply = web.StreamResponse()
+                await reply.prepare(req)
+                if len(peers) == 1:
+                    headers_sent.set()
+                    await release.wait()
+                with contextlib.suppress(ConnectionResetError):
+                    await reply.write_eof(b"cache flushed")
+                return reply
+
+            async with _web_server(reset, "/flush_cache") as base:
+                driver = HttpDriver("completions", "sglang", url=base + "/v1/completions", model="m")
+                async with driver.session(1):
+                    first = asyncio.create_task(driver.reset())
+                    try:
+                        await headers_sent.wait()
+                        done, _ = await asyncio.wait({first}, timeout=0.05)
+                        self.assertFalse(done)
+                    finally:
+                        release.set()
+                        await first
+                    await driver.reset()
+            self.assertIs(peers[0], peers[1])
+
+        asyncio.run(asyncio.wait_for(run(), timeout=4))
+
+    def test_a_split_http_end_reuses_one_connection_without_counting_data_after_done(self):
+        async def run(endpoint):
+            connections = []
+            finish_http = asyncio.Event()
+            token = _sse(_chunk({"content": "x"}) if endpoint == "chat" else {"choices": [{"text": "x"}]})
+
+            async def stream(request):
+                connections.append(request.transport)
+                reply = web.StreamResponse()
+                await reply.prepare(request)
+                await reply.write(token + b"data: [DONE]\n\n")
+                await finish_http.wait()
+                with contextlib.suppress(ConnectionResetError):
+                    await reply.write_eof(token + b"data: {invalid}\n\n")
+                return reply
+
+            path = "/v1/chat/completions" if endpoint == "chat" else "/v1/completions"
+            async with _web_server(stream, path) as base:
+                driver = HttpDriver(endpoint, url=base + path, model="m")
+                prompt = Request([], 0, output_length=1, messages=[{"role": "user", "content": "x"}])
+                async with driver.session(1):
+                    with _client_read_done() as done_read:
+                        first = asyncio.create_task(driver.send(prompt))
+                        try:
+                            await done_read.wait()
+                        finally:
+                            finish_http.set()
+                        rows = [await first, await driver.send(prompt)]
+            for row in rows:
+                self.assertTrue(row.success, row.error)
+                self.assertIsNotNone(row.ttft)
+                self.assertEqual(row.e2el, row.ttft)
+                self.assertEqual(len(row.itl), 0)
+            self.assertEqual(len(connections), 2)
+            self.assertIs(connections[0], connections[1], "split HTTP terminator forced a new TCP connection")
+
+        for endpoint in ("chat", "completions"):
+            with self.subTest(endpoint=endpoint):
+                asyncio.run(asyncio.wait_for(run(endpoint), timeout=5))
+
+    def test_an_unfinished_http_body_after_done_fails_with_its_token_timings(self):
+        async def run(endpoint, tail):
+            release = asyncio.Event()
+            token = _sse(_chunk({"content": "x"}) if endpoint == "chat" else {"choices": [{"text": "x"}]})
+            usage = _sse({"choices": [], "usage": {"completion_tokens": 2, "prompt_tokens": 1}})
+
+            async def stream(request):
+                reply = web.StreamResponse()
+                await reply.prepare(request)
+                await reply.write(token * 2 + usage + b"data: [DONE]\n\n")
+                if tail == "disconnect":
+                    await done_read.wait()
+                    request.transport.abort()
+                elif tail == "comments":
+                    with contextlib.suppress(ConnectionResetError):
+                        while not release.is_set():
+                            await reply.write(b": ping\n\n")
+                            await asyncio.sleep(0.01)
+                else:
+                    await release.wait()
+                return reply
+
+            path = "/v1/chat/completions" if endpoint == "chat" else "/v1/completions"
+            async with _web_server(stream, path) as base:
+                driver = HttpDriver(endpoint, url=base + path, model="m", timeout=30)
+                prompt = Request([], 0, output_length=2, messages=[{"role": "user", "content": "x"}])
+                try:
+                    async with driver.session(1, read_timeout_s=0.1):
+                        with _client_read_done() as done_read:
+                            started = asyncio.get_running_loop().time()
+                            row = await asyncio.wait_for(driver.send(prompt), timeout=2)
+                            wall_s = asyncio.get_running_loop().time() - started
+                finally:
+                    release.set()
+            if tail == "comments":
+                # The configured 100 ms total drain budget also bounds a peer that keeps its socket active.
+                self.assertLess(wall_s, 0.5)
+            expected = "connection_error" if tail == "disconnect" else "timeout"
+            self.assertEqual((row.success, row.error_kind), (False, expected))
+            self.assertIn("after SSE [DONE]", row.error)
+            self.assertEqual((row.output_tokens, len(row.itl)), (2, 1))
+            self.assertEqual(row.tpot, row.itl[0])
+            self.assertGreaterEqual(row.stream_closed_s, row.e2el)
+            summary = aggregate([row], 1.0)
+            self.assertEqual((summary.successful_requests, summary.failed_requests), (0, 1))
+
+        for endpoint in ("chat", "completions"):
+            for tail in ("silent", "comments", "disconnect"):
+                with self.subTest(endpoint=endpoint, tail=tail):
+                    asyncio.run(run(endpoint, tail))
+
     def test_idle_connections_close_before_the_server_closes_them(self):
         # vLLM's keep-alive is 5 s; a client keeping connections longer reuses ones the server already closed.
         drv = HttpDriver("chat", url="http://h:8000/v1/chat/completions", model="m", timeout=9)
@@ -504,6 +710,163 @@ class IdleConnectionTests(unittest.TestCase):
 
         self.assertEqual(asyncio.run(go()), drivers.IDLE_CONNECTION_S)
         self.assertLess(drivers.IDLE_CONNECTION_S, 5.0)
+
+    def test_connection_lost_after_done_fails_even_if_the_body_reader_does_not_wake(self):
+        async def run(endpoint, notified):
+            reading_tail = asyncio.Event()
+            closed = asyncio.get_running_loop().create_future()
+            connection = mock.Mock(closed=False)
+            if notified:
+                connection.protocol.closed = closed
+            else:
+                connection.protocol = object()  # Older aiohttp has no protocol.closed future.
+
+            class Body:
+                first = True
+
+                def is_eof(self):
+                    return False
+
+                def exception(self):
+                    return None
+
+                async def iter_any(self):
+                    if self.first:
+                        self.first = False
+                        yield b'data: {"choices":[{"text":"x","delta":{"content":"x"}}]}\n\n'
+                        yield b"data: [DONE]\n\n"
+                    else:
+                        reading_tail.set()
+                        await asyncio.Event().wait()
+
+            response = _ChatResp([])
+            response.connection, response.content = connection, Body()
+            session = mock.Mock()
+            session.post.return_value = response
+            driver = drivers._stream_chat if endpoint == "chat" else drivers._stream_completions
+            request = asyncio.create_task(
+                driver(session, "local", "m", [{"role": "user", "content": "x"}], 1, read_timeout_s=5)
+            )
+            try:
+                await asyncio.wait_for(reading_tail.wait(), 1)
+                connection.closed = True
+                closed.set_result(None)
+                result = await asyncio.wait_for(request, 1)
+            finally:
+                if not request.done():
+                    request.cancel()
+                    await asyncio.gather(request, return_exceptions=True)
+            self.assertEqual((result.success, result.error_kind), (False, "connection_error"))
+            self.assertIn("after SSE [DONE]", result.error)
+
+        for endpoint in ("chat", "completions"):
+            for notified in (False, True):
+                with self.subTest(endpoint=endpoint, notified=notified):
+                    asyncio.run(run(endpoint, notified))
+
+    def test_reset_body_reader_after_done_is_a_connection_failure(self):
+        class ResetTail:
+            first = True
+
+            async def iter_any(self):
+                if self.first:
+                    self.first = False
+                    yield b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+                    yield b"data: [DONE]\n\n"
+                else:
+                    raise aiohttp.ServerDisconnectedError("connection reset")
+
+        response = _ChatResp([])
+        response.content = ResetTail()
+        session = mock.Mock()
+        session.post.return_value = response
+        result = _run(session)
+        self.assertEqual((result.success, result.error_kind), (False, "connection_error"))
+        self.assertIn("after SSE [DONE]", result.error)
+        self.assertIsNotNone(result.ttft)
+
+    def test_cancelling_a_drain_joins_its_reader_and_preserves_the_connection_close_signal(self):
+        async def run():
+            reading, stopped = asyncio.Event(), asyncio.Event()
+
+            class Body:
+                def is_eof(self):
+                    return False
+
+                async def iter_any(self):
+                    reading.set()
+                    try:
+                        await asyncio.Event().wait()
+                        yield b""
+                    finally:
+                        stopped.set()
+
+            closed = asyncio.get_running_loop().create_future()
+            connection = mock.Mock(closed=False)
+            connection.protocol.closed = closed
+            future = asyncio.create_task(drivers.drain_response(mock.Mock(connection=connection, content=Body()), 30))
+            await asyncio.wait_for(reading.wait(), 1)
+            future.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await future
+            self.assertTrue(stopped.is_set())
+            self.assertFalse(closed.done())
+            closed.set_result(None)
+
+        asyncio.run(run())
+
+    def test_a_slow_first_token_does_not_spend_the_http_tail_timeout(self):
+        async def request(pause_before):
+            token, done = _chat_sse([_delta("x")])
+            session = _ChatSession([token, done, b": tail\n"], pause_before=pause_before, pause_s=0.1)
+            driver = HttpDriver("chat")
+            async with driver.session(1, drain_timeout_s=0.02):
+                return await driver.send_request(session, "local", "m", [{"role": "user", "content": "hi"}], 1)
+
+        slow_token = asyncio.run(request(b"data: {"))
+        self.assertTrue(slow_token.success, slow_token.error)
+        slow_tail = asyncio.run(request(b": tail"))
+        self.assertEqual((slow_tail.success, slow_tail.error_kind), (False, "timeout"))
+        self.assertIsNotNone(slow_tail.ttft)
+
+    def test_response_doubles_resume_at_the_next_unread_byte(self):
+        async def read(response):
+            async for line in response.content.iter_any():
+                if line == b"data: [DONE]\n":
+                    break
+            return [part async for part in response.content.iter_any()]
+
+        for response_type in (_Resp, _ChatResp):
+            with self.subTest(response_type=response_type.__name__):
+                response = response_type([b"data: [DONE]\n", b"tail"])
+                self.assertEqual(asyncio.run(read(response)), [b"tail"])
+
+    def test_done_fixes_stream_close_and_the_zero_token_fallback_before_http_drain(self):
+        for endpoint in ("chat", "completions"):
+            token = _delta("x") if endpoint == "chat" else {"choices": [{"text": "x"}]}
+            send = drivers._stream_chat if endpoint == "chat" else drivers._stream_completions
+            for case, chunks in (
+                ("empty", []),
+                ("usage only", [{"choices": [], "usage": {"completion_tokens": 0}}]),
+                ("token", [token]),
+            ):
+                for drain in (0, 0.05):
+                    with self.subTest(endpoint=endpoint, case=case, drain=drain):
+                        clock = [1.0]
+                        frames = [(1.01, chunk) for chunk in chunks] + [(1.03, None), (1.03 + drain, {})]
+                        session = mock.Mock()
+                        session.post.return_value = helpers.Reply(clock, iter(frames))
+                        with mock.patch.object(drivers.time, "perf_counter", side_effect=lambda: clock[0]):
+                            row = asyncio.run(send(session, "http://stub", "m", [{"role": "user", "content": "hi"}], 1))
+                        self.assertTrue(row.success, row.error)
+                        self.assertAlmostEqual(clock[0], 1.03 + drain)
+                        self.assertAlmostEqual(row.stream_closed_s, 0.03)
+                        if case == "token":
+                            self.assertAlmostEqual(row.ttft, 0.01)
+                            self.assertAlmostEqual(row.e2el, 0.01)
+                        else:
+                            self.assertIsNone(row.ttft)
+                            self.assertEqual(row.e2el, row.stream_closed_s)
 
 
 class FailureKindTests(unittest.TestCase):
@@ -901,10 +1264,10 @@ def _chunk(delta, finish_reason=None):
 
 
 @asynccontextmanager
-async def _web_server(handler):
-    """A real HTTP server on this loop answering /v1/chat/completions with handler; yields its base URL."""
+async def _web_server(handler, path="/v1/chat/completions"):
+    """Serve the handler on this loop and yield its base URL."""
     app = web.Application()
-    app.router.add_post("/v1/chat/completions", handler)
+    app.router.add_post(path, handler)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -1016,6 +1379,59 @@ class TestReasoningChunksCounted(unittest.TestCase):
 
 class ServerSilence(unittest.TestCase):
     """What the stall watchdog reads, and the read timeout that ends one request the server went quiet on."""
+
+    def test_done_restarts_the_silence_interval_for_a_still_generating_peer(self):
+        async def run():
+            peer_open, release_peer = asyncio.Event(), asyncio.Event()
+            draining, release_eof = asyncio.Event(), asyncio.Event()
+            clock = mock.Mock()
+            clock.perf_counter.return_value = 100.0
+            real_drain = drivers.drain_response
+
+            async def observe_drain(response, timeout_s):
+                draining.set()
+                await real_drain(response, timeout_s)
+
+            async def stream(request):
+                if request.headers["X-Request-Id"] == "peer":
+                    peer_open.set()
+                    await release_peer.wait()
+                    return web.Response(body=b"data: [DONE]\n\n")
+                response = web.StreamResponse()
+                await response.prepare(request)
+                clock.perf_counter.return_value = 109.0
+                self.assertEqual((driver.in_flight, driver.quiet_s()), (2, 9.0))
+                await response.write(b"data: [DONE]\n\n")
+                await release_eof.wait()
+                await response.write_eof()
+                return response
+
+            async with _web_server(stream) as base:
+                driver = HttpDriver("chat", url=base + "/v1/chat/completions", model="m")
+                prompt = Request([], 0, output_length=1, messages=[{"role": "user", "content": "hi"}])
+                with (
+                    mock.patch.object(drivers, "time", clock),
+                    mock.patch.object(drivers, "drain_response", observe_drain),
+                ):
+                    async with driver.session(2):
+                        peer = asyncio.create_task(driver.send(prompt, request_id="peer"))
+                        await peer_open.wait()
+                        finishing = asyncio.create_task(driver.send(prompt, request_id="finishing"))
+                        try:
+                            await draining.wait()
+                            self.assertFalse(finishing.done())
+                            clock.perf_counter.return_value = 112.0
+                            self.assertEqual((driver.in_flight, driver.quiet_s()), (1, 3.0))
+                            release_peer.set()
+                            row = await serve.unless_server_stalls(peer, driver, 10.0)
+                            self.assertTrue(row.success, row.error)
+                        finally:
+                            release_eof.set()
+                            release_peer.set()
+                            await asyncio.gather(peer, finishing, return_exceptions=True)
+                        self.assertTrue(finishing.result().success)
+
+        asyncio.run(asyncio.wait_for(run(), timeout=5))
 
     def test_quiet_counts_while_a_request_is_out_and_not_across_a_spell_with_none_out(self):
         drv = HttpDriver("chat")

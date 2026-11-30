@@ -269,6 +269,13 @@ def emitter(mode, writer, probe=None):
     return emit
 
 
+def completed_at(result, run_start):
+    """Time the reply finished on the run clock, before an HTTP driver drains its connection for reuse."""
+    if result.sent_perf_s is not None and result.stream_closed_s is not None:
+        return result.sent_perf_s - run_start + result.stream_closed_s
+    return time.perf_counter() - run_start
+
+
 async def replay(trace, driver, mode, emit, offsets, request_id, executed, plan=None, stall=None):
     """Replay a single-turn trace; fills executed with each sent digest for the identity check."""
     open_loop = mode.load == "open"
@@ -294,7 +301,7 @@ async def replay(trace, driver, mode, emit, offsets, request_id, executed, plan=
             scheduled_at_s=at,
             dispatch_started_at_s=dispatched,
             semaphore_acquired_at_s=granted,
-            completed_at_s=time.perf_counter() - start,
+            completed_at_s=completed_at(result, start),
             run_start=start,
         )
         note_client_stall(result, stall)
@@ -705,7 +712,10 @@ async def measure(trace, driver, mode, emit, workload, request_id, plan=None) ->
     limit_s = mode.stall_abort_s
     # Twice the stall limit: a server quiet on every request is the watchdog's to end, as a stall; this read timeout
     # ends a request the server dropped while others still stream.
-    async with driver.session(mode.concurrency, mode.load == "open", read_timeout_s=2 * limit_s):
+    # Once generation ends, allow half a stall interval for HTTP EOF, leaving the other half for reporting the row.
+    async with driver.session(
+        mode.concurrency, mode.load == "open", read_timeout_s=2 * limit_s, drain_timeout_s=limit_s / 2
+    ):
         if mode.warmup > 0:
             await unless_server_stalls(warmup(trace, driver, mode, mode.warmup, multi), driver, limit_s)
         # After warmup, so the run starts cold whatever warmup left behind.
@@ -1659,7 +1669,7 @@ class SessionDispatcher:
             scheduled_at_s=scheduled_at_s,
             dispatch_started_at_s=dispatched,
             semaphore_acquired_at_s=granted,
-            completed_at_s=elapsed(),
+            completed_at_s=completed_at(result, self.start),
             run_start=self.start,
         )
         note_client_stall(result, self.stall)
@@ -1737,7 +1747,7 @@ class SessionDispatcher:
                 break
             wait_s = self._wait_s(request)
             if wait_s > 0 and request.turn < last:
-                await asyncio.sleep(wait_s)
+                await sleep_until_elapsed(self.start, result.completed_at_s + wait_s)
         return result
 
     async def _open(self):

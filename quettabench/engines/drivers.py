@@ -104,12 +104,67 @@ def _read_usage(usage: dict) -> tuple[int, int, int | None, bool]:
     return usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0, cached, reported
 
 
-def _stream_failure(done, bad_line) -> tuple[str, str] | None:
-    """Fail a stream that ended without [DONE] or with a data line that did not parse."""
+def _observe_close(future):
+    # A pooled connection may fail after this response returned. Observe the shared future exactly once.
+    if not future.cancelled():
+        future.exception()
+
+
+async def drain_response(response, timeout_s):
+    """Consume the HTTP body. Losing the connection before HTTP EOF fails even if its body reader never wakes."""
+    content = response.content
+
+    async def consume():
+        async for _ in content.iter_any():
+            pass
+
+    connection = getattr(response, "connection", None)
+    if connection is None or content.is_eof():  # Already released or fully buffered; no transport to watch.
+        return await asyncio.wait_for(consume(), timeout_s)
+    closed = getattr(connection.protocol, "closed", None)
+    if closed is not None:
+        closed.remove_done_callback(_observe_close)
+        closed.add_done_callback(_observe_close)
+    reader = asyncio.create_task(consume())
+    loop = asyncio.get_running_loop()
+    deadline = None if timeout_s is None else loop.time() + timeout_s
+    try:
+        while not reader.done():
+            if connection.closed:
+                if content.is_eof():
+                    break
+                if (error := content.exception()) is not None:
+                    raise error
+                raise aiohttp.ClientPayloadError("connection closed before HTTP EOF")
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                raise asyncio.TimeoutError
+            if closed is None:
+                # Older aiohttp has no close notification. Recheck only while an unfinished tail is waiting.
+                remaining = 0.1 if remaining is None else min(0.1, remaining)
+            await asyncio.wait(
+                (reader, closed) if closed is not None else (reader,),
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        await reader
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+async def _finish_response(response, done, bad_line, read_timeout_s, drain) -> tuple[str, str] | None:
+    """Check the SSE end marker, then consume the HTTP body so the connection can be reused."""
     if bad_line is not None:
         return f"a stream line did not parse as a chunk: {bad_line[:80]!r}", "malformed_stream"
     if not done:
         return "stream ended without [DONE]; the reply is incomplete", "incomplete_stream"
+    try:
+        await drain(response, read_timeout_s)
+    except asyncio.TimeoutError:
+        return "timed out waiting for HTTP EOF after SSE [DONE]", "timeout"
+    except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, ConnectionError) as exc:
+        return f"incomplete HTTP body after SSE [DONE]: {exc}", "connection_error"
     return None
 
 
@@ -251,6 +306,7 @@ async def _stream_chat(
     pin_sampling: bool = False,
     heard: Callable[[float], None] | None = None,
     read_timeout_s: float | None = None,
+    drain=drain_response,
 ) -> RequestResult:
     """A chunk whose delta carries output (has_streamed_output) is a token event; each records its delta characters
     and, under chunk_usage, the server's cumulative completion_tokens. heard gets the arrival time of every parsed
@@ -362,11 +418,10 @@ async def _stream_chat(
                     itl.append(now - last_token_time)
                     last_token_time = now
 
-        # The request ends at its last output chunk (endpoint_request_func.py:494-496); a finish chunk without output,
-        # the usage chunk, [DONE] and the close come after.
-        stream_closed = time.perf_counter() - start_time
-        e2el = last_token_time - start_time if ttft is not None else stream_closed
-        failure = _stream_failure(done, bad_line)
+            stream_closed = time.perf_counter() - start_time
+            e2el = last_token_time - start_time if ttft is not None else stream_closed
+            failure = await _finish_response(resp, done, bad_line, read_timeout_s, drain)
+
         if failure:
             return RequestResult(
                 sent_perf_s=start_time,
@@ -447,6 +502,7 @@ async def _stream_completions(
     pin_sampling: bool = False,
     heard: Callable[[float], None] | None = None,
     read_timeout_s: float | None = None,
+    drain=drain_response,
 ) -> RequestResult:
     if tools:
         return RequestResult(
@@ -560,11 +616,10 @@ async def _stream_completions(
                     itl.append(now - last_token_time)
                 last_token_time = now
 
-        # The request ends at its last chunk with choices, as vllm bench serve counts it; the usage chunk, [DONE]
-        # and the close come after.
-        stream_closed = time.perf_counter() - start_time
-        e2el = last_choices_time - start_time if ttft is not None else stream_closed
-        failure = _stream_failure(done, bad_line)
+            stream_closed = time.perf_counter() - start_time
+            e2el = last_choices_time - start_time if ttft is not None else stream_closed
+            failure = await _finish_response(resp, done, bad_line, read_timeout_s, drain)
+
         if failure:
             return RequestResult(
                 sent_perf_s=start_time,
@@ -660,11 +715,11 @@ class HttpDriver(Driver):
         self.url, self.model, self.api_key, self.timeout = url, model, api_key, timeout
         self._http = None
         self._cell = None  # Last grid batch; a new one resets the cache.
-        # Requests sent and not yet answered in full, and the last time the server sent a line on one of them (or
-        # the time one went out to an idle server): serve's stall watchdog reads quiet_s() from these.
+        # The silence watchdog tracks requests awaiting generation. Draining a completed reply has its own deadline.
         self.in_flight = 0
         self.heard_at = 0.0
         self._read_timeout_s: float | None = None
+        self._drain_timeout_s: float | None = None
 
     def device(self):
         return launcher.accelerator(self.accelerator)
@@ -686,10 +741,23 @@ class HttpDriver(Driver):
         if not self.in_flight:
             self.heard_at = time.perf_counter()  # a spell with nothing in flight is not a silence
         self.in_flight += 1
-        try:
-            result = await self._stream(*args, heard=self._heard, read_timeout_s=self._read_timeout_s, **kwargs)
-        finally:
+        generating = True
+
+        async def drain(response, read_timeout_s):
+            nonlocal generating
+            generating = False
             self.in_flight -= 1
+            self._heard(time.perf_counter())  # [DONE] is server activity for any other requests still generating.
+            timeout_s = self._drain_timeout_s if self._drain_timeout_s is not None else read_timeout_s
+            await drain_response(response, timeout_s)
+
+        try:
+            result = await self._stream(
+                *args, heard=self._heard, read_timeout_s=self._read_timeout_s, drain=drain, **kwargs
+            )
+        finally:
+            if generating:
+                self.in_flight -= 1
         result.ttft_rule = self.ttft_rule
         return result
 
@@ -701,7 +769,7 @@ class HttpDriver(Driver):
         return time.perf_counter() - self.heard_at if self.in_flight else 0.0
 
     @asynccontextmanager
-    async def session(self, concurrency, open_loop=False, read_timeout_s=None):
+    async def session(self, concurrency, open_loop=False, read_timeout_s=None, *, drain_timeout_s=None):
         """Open loop gets no connection limit, which would silently cap its concurrency. An idle connection is
         dropped after IDLE_CONNECTION_S, before the server's own keep-alive closes it, so a request after an
         agent's tool wait never goes out on a connection the server has just closed. read_timeout_s fails a
@@ -712,11 +780,11 @@ class HttpDriver(Driver):
         )
         timeout = aiohttp.ClientTimeout(total=self.timeout, sock_read=read_timeout_s)
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as http:
-            self._http, self._read_timeout_s = http, read_timeout_s
+            self._http, self._read_timeout_s, self._drain_timeout_s = http, read_timeout_s, drain_timeout_s
             try:
                 yield http
             finally:
-                self._http, self._read_timeout_s = None, None
+                self._http, self._read_timeout_s, self._drain_timeout_s = None, None, None
 
     async def send(
         self,
@@ -856,6 +924,7 @@ class HttpDriver(Driver):
                     body = (await resp.text())[:200]
                     hint = f" {_DEV_MODE_HINT}" if resp.status == 404 and endpoint == "/reset_prefix_cache" else ""
                     raise PrefixCacheResetError(f"POST {reset_url} returned HTTP {resp.status}: {body}.{hint}")
+                await drain_response(resp, timeout)
         except PrefixCacheResetError:
             raise
         except aiohttp.ClientConnectionError as e:

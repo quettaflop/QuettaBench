@@ -16,7 +16,7 @@ from pathlib import Path
 
 import aiohttp
 
-from quettabench.engines.drivers import has_streamed_output, sse_lines
+from quettabench.engines.drivers import drain_response, has_streamed_output, sse_lines
 from quettabench.metrics.summary import counter_total
 from quettabench.probes.base import launch_vllm, run_recorded
 from quettabench.profiling.engine_side import scrape_metrics
@@ -93,6 +93,7 @@ async def ttft_once(session, url, model, content, request_id=None):
                 continue
             ds = line[len("data:") :].strip()
             if ds == "[DONE]":
+                await drain_response(resp, session.timeout.sock_read or session.timeout.total)
                 break
             ch = json.loads(ds)
             cc = ch.get("choices") or []
