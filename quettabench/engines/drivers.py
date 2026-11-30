@@ -6,10 +6,12 @@ import functools
 import http.client
 import json
 import os
+import queue
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from abc import ABC, abstractmethod
 from array import array
@@ -805,7 +807,30 @@ class HttpDriver(Driver):
 
 
 class BenchFailed(RuntimeError):
-    """A bench cell exited non-zero or printed no result line."""
+    """A bench cell exited non-zero, printed no result line, or went silent."""
+
+
+def lines_until_silent(stream, silence_s):
+    """The lines a child prints, as they come; BenchFailed once it has printed nothing for silence_s (None waits). A
+    thread reads, so the wait for the next line can time out."""
+    lines: queue.Queue = queue.Queue()
+
+    def read():
+        try:
+            for line in stream:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        try:
+            line = lines.get(timeout=silence_s)
+        except queue.Empty:
+            raise BenchFailed(f"the bench printed nothing for {silence_s:g} s, so it was taken as hung") from None
+        if line is None:
+            return
+        yield line
 
 
 def is_cell_result(line, expected, ok) -> bool:
@@ -874,6 +899,7 @@ class BenchDriver(Driver):
             spec.child_argv(spec.bench_argv),
             cwd=spec.cwd,
             text=True,
+            errors="replace",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -881,7 +907,9 @@ class BenchDriver(Driver):
         assert proc.stdout is not None
         try:
             with self.log_path.open("a") as fh:
-                for line in proc.stdout:
+                # A bench child compiling or loading prints as it goes; one silent as long as a server may take to
+                # come up is hung.
+                for line in lines_until_silent(proc.stdout, spec.ready_timeout_s):
                     sys.stdout.write(line)
                     fh.write(line)
                     passed = is_cell_result(line, (ctx, bs, tp), ok) or passed

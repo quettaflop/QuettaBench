@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import dataclasses
 import gc
 import hashlib
 import io
@@ -1034,6 +1035,42 @@ class CellLoop(unittest.TestCase):
         with self.assertRaisesRegex(BenchFailed, "exited 3"):
             list(BenchDriver(self.log).run([(1, 1, cell_spec(1, 1, FAKE_BENCH_EXIT="3")), (2, 1, cell_spec(2, 1))]))
         self.assertNotIn("ctx=2", self.log.read_text())
+
+    def test_a_bench_that_goes_silent_fails_its_cell_and_is_killed(self):
+        started, real = [], drivers.subprocess.Popen
+
+        def popen(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        # The silence limit is hardware.ready_timeout_s, as long as a server may take to come up.
+        spec = dataclasses.replace(cell_spec(1, 1, FAKE_BENCH_SILENT="1", FAKE_BENCH_SLEEP="60"), ready_timeout_s=0.5)
+        began = time.monotonic()
+        with (
+            mock.patch.object(drivers.subprocess, "Popen", side_effect=popen),
+            self.assertRaisesRegex(BenchFailed, "printed nothing for 0.5 s"),
+        ):
+            list(BenchDriver(self.log).run([(1, 1, spec)]))
+        self.assertLess(time.monotonic() - began, 10)  # the silence limit, not the 60 s hang
+        (proc,) = started
+        self.assertIsNotNone(proc.poll())
+
+    def test_every_bench_cell_takes_the_ready_timeout_as_its_silence_limit(self):
+        (cfg,) = loader.load(
+            REPO / "configs" / "runs" / "deepseek.yaml",
+            [
+                "allow_unverified=true",
+                "engine.name=quettaserve",
+                "engine.model=/ckpt/ds",
+                "engine.extra.quettaserve_config=/ckpt/ds/config.json",
+                "hardware.backend=cuda",
+                "hardware.link_profile=nvlink",
+                "hardware.ready_timeout_s=7200",
+            ],
+            env={},
+        )
+        spec = quettaserve.ADAPTER.translate(cfg)
+        self.assertEqual({cell.ready_timeout_s for _, _, cell in spec.cells}, {7200})
 
     def test_an_interrupted_cell_kills_its_bench(self):
         started, real = [], drivers.subprocess.Popen
