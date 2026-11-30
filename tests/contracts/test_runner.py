@@ -1218,8 +1218,31 @@ class KeepGoing(unittest.TestCase):
         self.assertEqual((got["started"], got["stopped"]), (2, 2))
 
 
+def jsonl_trace(root, *rows):
+    path = Path(root, "t.jsonl")
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
 class PreLaunchRefusals(unittest.TestCase):
     """A request the Config cannot serve is refused when the trace is built, before the server starts."""
+
+    def build(self, rows, *sets):
+        with tempfile.TemporaryDirectory() as td:
+            source = jsonl_trace(td, *rows)
+            (cfg,) = loader.load(
+                RUNS[0].with_name("llama.yaml"),
+                ["engine.model=/w", "mode.grid=null", "workload.kind=live", f"workload.source={source}", *sets],
+                env={},
+            )
+            return runner.build_trace(cfg)
+
+    def test_a_request_without_an_output_length_under_ignore_eos_is_refused(self):
+        rows = ({"prompt_len": 8, "output_length": 4}, {"prompt_len": 8})
+        self.assertEqual(len(self.build(rows).requests()), 2)
+        for flag in ("mode.ignore_eos=true", "mode.exact_output_length=true"):
+            with self.subTest(flag), self.assertRaisesRegex(ConfigError, "request 1 of the trace has no output length"):
+                self.build(rows, flag)
 
     def test_a_grid_trace_is_hashed_from_the_file_trace_file_names_as_the_rerun_check_hashes_it(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1383,6 +1406,47 @@ class PreLaunchRefusals(unittest.TestCase):
             )
         window = tuple(getattr(cfg.workload, k) for k in ("min_turns", "max_turns", "isl_tokens", "osl_tokens"))
         self.assertEqual(window, (20, 39, 131072, 49152))
+
+    def test_a_session_run_needs_a_timeout_that_covers_its_longest_recorded_turn(self):
+        # The longest turn records 8192 output tokens: 1638.4 s at 200 ms a token.
+        turns = [
+            {"messages": [{"role": "user", "content": "x"}], "prompt_tokens": 10, "osl_tokens": n} for n in (4, 8192)
+        ]
+        with tempfile.TemporaryDirectory() as root, helpers.trace_cache():
+            helpers.publish_trace(root, "agent", [{"session_id": "s", "turns": turns}])
+            helpers.publish_trace(root, "long", [{"prompt_len": 8, "output_length": 8192}], fmt="jsonl")
+            agent = ["workload.trace=agent", "workload.kind=sessions", "mode.concurrency=1"]
+            with self.assertRaisesRegex(
+                ConfigError,
+                r"mode.timeout=1638 s cannot cover the trace's longest turn, 8192 output tokens .*\(1638 s\)",
+            ):
+                runner.build_trace(self.named(root, *agent, "mode.timeout=1638"))
+            self.assertEqual(len(runner.build_trace(self.named(root, *agent, "mode.timeout=1639")).requests()), 2)
+            # A single request that times out fails alone; no session ends with it, so the default timeout stands.
+            single = self.named(root, "workload.trace=long", "workload.kind=live")
+            self.assertEqual(len(runner.build_trace(single).requests()), 1)
+
+    def test_a_request_longer_than_max_model_len_is_refused(self):
+        rows = ({"prompt_len": 8000, "output_length": 200}, {"prompt_len": 100, "output_length": 10})
+        self.assertEqual(len(self.build(rows, "engine.max_model_len=8200").requests()), 2)
+        with self.assertRaisesRegex(
+            ConfigError, "max_model_len=8192 cannot hold .* 8000 prompt tokens as recorded and 200 output tokens"
+        ):
+            self.build(rows, "engine.max_model_len=8192")
+
+    def test_a_trajectory_turn_is_measured_by_its_recorded_prompt_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = session_trace(td)
+        for limit in (11, 10):  # the last turn: 8 recorded prompt and 3 output tokens
+            sets = ["engine.model=/w", f"engine.max_model_len={limit}"]
+            (cfg,) = loader.load(RUNS[0].with_name("llama.yaml"), sets, env={})
+            if limit == 11:
+                runner.check_requests(cfg, trace)
+            else:
+                with self.assertRaisesRegex(
+                    ConfigError, "longest request, 8 prompt tokens as recorded and 3 output tokens"
+                ):
+                    runner.check_requests(cfg, trace)
 
 
 class ServerChecks(unittest.TestCase):

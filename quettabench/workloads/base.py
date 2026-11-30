@@ -42,6 +42,12 @@ class Request:
     def max_tokens(self):
         return self.output_length
 
+    @property
+    def recorded_prompt_tokens(self) -> int:
+        """The prompt's token count as recorded: a trajectory turn keeps it in metadata, a token-id request as
+        prompt_len; 0 when neither does."""
+        return int((self.metadata or {}).get("planned_total_context_tokens") or self.prompt_len or 0)
+
     def to_dict(self):
         plain = replace(self, messages=None, tools=None, metadata=None, cache_salt=None)
         return {k: v for k, v in asdict(plain).items() if v is not None}

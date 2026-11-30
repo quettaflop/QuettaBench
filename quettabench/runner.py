@@ -56,6 +56,9 @@ FILE_OUT_PROBES = ("serving_decode_grid", "serving_stage_split")
 
 # Room left in the profile's isl_tokens window after a turn's prompt and output.
 CONTEXT_SAFETY_MARGIN = 256
+# A session's timeout must cover its longest turn at this pace, the floor; a server decoding slower than 5 tokens/s
+# needs mode.timeout raised above it.
+SLOWEST_TOKEN_S = 0.2
 
 
 class Signalled(SystemExit):
@@ -178,7 +181,38 @@ def build_trace(cfg, tokenizer=None):
     else:
         trace = RealTrace.from_jsonl(w.source, seed=w.seed)
         trace.not_comparable = f"{w.source} is a file, not a named trace, so no sidecar pins what it held"
+    check_requests(cfg, trace)
     return trace
+
+
+def check_requests(cfg, trace):
+    """Refuse before launch a request that would only fail once the model is loaded: one with no output length sent
+    with ignore_eos, which decodes to the context limit, one whose recorded prompt and output exceed
+    engine.max_model_len, or a session turn longer than mode.timeout covers at SLOWEST_TOKEN_S, which would end its
+    session. The recorded count is the recording server's tokenizer's; a request with none recorded is not checked."""
+    requests = [*trace.requests(), *trace.warmup_requests(cfg.mode.warmup)]
+    turn = max((r.max_tokens or 0 for r in requests), default=0)
+    if cfg.workload.kind == "sessions" and cfg.mode.timeout < turn * SLOWEST_TOKEN_S:
+        raise ConfigError(
+            f"{cfg.run_name}: mode.timeout={cfg.mode.timeout} s cannot cover the trace's longest turn, {turn} output "
+            f"tokens at {SLOWEST_TOKEN_S * 1000:g} ms a token ({turn * SLOWEST_TOKEN_S:.0f} s); a cut turn ends its "
+            "session"
+        )
+    unbounded = next((r for r in requests if r.max_tokens is None and serve.sampling(cfg.mode, r)["ignore_eos"]), None)
+    if unbounded is not None:
+        raise ConfigError(
+            f"{cfg.run_name}: request {unbounded.order} of the trace has no output length; under mode.ignore_eos or "
+            "mode.exact_output_length it would decode to the context limit"
+        )
+    limit = cfg.engine.max_model_len
+    longest = max(requests, key=lambda r: r.recorded_prompt_tokens + (r.max_tokens or 0), default=None)
+    if limit is not None and longest is not None:
+        prompt, output = longest.recorded_prompt_tokens, longest.max_tokens or 0
+        if prompt + output > limit:
+            raise ConfigError(
+                f"{cfg.run_name}: engine.max_model_len={limit} cannot hold the trace's longest request, {prompt} "
+                f"prompt tokens as recorded and {output} output tokens; raise it or replay shorter requests"
+            )
 
 
 def profile_trace(cfg, profile):

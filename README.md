@@ -44,6 +44,7 @@ Agent workloads (`mode: multi-turn` in `configs/workloads.yaml`) replay recorded
 A serve run ends failed when its requests in flight get nothing from the server for `mode.stall_abort_s` (900 s), and aborted at the first `client_error`.
 It ends failed when the launched server's log shows a failure line, before the measured pass or in it.
 A closed session run is judged inside its steady window: its status and `summary.validity` follow the window's client checks, so a client stall in the ramp or the drain withholds only whole-run figures. A window p99 loop lag over 5 ms withholds the window's TTFT alone. A run with no valid window ends `partial` with both validity flags false.
+Before the server starts, a request longer than `engine.max_model_len` (recorded prompt plus output tokens), one with no output length under `mode.ignore_eos` or `mode.exact_output_length`, or a session turn longer than `mode.timeout` covers at 200 ms a token, is refused.
 The contract (every field, every withhold rule, the timing definitions) is in [docs/session-replay.md](docs/session-replay.md).
 
 ## Provisioning

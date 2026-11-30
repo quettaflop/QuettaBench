@@ -90,8 +90,7 @@ def quartile(values: list, v) -> int:
 
 
 def prompt_size(session) -> int:
-    last = session.turns[-1]
-    return int((last.metadata or {}).get("planned_total_context_tokens") or last.prompt_len or 0)
+    return session.turns[-1].recorded_prompt_tokens
 
 
 def stratify(sessions: list, take: int | None) -> tuple[list, dict]:

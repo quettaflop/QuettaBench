@@ -151,9 +151,7 @@ def annotate_request_observability(
     if run_start is not None and result.sent_perf_s is not None:
         result.sent_at_s = result.sent_perf_s - run_start
     result.max_tokens_requested = int(getattr(request, "max_tokens", 0) or 0)
-    # A trajectory turn keeps its recorded count in metadata; a token-id request has it as prompt_len.
-    recorded = (getattr(request, "metadata", None) or {}).get("planned_total_context_tokens")
-    result.recorded_input_tokens = int(recorded or getattr(request, "prompt_len", 0) or 0) or None
+    result.recorded_input_tokens = getattr(request, "recorded_prompt_tokens", 0) or None
     messages = getattr(request, "messages", None) or ()
     result.message_count = len(messages)
     result.prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
