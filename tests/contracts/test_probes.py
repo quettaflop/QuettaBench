@@ -569,6 +569,25 @@ def test_collective_records_each_point_as_it_is_timed_so_a_crash_keeps_them():
     ]
 
 
+def test_vllm_allreduce_records_each_point_as_it_is_timed_so_a_crash_keeps_them():
+    probe, _ = import_torchrun_probe("vllm_allreduce")
+    vllm = {name: mock.MagicMock() for name in ("vllm", "vllm.config", "vllm.distributed")}
+    with (
+        mock.patch.dict(sys.modules, vllm),
+        recorded_rows(probe) as rows,
+        mock.patch.object(probe, "_time", side_effect=[3.0, 4.0, 5.0, 6.0, KeyboardInterrupt]),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        probe.main(["--gpu-label", "H100"])
+    assert [(r.table, r.key["bytes"]) for r in rows] == [
+        ("collectives/H100_tp2.csv", 4096),
+        ("collectives/H100_tp2_nccl_vs_vllm.csv", 4096),
+        ("collectives/H100_tp2.csv", 8192),
+        ("collectives/H100_tp2_nccl_vs_vllm.csv", 8192),
+    ]
+    assert rows[1].value == {"vllm_us": 3.0, "nccl_us": 4.0}
+
+
 def test_moe_rotates_routings():
     moe = import_without_torch("moe")
     seen = []
