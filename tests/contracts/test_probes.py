@@ -56,6 +56,17 @@ def recorded(argv, main, name="gemm", **kw):
 
 
 class DecodeGridCells(unittest.TestCase):
+    def test_cells_that_match_no_lattice_cell_are_refused_before_the_launch(self):
+        from quettabench.probes import serving_decode_grid
+
+        argv = ["--model", "/w", "--cells", "1:1", "--out-raw", "r.jsonl.gz", "--out-summary", "s.csv"]
+        with (
+            mock.patch.object(serving_decode_grid, "launch_server") as launch,
+            self.assertRaisesRegex(SystemExit, "--cells 1:1: no B:T cell of the lattice"),
+        ):
+            serving_decode_grid.main(argv)
+        launch.assert_not_called()
+
     def test_a_shards_loop_lag_p99_is_the_upper_rank_its_gate_was_set_on(self):
         # summarize_cell's 2 ms limit was set on the upper of the two samples a linear p99 falls between (9.91 here).
         from quettabench.probes import serving_decode_grid

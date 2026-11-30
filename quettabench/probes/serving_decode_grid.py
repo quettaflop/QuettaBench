@@ -362,6 +362,8 @@ def main(argv=None) -> None:
     if a.cells:
         wanted = {tuple(int(x) for x in c.split(":")) for c in a.cells.split(",")}
         cells = [c for c in cells if (c["batch_size"], c["nominal_T"]) in wanted]
+        if not cells:
+            raise SystemExit(f"--cells {a.cells}: no B:T cell of the lattice, so the run would measure nothing")
     over = [c for c in cells if c["exceeds_cap"] and not (c["batch_size"] == 160 and c["nominal_T"] == 12288)]
     if over:
         raise SystemExit(f"cells exceed the 0.95 pool cap: {over}")
