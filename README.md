@@ -12,7 +12,8 @@ just fetch terminalbench89             # a named trace into the trace cache; pri
 just provision configs/runs/llama.yaml --dry-run \
     --set hardware.provision.py=/venv/bin/python --set llama:hardware.provision.weights=/w/llama
 just run configs/runs/llama.yaml --dry-run --set engine.model=/w/llama   # Config + LaunchSpec, starts nothing
-just confirm configs/runs/llama.yaml --agents 256 --allow-unverified   # new box: yaml, data, client; add --server PORT once the server is up
+just confirm configs/runs/xval-llama-terminalbench.yaml --set engine.settings=stock \
+    --agents 8 --selftest-s 15 --selftest-turns 1 --results-dir "$(mktemp -d)"
 just run configs/runs/llama.yaml --set engine.model=/w/llama   # -> results/llama/
 qbench profile --run results/llama --source metrics --source energy
 qbench compare results/<ours> results/<theirs>     # compares two results dirs
@@ -22,6 +23,8 @@ qbench export --results results/llama --dest <export dir>   # the builders but k
 qbench export --only kernel_tables --results results/probes --kernel-dest ../QuettaSim/data   # -> kernel_data/{graph,eager}/
 just upload results/llama              # on the box with the bucket keys: -> runs/<gpu>/<name from run.json>/
 ```
+
+`just confirm` is a vLLM practice run. Use a fresh, empty results folder on every invocation. Add `--server PORT` to smoke-test a running vLLM server. SGLang confirm is unsupported. Campaign sign-off requires separate validation.
 
 Without `just`, every recipe is one line: `python3 -m quettabench.cli run ...`, `python3 -m quettabench.provision ...` for `just provision`. `just test` runs pytest; `just lint` runs the pre-commit hooks (ruff, mypy, typos and the rest) when pre-commit is installed, else ruff alone.
 
@@ -38,6 +41,8 @@ Precedence, highest first: `--set` > env > run yaml > model yaml > hardware yaml
 A grid run (`mode.grid` set) times decode ms per step per (ctx, bs) cell: vLLM over HTTP against a launched server (bs concurrent completions per batch, prefix cache reset per cell), QuettaServe through its cargo bench (`--set engine.name=quettaserve`). The KV tokens a grid plans its SKIPs within are sized at the KV dtype the server allocates, which is also the `kv` it reports: `kv_cache_dtype`, or under `auto` the fp8 or nvfp4 a ModelOpt checkpoint names (vLLM 0.34 `utils/torch_utils.py:463-536`), else the model's dtype. Since 30 Nov an fp8 cache holds twice a 16-bit one's tokens (Llama 3.1 8B on an H200 at `gpu_util` 0.9: 1,742,622 against 871,311), so an fp8 grid keeps cells it used to skip. A vLLM grid run with `mode.return_outputs` text or logits builds vLLM in-process instead, the only path that returns token ids, text or logits; only such a run takes `prompt_mode=corpus`, which a timing grid refuses. A grid whose prompts come from a file (`prompt_mode` trace or corpus) has its timings withheld by compare, as a run on any file no sidecar pins; FIDELITY and BAND hold scored prompts to their digests. `engine.pp` and `engine.cudagraph=false` reach the server as `--pipeline-parallel-size` and `--enforce-eager`. Every vLLM launch carries `--enable-chunked-prefill`, `--trust-remote-code` and `--enable-prompt-tokens-details` (each response's cached prompt tokens, as SGLang's `--enable-cache-report` gives them); `engine.extra.vllm` may not set them. `tests/parity/slope_gate.json` holds the HTTP-vs-in-process gate both paths passed (8x H200, vLLM 0.30.1: 15 cells, worst |delta| 0.228 ms). A serve run (`mode.grid` unset) launches the server and replays the workload against it. `mode: probe` runs a kernel probe (`mode.probe`, `mode.probe_args`) with `--out results/<run>/`. It refuses the torchrun probes (`collective`, `reparallel`, `vllm_allreduce`) and the probes that name output files (`serving_decode_grid`, `serving_stage_split`); run those with `just probe`.
 
 SGLang (`--set engine.name=sglang`, flags as of 0.5.23) runs as `python -m sglang.launch_server` under `hardware.provision.py`; provision checks that python imports sglang and reports its version, never installs it and does not ask for vLLM, so point `provision.py` at a venv that has it. Every SGLang run, a grid included, goes over HTTP, and its prefix cache reset is `/flush_cache`. The adapter adds `--enable-metrics` and `--enable-cache-report` (the per-request cached tokens in usage), maps `engine.cudagraph=false` to `--cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled` and `engine.ep` to `--ep-size` equal to tp, and refuses `engine.extra.sglang.api_key` because SGLang takes its key only on argv. SGLang counts no accepted or draft tokens over a run, so a run with speculative decoding withholds the spec section; the prefix cache hit rate comes from its cumulative cached and prompt token counters, not its windowed `sglang:cache_hit_rate`. It runs on cuda and rocm.
+
+SGLang runs its startup warmup in the background, so it can overlap the first measured requests. A positive `mode.warmup` sends unmeasured requests first and can reduce this overlap. It cannot guarantee the server has finished warming up. A follow-up will address startup readiness.
 
 ## Session replay
 
