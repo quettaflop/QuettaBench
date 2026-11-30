@@ -1336,7 +1336,8 @@ def print_summary(s: BenchmarkSummary, latency_withheld: str | None = None) -> N
         pct = 100.0 * s.timeout_requests / s.num_requests if s.num_requests else 0.0
         print(f" WARNING: {s.timeout_requests} request(s) ({pct:.1f}%) hit a client timeout and were cut off:")
         print("          mode.timeout seconds in all, or twice mode.stall_abort_s with no data.")
-        print("          Raise it or lower the load before treating this cell as ground truth.\n")
+        print("          The client also allows half mode.stall_abort_s waiting for HTTP EOF after [DONE].")
+        print("          Raise the relevant timeout or lower the load before treating this cell as ground truth.\n")
     if s.successful_requests and not s.usage_reported_requests:
         print(" WARNING: no successful request reported both prompt_tokens and completion_tokens.")
         print("          A missing count is 0 here, so a token throughput above built on it reads low.\n")

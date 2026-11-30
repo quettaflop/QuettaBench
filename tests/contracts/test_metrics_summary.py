@@ -522,6 +522,7 @@ class PrintedAdvice(unittest.TestCase):
             "Raise the rate in\n       workload.arrival (poisson:<rate>, ramp:<start>:<end>)",
             "--set mode.warmup_concurrency=3 and\n          mode.warmup at least 3",
             "mode.timeout seconds in all, or twice mode.stall_abort_s with no data",
+            "half mode.stall_abort_s waiting for HTTP EOF after [DONE]",
             "A missing count is 0 here, so a token throughput above built on it reads low",
             "see requests.jsonl in the run dir",
         ):
