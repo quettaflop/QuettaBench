@@ -6,7 +6,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from quettabench import compare, runner
+from quettabench import cli, compare, runner
 from quettabench.config import env_map, loader
 from quettabench.config.schema import ConfigError
 from quettabench.engines import base as adapters, launcher
@@ -220,4 +220,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    cli.unwind_on_signals()
     sys.exit(main())

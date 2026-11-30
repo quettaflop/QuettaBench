@@ -46,6 +46,11 @@ FILE_OUT_PROBES = ("serving_decode_grid", "serving_stage_split")
 CONTEXT_SAFETY_MARGIN = 256
 
 
+class Signalled(SystemExit):
+    """SIGTERM or SIGHUP, which cli.unwind_on_signals raises: it stops the whole matrix, as Ctrl-C does, where a
+    probe's own SystemExit fails only its point."""
+
+
 def single_turn_trace(profile, seed):
     d = profile.dataset
     if d == "test":

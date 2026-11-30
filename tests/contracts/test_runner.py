@@ -6,6 +6,8 @@ import io
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -861,6 +863,50 @@ class ProbeMode(unittest.TestCase):
         with scratch_configs("bare", {"mode": {"mode": "probe"}}) as (path, _):
             _, exit_msg = qbench("run", str(path), "--dry-run", "--allow-unverified")
         self.assertIn("mode=probe needs mode.probe", exit_msg)
+
+
+class SignalUnwind(unittest.TestCase):
+    """A kill or a dropped ssh runs the cleanup Ctrl-C runs, which is what stops the server."""
+
+    def test_python_m_xval_unwinds_as_qbench_does(self):
+        child = (
+            "import runpy, signal, sys\n"
+            "sys.argv = ['xval', '--help']\n"
+            "try:\n"
+            "    runpy.run_module('quettabench.xval', run_name='__main__')\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "print(*(signal.getsignal(s).__qualname__ for s in (signal.SIGTERM, signal.SIGHUP)))\n"
+        )
+        done = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, cwd=REPO)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.split()[-2:], ["unwind_on_signals.<locals>.exit_with"] * 2)
+
+    CHILD = (
+        "import subprocess, sys, time\n"
+        "from quettabench import cli\n"
+        "cli.unwind_on_signals()\n"
+        "server = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "try:\n"
+        # Ready only inside the try, so a signal sent once the parent reads the pid always reaches the cleanup.
+        "    print(server.pid, flush=True)\n"
+        "    time.sleep(60)\n"
+        "except BaseException:\n"
+        "    server.kill()\n"
+        "    server.wait()\n"
+        "    raise\n"
+    )
+
+    def test_term_and_hup_stop_the_child(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                proc = subprocess.Popen([sys.executable, "-c", self.CHILD], stdout=subprocess.PIPE, text=True, cwd=REPO)
+                server = int(proc.stdout.readline())
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(timeout=10), 128 + sig)
+                proc.stdout.close()
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(server, 0)
 
 
 if __name__ == "__main__":

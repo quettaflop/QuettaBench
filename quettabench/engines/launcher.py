@@ -62,10 +62,13 @@ class Handle:
             return
         deadline = time.monotonic() + grace_s
         if self._signal_group(signal.SIGTERM):
-            while time.monotonic() < deadline and self._signal_group(0):
-                self.proc.poll()  # A zombie leader would still count.
-                time.sleep(0.1)
-            self._signal_group(signal.SIGKILL)
+            try:
+                while time.monotonic() < deadline and self._signal_group(0):
+                    self.proc.poll()  # A zombie leader would still count.
+                    time.sleep(0.1)
+            finally:
+                # Also on a second Ctrl-C during the grace, so no server outlives qbench.
+                self._signal_group(signal.SIGKILL)
         self.proc.wait()
         if self.nsys_report:
             wait_for_report(self.nsys_report, self.results_dir / "server.log")
