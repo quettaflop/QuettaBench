@@ -38,13 +38,14 @@ REFUSED = {"qwen": "attention=hybrid needs kv_bytes_per_token"}
 
 
 def qbench(*argv):
+    """stdout, and the exit: a refusal's message, a failed run's exit code, or None."""
     out = io.StringIO()
     with contextlib.redirect_stdout(out), mock.patch("shutil.which", return_value=None):
         try:
-            cli.main(list(argv))
+            code = cli.main(list(argv))
         except SystemExit as e:
             return out.getvalue(), str(e.code)
-    return out.getvalue(), None
+    return out.getvalue(), str(code) if code else None
 
 
 @contextlib.contextmanager
@@ -623,22 +624,27 @@ class FailureRecord(unittest.TestCase):
             scratch_configs("p", {"mode": {"mode": "probe", "probe": "fake"}}) as (path, td),
             mock.patch.dict(sys.modules, {"quettabench.probes.fake": mock.Mock()}),
             mock.patch.object(runner.launcher, "idle_gpus", side_effect=RuntimeError("busy")),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()),
         ):
-            with self.assertRaises(RuntimeError):
-                runner.main(path, results_dir=td / "results", allow_unverified=True)
+            code = runner.main(path, results_dir=td / "results", allow_unverified=True)
             doc = json.loads((td / "results" / "p" / "run.json").read_text())
         self.assertEqual(doc["run_status"], {"status": "failed", "reason": "RuntimeError: busy"})
+        self.assertEqual((code, out.getvalue()), (1, "FAILED p (failed): RuntimeError: busy\n"))
 
     def test_a_probe_that_raises_is_recorded(self):
         probe = mock.Mock(**{"main.side_effect": ValueError("bad shape")})
         with (
             scratch_configs("p", {"mode": {"mode": "probe", "probe": "fake"}}) as (path, td),
             mock.patch.dict(sys.modules, {"quettabench.probes.fake": probe}),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as err,
         ):
-            with self.assertRaises(ValueError):
-                runner.main(path, results_dir=td / "results", allow_unverified=True)
+            code = runner.main(path, results_dir=td / "results", allow_unverified=True)
             doc = json.loads((td / "results" / "p" / "run.json").read_text())
         self.assertEqual(doc["run_status"], {"status": "failed", "reason": "ValueError: bad shape"})
+        self.assertEqual(code, 1)
+        self.assertIn("Traceback", err.getvalue())  # a crash keeps its traceback though the matrix goes on
 
 
 class NsysWindowRun(unittest.TestCase):
@@ -670,6 +676,32 @@ class ProbeMode(unittest.TestCase):
         patch = mock.patch.dict(os.environ, {}, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
+
+    def test_a_probe_that_exits_fails_its_point_at_once_and_the_matrix_goes_on(self):
+        # argparse on bad probe_args, or a probe refusing its device, exits; the FAILED line is out before the next
+        # point starts, so a matrix stopped later still shows it. A kill or a hangup stops every point.
+        run = {"mode": {"mode": "probe", "probe": "fake"}, "matrix": {"mode.probe_args": ["--bad", "--good"]}}
+        printed = []
+
+        def main(argv):
+            if "--bad" in argv:
+                raise SystemExit("fake: unrecognized arguments: --bad")
+            printed.append(sys.stdout.getvalue())
+
+        probe = mock.Mock()
+        probe.main.side_effect = main
+        sets = ("--set", "hardware.visible_devices=0")
+        with scratch_configs("p", run) as (path, td), mock.patch.dict(sys.modules, {"quettabench.probes.fake": probe}):
+            out, exit_msg = qbench("run", str(path), *sets, "--allow-unverified", "--results-dir", str(td / "results"))
+            statuses = sorted(
+                json.loads((d / "run.json").read_text())["run_status"]["status"] for d in (td / "results").iterdir()
+            )
+            probe.main.side_effect = lambda argv: (_ for _ in ()).throw(runner.Signalled(128 + signal.SIGTERM))
+            _, killed = qbench("run", str(path), *sets, "--allow-unverified", "--results-dir", str(td / "again"))
+        self.assertEqual((exit_msg, statuses), ("1", ["failed", "ok"]))
+        self.assertIn("(failed): fake exited: fake: unrecognized arguments: --bad", printed[0])
+        self.assertEqual(killed, str(128 + signal.SIGTERM))
+        self.assertEqual(probe.main.call_count, 3)  # the kill stopped the matrix at its first point
 
     def test_probe_gets_its_flags_and_the_run_dir(self):
         run = {"mode": {"mode": "probe", "probe": "fake", "probe_args": "--gpu-label A100 --wide"}}
@@ -863,6 +895,119 @@ class ProbeMode(unittest.TestCase):
         with scratch_configs("bare", {"mode": {"mode": "probe"}}) as (path, _):
             _, exit_msg = qbench("run", str(path), "--dry-run", "--allow-unverified")
         self.assertIn("mode=probe needs mode.probe", exit_msg)
+
+
+def handle_at(spec, out, **kw):
+    """launcher.start for a server that is never contacted."""
+    Path(out).mkdir(parents=True, exist_ok=True)
+    (Path(out) / "engine.json").write_text("{}")
+    return launcher.Handle("vllm", "http://127.0.0.1:1", 1, Path(out), mock.Mock(), gpu="Test GPU")
+
+
+@contextlib.contextmanager
+def measured(serve_run, source="c0ffee", build="vllm 1.0", gpu="Test GPU", weights="w1"):
+    """Every run point launched as handle_at and measured by serve_run, on a host whose engine build, GPU name and
+    weights revision are those given, from quettabench code whose source hashes to source."""
+    with (
+        mock.patch.object(runner.launcher, "start", side_effect=handle_at) as started,
+        mock.patch.object(launcher.Handle, "stop") as stopped,
+        mock.patch.object(runner.observe, "observe_server", return_value={}),
+        mock.patch.object(runner, "build_trace", return_value=mock.MagicMock(file_sha256=None)),
+        mock.patch.object(runner.serve, "run", side_effect=serve_run),
+        mock.patch.object(runner.launcher, "accelerator", return_value=(gpu, None)),
+        mock.patch.object(runner.serve, "weights_revision", return_value=(weights, None)),
+    ):
+        yield started, stopped
+
+
+SWEEP = {
+    "model": "llama31_8b",
+    "workload": {"source": "chat-singleturn"},
+    "mode": {"reset_prefix_cache": True},
+    "hardware": {"visible_devices": "0", "backend": "cpu"},
+    "matrix": {"mode.concurrency": [1, 4, 16]},
+}
+
+
+class KeepGoing(unittest.TestCase):
+    """A matrix runs every point: one that stops is recorded in its run.json, listed at the end and makes the exit
+    non-zero. Ctrl-C, SIGTERM and SIGHUP still stop the whole matrix."""
+
+    def sweep(self, middle, reuse=False):
+        """The three points of SWEEP; the middle one's measured pass does middle(writer)."""
+        ran = []
+
+        def serve_run(trace, driver, mode, writer, workload):
+            ran.append(mode.concurrency)
+            if mode.concurrency == 4:
+                middle(writer)
+            writer.finish({})
+
+        out, err = io.StringIO(), io.StringIO()
+        raised = None
+        with (
+            scratch_configs("sweep", SWEEP) as (path, td),
+            measured(serve_run) as (started, stopped),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            try:
+                code = runner.main(path, ["engine.model=/w"], results_dir=td, allow_unverified=True, reuse_server=reuse)
+            except BaseException as e:
+                code, raised = None, e
+            statuses = {
+                p.name: json.loads((p / "run.json").read_text())["run_status"]
+                for p in td.iterdir()
+                if (p / "run.json").exists()
+            }
+        return {
+            "code": code,
+            "raised": raised,
+            "ran": ran,
+            "statuses": statuses,
+            "out": out.getvalue(),
+            "err": err.getvalue(),
+            "started": started.call_count,
+            "stopped": stopped.call_count,
+        }
+
+    def test_a_point_that_stops_is_listed_and_the_next_points_still_run(self):
+        why = "ABORT: 1 of 4 agents had not finished a first play at the 60 s deadline"
+        got = self.sweep(lambda writer: writer.stop(None, "aborted", why, 1))
+        self.assertEqual(got["ran"], [1, 4, 16])
+        self.assertEqual(got["code"], 1)
+        self.assertEqual(got["statuses"]["sweep-concurrency4"], {"status": "aborted", "reason": why})
+        self.assertEqual([got["statuses"][f"sweep-concurrency{c}"]["status"] for c in (1, 16)], ["ok", "ok"])
+        self.assertEqual(got["out"].splitlines()[-1], f"FAILED sweep-concurrency4 (aborted): {why}")
+        self.assertEqual(got["stopped"], 3)  # each point's own server
+
+    def test_a_crash_is_listed_with_its_traceback_and_the_next_points_still_run(self):
+        def crash(writer):
+            raise RuntimeError("boom")
+
+        got = self.sweep(crash)
+        self.assertEqual((got["ran"], got["code"]), ([1, 4, 16], 1))
+        self.assertEqual(got["statuses"]["sweep-concurrency4"], {"status": "failed", "reason": "RuntimeError: boom"})
+        self.assertIn("Traceback", got["err"])
+        self.assertIn("FAILED sweep-concurrency4 (failed): RuntimeError: boom", got["out"])
+
+    def test_ctrl_c_and_a_kill_or_hangup_stop_the_whole_matrix(self):
+        for stop in (KeyboardInterrupt(), SystemExit(128 + signal.SIGTERM), SystemExit(128 + signal.SIGHUP)):
+            with self.subTest(stop=type(stop).__name__):
+
+                def interrupt(writer, stop=stop):
+                    raise stop
+
+                got = self.sweep(interrupt)
+                self.assertIs(got["raised"], stop)
+                self.assertEqual(got["ran"], [1, 4])
+                self.assertNotIn("sweep-concurrency16", got["statuses"])
+                self.assertEqual(got["stopped"], 2)  # the interrupted point's server is stopped too
+
+    def test_a_point_that_fails_on_a_shared_server_hands_the_next_point_a_fresh_one(self):
+        got = self.sweep(lambda writer: writer.stop(None, "aborted", "ABORT: x", 1), reuse=True)
+        self.assertEqual(got["ran"], [1, 4, 16])
+        self.assertEqual((got["started"], got["stopped"]), (2, 2))
 
 
 class SignalUnwind(unittest.TestCase):

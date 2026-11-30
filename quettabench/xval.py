@@ -133,21 +133,6 @@ def plan_points(run_yaml, engines, sets, allow_unverified) -> list[Point]:
     return points
 
 
-def run_each(points, results_dir, allow_unverified) -> list[str]:
-    """Run every Config in turn. One engine failing a plan is itself a result, so a run that stops (sys.exit, a
-    server that never came up, any error) is recorded and the next run goes ahead."""
-    failed = []
-    for cfg in (cfg for point in points for cfg in point.configs):
-        try:
-            runner.run_configs([cfg], results_dir=results_dir, allow_unverified=allow_unverified)
-        except SystemExit as stop:
-            if stop.code not in (None, 0):
-                failed.append(f"{cfg.run_name}: {stop.code}")
-        except Exception as e:  # noqa: BLE001 -- the next engine still runs; the error is reported below
-            failed.append(f"{cfg.run_name}: {type(e).__name__}: {e}")
-    return failed
-
-
 def engine_list(text, ap):
     engines = [e.strip() for e in text.split(",") if e.strip()]
     if len(engines) < 2 or len(set(engines)) != len(engines):
@@ -199,12 +184,18 @@ def main(argv=None):
             point.preflight(args.results_dir)
         configs = [cfg for point in points for cfg in point.configs]
         if args.dry_run:
-            return runner.run_configs(configs, dry=True, results_dir=args.results_dir)
-        if not args.report_only:
-            runner.prepare_runs(configs, args.results_dir, args.overwrite)
+            runner.run_configs(configs, dry=True, results_dir=args.results_dir)
+            return 0
+        # The runner goes on past a run that fails, printing it as it fails: one engine failing a plan is a result.
+        failed = (
+            []
+            if args.report_only
+            else runner.run_configs(
+                configs, results_dir=args.results_dir, allow_unverified=args.allow_unverified, overwrite=args.overwrite
+            )
+        )
     except (ConfigError, UnsupportedField) as e:
         sys.exit(str(e))
-    failed = [] if args.report_only else run_each(points, args.results_dir, args.allow_unverified)
 
     values = env_map.read_env(only=compare.ENV)
     out_dir = Path(args.results_dir) / "compare"
@@ -215,7 +206,6 @@ def main(argv=None):
         complete = complete and point_complete
         print(text, end="")
         (out_dir / f"xval-{point.name}.json").write_text(json.dumps(doc, indent=2) + "\n")
-    print("".join(f"XVAL RUN FAILED {f}\n" for f in failed), end="")
     return 0 if complete and not failed else 1
 
 

@@ -65,7 +65,9 @@ DEAD_SERVER_STREAK = 8
 
 
 class RunAborted(Exception):
-    """The message is the ABORT line."""
+    """The message is the ABORT line; status is the run's run_status."""
+
+    status = "aborted"
 
 
 @asynccontextmanager
@@ -842,17 +844,12 @@ def planned_digests(plan, pairs, multi) -> dict:
     return out
 
 
-def stop(writer, summary, status, reason, code):
-    writer.finish(summary, status=status, reason=reason)
-    sys.exit(code)
-
-
 def enforce(gate, writer, summary):
     verdict, message = gate
     if message:
         print(message)
     if verdict == "abort":
-        stop(writer, summary.to_dict(), "aborted", message, 1)
+        writer.stop(summary.to_dict(), "aborted", message, 1)
 
 
 def turns_not_sent(planned, executed, pairs, unspawned=()) -> list:
@@ -947,10 +944,10 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     except PrefixCacheResetError as e:
         # Going on would measure the warm cache the reset exists to prevent.
         print(f"ABORT: prefix cache reset failed: {e}")
-        stop(writer, None, "aborted", f"prefix cache reset failed: {e}", 1)
+        writer.stop(None, "aborted", f"prefix cache reset failed: {e}", 1)
     except RunAborted as e:
         print(e)
-        stop(writer, None, "aborted", str(e), 1)
+        writer.stop(None, e.status, str(e), 1)
     finally:
         gc.unfreeze()
     if measured.client is not None:
@@ -1074,9 +1071,9 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
         if cold := cold_start_line(steady):
             print(cold, flush=True)
     if not ident["match"]:
-        stop(writer, summary.to_dict(), "failed", "workload identity", IDENTITY_EXIT)
+        writer.stop(summary.to_dict(), "failed", "workload identity", IDENTITY_EXIT)
     if goodput and goodput["max_req_s"] is None:
-        stop(writer, summary.to_dict(), "aborted", "no passing speed within budget", 1)
+        writer.stop(summary.to_dict(), "aborted", "no passing speed within budget", 1)
     if core.failed_requests:
         summary.status = "partial"
         kinds = ", ".join(f"{k}={v}" for k, v in sorted(core.error_kinds.items()))
@@ -1304,8 +1301,8 @@ def run_grid(trace, driver, cfg, writer):
             # Checked at the first cell that needs it, so an all-SKIP run never asks.
             if trace.prompt_mode == "corpus" and not trace.corpus_path:
                 reason = "prompt_mode=corpus needs QBENCH_CORPUS pointing at a text file"
-                writer.finish(None, status="aborted", reason=reason)
-                sys.exit(reason)
+                print(reason)
+                writer.stop(None, "aborted", reason, 1)
             prompts, cycled = trace.cell_prompts(ctx, bs)
             if cycled:
                 run["events"].append({"event": "cycled", "ctx": ctx, "bs": bs})

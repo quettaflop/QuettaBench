@@ -1641,15 +1641,36 @@ class Xval(unittest.TestCase):
         runs.assert_not_called()
         self.assertIn("instrumentation=torch", str(stop.exception.code))
 
-    def test_an_engine_that_fails_is_reported_and_the_next_engine_still_runs(self):
+    def test_every_engine_runs_through_the_runner_and_a_failed_run_makes_the_exit_non_zero(self):
+        # The runner goes on past a failed run and prints it as it fails (tests/contracts/test_runner.py KeepGoing),
+        # so one engine failing still leaves the next one its run.
         sets = xval.EngineSets.parse(XVAL_SETS, ["vllm", "sglang"])
         points = xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
-        with mock.patch.object(
-            xval.runner, "run_configs", side_effect=[TimeoutError("server never healthy"), 0]
-        ) as runs:
-            failed = xval.run_each(points, "results", True)
-        self.assertEqual(runs.call_count, 2)
-        self.assertEqual(failed, [f"{points[0].configs[0].run_name}: TimeoutError: server never healthy"])
+        vllm = points[0].configs[0].run_name
+        stopped = [xval.runner.Failed(vllm, "failed", "TimeoutError: server never healthy", 1)]
+        argv = [str(REPO / "configs" / "runs" / "agentx.yaml"), "--engines", "vllm,sglang", "--allow-unverified"]
+        argv += [a for s in XVAL_SETS for a in ("--set", s)]
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(xval.runner, "run_configs", return_value=stopped) as runs,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = xval.main([*argv, "--results-dir", td])
+        self.assertEqual([c.run_name for c in runs.call_args.args[0]], [c.run_name for c in points[0].configs])
+        self.assertEqual(code, 1)
+
+    def test_a_dry_run_exits_0(self):
+        argv = [
+            str(REPO / "configs" / "runs" / "agentx.yaml"),
+            "--engines",
+            "vllm,sglang",
+            "--allow-unverified",
+            "--dry-run",
+        ]
+        argv += [a for s in XVAL_SETS for a in ("--set", s)]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(xval.main(argv), 0)
+        self.assertIn("== agentx-sglang-concurrency8-graph_max_batch64", out.getvalue())
 
     def test_a_dir_that_already_holds_a_run_stops_xval_before_any_run(self):
         with tempfile.TemporaryDirectory() as td:

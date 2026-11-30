@@ -351,6 +351,14 @@ def provenance(cfg, handle=None, driver=None, launch_env=None):
     }
 
 
+class RunStopped(Exception):
+    """A run that ended early, its run.json written: the message is its reason, code the process's exit code."""
+
+    def __init__(self, status, reason, code):
+        super().__init__(reason)
+        self.status, self.code = status, code
+
+
 class RunWriter:
     """results_dir None writes nothing."""
 
@@ -443,6 +451,21 @@ class RunWriter:
         if not self.finished:
             status, reason = exit_status(exc)
             self.finish(None, status=status, reason=reason)
+
+    def stop(self, summary, status, reason, code):
+        """End the run early: run.json records its status and reason, and RunStopped carries them to the caller."""
+        self.finish(summary, status=status, reason=reason)
+        raise RunStopped(status, reason, code)
+
+    def fail_finished(self, reason, code=1):
+        """Fail a run after its run.json is written: a check after the measured pass (a failure line in the server's
+        log, GPUs its server kept) rewrites the status to failed, so no rerun keeps it."""
+        path = self.dir / "run.json" if self.dir is not None else None
+        if path is not None and path.is_file():
+            doc = json.loads(path.read_text())
+            doc["run_status"] = {"status": "failed", "reason": reason}
+            write_atomic(path, json.dumps(doc, indent=2, default=str) + "\n")
+        raise RunStopped("failed", reason, code)
 
     def append(self, result, **extra):
         if self._row_errors:

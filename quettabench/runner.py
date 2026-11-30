@@ -9,13 +9,23 @@ import re
 import shlex
 import shutil
 import sys
+import traceback
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 from quettabench.config import env_map, loader
 from quettabench.config.schema import OTHER_ACCELERATORS, ConfigError, device_count
 from quettabench.engines import base, launcher, observe
-from quettabench.metrics.results import RUN_MARKERS, RunWriter, redact, redact_argv, stamp_provenance
+from quettabench.metrics.results import (
+    RUN_MARKERS,
+    RunStopped,
+    RunWriter,
+    exit_status,
+    redact,
+    redact_argv,
+    stamp_provenance,
+)
 from quettabench.modes import serve
 from quettabench.probes import base as probes_base
 from quettabench.workloads.agentx import AgentxSessionTrace
@@ -49,6 +59,15 @@ CONTEXT_SAFETY_MARGIN = 256
 class Signalled(SystemExit):
     """SIGTERM or SIGHUP, which cli.unwind_on_signals raises: it stops the whole matrix, as Ctrl-C does, where a
     probe's own SystemExit fails only its point."""
+
+
+class Failed(NamedTuple):
+    """A point that stopped: its run_name, its run.json's status and reason, and the exit code it gives qbench."""
+
+    run: str
+    status: str
+    reason: str
+    code: int
 
 
 def single_turn_trace(profile, seed):
@@ -266,6 +285,8 @@ def check_probe(cfg):
 
 
 def run_probe(cfg, out):
+    """A probe's own SystemExit (argparse on bad probe_args, a probe refusing its device) fails the point, so the
+    matrix goes on; Ctrl-C and Signalled stop it."""
     check_probe(cfg)
     argv = [*shlex.split(cfg.mode.probe_args), "--out", str(out)]
     writer = RunWriter(out, cfg)
@@ -275,7 +296,13 @@ def run_probe(cfg, out):
         writer.provenance["launch_env"] = {"CUDA_VISIBLE_DEVICES": gpus}
         probe = importlib.import_module(f"quettabench.probes.{cfg.mode.probe}")
         with probes_base.run_config(cfg, writer):
-            probe.main(argv)
+            try:
+                probe.main(argv)
+            except Signalled:
+                raise
+            except SystemExit as e:
+                if e.code not in (None, 0):
+                    writer.stop(None, "failed", f"{cfg.mode.probe} exited: {e}", 1)
     except BaseException as e:
         writer.fail(e)
         raise
@@ -521,6 +548,16 @@ def clear_run_dir(out, overwrite, results_dir):
     shutil.rmtree(aside)
 
 
+def failure(cfg, e) -> Failed:
+    """The Failed entry of a point that raised e, as its run.json records it; a crash prints its traceback too."""
+    if isinstance(e, RunStopped):
+        return Failed(cfg.run_name, e.status, str(e), e.code)
+    if not isinstance(e, (ConfigError, base.UnsupportedField)):
+        traceback.print_exc()
+    status, reason = exit_status(e)
+    return Failed(cfg.run_name, status, reason, 1)
+
+
 def main(
     run_yaml,
     overrides=(),
@@ -530,8 +567,11 @@ def main(
     overwrite=False,
     reuse_server=False,
 ):
+    """The first failed point's exit code; run_configs prints each failed point as it fails. allow_unverified lets the
+    loader take a model whose yaml says verified: false."""
     sets = [*overrides, *(["allow_unverified=true"] if allow_unverified else [])]
-    return run_configs(loader.load(run_yaml, sets), dry, results_dir, allow_unverified, overwrite, reuse_server)
+    failed = run_configs(loader.load(run_yaml, sets), dry, results_dir, allow_unverified, overwrite, reuse_server)
+    return failed[0].code if failed else 0
 
 
 def prepare_runs(cfgs, results_dir="results", overwrite=False):
@@ -546,30 +586,45 @@ def prepare_runs(cfgs, results_dir="results", overwrite=False):
 
 
 def run_configs(cfgs, dry=False, results_dir="results", allow_unverified=False, overwrite=False, reuse_server=False):
-    """Run loaded Configs in order, each into results/<run_name>/; xval hands its engines' Configs here."""
+    """Run loaded Configs in order, each into results/<run_name>/, and return the points that failed; xval hands its
+    engines' Configs here. A point that fails is recorded in its run.json, printed as a FAILED line at once and the
+    next one runs; Ctrl-C, SIGTERM and SIGHUP stop them all."""
     if dry:
         for cfg in cfgs:
             if cfg.mode.mode == "probe":
                 check_probe(cfg)
-    else:
-        prepare_runs(cfgs, results_dir, overwrite)
-    exported: set[str] = set()
-    if dry:
         for cfg in cfgs:
             dry_run(cfg, Path(results_dir) / cfg.run_name)
-        return 0
-    for group in reuse_groups(cfgs) if reuse_server else [[cfg] for cfg in cfgs]:
-        if len(group) == 1:
-            run_one(group[0], Path(results_dir) / group[0].run_name, exported, allow_unverified=allow_unverified)
-            continue
-        handle = run_one(
-            group[0], Path(results_dir) / group[0].run_name, exported, keep=True, allow_unverified=allow_unverified
-        )
+        return []
+    groups = reuse_groups(cfgs) if reuse_server else [[cfg] for cfg in cfgs]
+    prepare_runs(cfgs, results_dir, overwrite)
+    exported: set[str] = set()
+    failed: list[Failed] = []
+    for group in groups:
+        shared = None
         try:
-            for cfg in group[1:]:
-                run_one(
-                    cfg, Path(results_dir) / cfg.run_name, exported, server=handle, allow_unverified=allow_unverified
-                )
+            for cfg in group:
+                try:
+                    handle = run_one(
+                        cfg,
+                        Path(results_dir) / cfg.run_name,
+                        exported,
+                        allow_unverified=allow_unverified,
+                        server=shared,
+                        keep=len(group) > 1 and shared is None,
+                    )
+                # Not BaseException: Ctrl-C and cli's SIGTERM and SIGHUP exits stop the whole matrix.
+                except Exception as e:
+                    failed.append(failure(cfg, e))
+                    print(f"FAILED {cfg.run_name} ({failed[-1].status}): {failed[-1].reason}", flush=True)
+                    if shared is not None:
+                        # The server may be why the point failed, so the next point starts its own.
+                        shared.stop()
+                        shared = None
+                    continue
+                if len(group) > 1:
+                    shared = handle
         finally:
-            handle.stop()
-    return 0
+            if shared is not None:
+                shared.stop()
+    return failed

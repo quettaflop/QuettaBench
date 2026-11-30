@@ -24,7 +24,7 @@ from quettabench.config import loader
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.engines import launcher
 from quettabench.engines.drivers import HttpDriver
-from quettabench.metrics.results import RunWriter, jsonl_row, summary_tag_lines
+from quettabench.metrics.results import RunStopped, RunWriter, jsonl_row, summary_tag_lines
 from quettabench.metrics.summary import SPEC_NOT_TOTALLED, RequestResult
 from quettabench.modes import serve
 from quettabench.workloads.base import Request
@@ -117,7 +117,7 @@ def run(trace, driver, mode, workload=serve.DEFAULT_WORKLOAD, results_dir=None):
     with contextlib.redirect_stdout(io.StringIO()) as out:
         try:
             summary = serve.run(trace, driver, mode, writer, workload)
-        except SystemExit as e:
+        except RunStopped as e:
             return e.code, out.getvalue()
     return summary, out.getvalue()
 
@@ -1188,7 +1188,7 @@ def run_sections(trace, driver, mode, workload=serve.DEFAULT_WORKLOAD):
     with contextlib.redirect_stdout(io.StringIO()) as out:
         try:
             summary = serve.run(trace, driver, mode, writer, workload)
-        except SystemExit as e:
+        except RunStopped as e:
             return e.code, out.getvalue()
     return summary, out.getvalue()
 
