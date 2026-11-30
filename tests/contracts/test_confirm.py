@@ -32,6 +32,7 @@ engine:
   prefix_caching: true
 workload:
   kind: sessions
+  trace_root: store
   use_recorded_waits: false
   stratified: true
 mode:
@@ -45,7 +46,7 @@ mode:
 hardware:
   launcher: attach
 matrix:
-  workload.source: [swebench-qwen-multiturn-medium]
+  workload.trace: [swebench-native]
   mode.concurrency+engine.graph_max_batch:
   - [2, 64]
   - [4, 256]
@@ -91,7 +92,7 @@ class MatrixPinning(unittest.TestCase):
             self.assertEqual(
                 confirm.first_point(path),
                 [
-                    'workload.source=["swebench-qwen-multiturn-medium"]',
+                    'workload.trace=["swebench-native"]',
                     "mode.concurrency+engine.graph_max_batch=[[2, 64]]",
                 ],
             )
@@ -249,7 +250,7 @@ class EveryPhase(unittest.TestCase):
 
     def test_every_phase_passes_against_the_fake_server(self):
         cwd = os.getcwd()
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, helpers.trace_cache():
             write_fixtures(td)
             configs = Path(td) / "configs"
             (configs / "runs").mkdir(parents=True)
@@ -284,7 +285,7 @@ class EveryPhase(unittest.TestCase):
         self.assertEqual((code, printed.splitlines()[-1]), (0, "CONFIRM PASS"), printed)
         self.assertEqual(list(report), ["config", "data", "client", "server", "smoke", "sizing"])
         self.assertTrue(all(phase["passed"] for phase in report.values()), printed)
-        self.assertIn("not in data/MANIFEST.json", report["data"]["warnings"][0])
+        self.assertEqual(report["data"]["warnings"], [])  # a live named trace, comparable
         self.assertEqual(failed_gates(report["client"]["gates"]), [])
         self.assertEqual((failed_gates(report["smoke"]["gates"]), report["smoke"]["warnings"]), ([], []))
         self.assertGreater(report["sizing"]["opens_s"], 0.0)

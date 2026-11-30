@@ -28,8 +28,10 @@ from quettabench.engines.drivers import BenchDriver
 from quettabench.metrics.results import RUN_SCHEMA_VERSION, RunWriter
 from quettabench.metrics.step_fit import fit_run
 from quettabench.metrics.summary import TPOT_RULE
+from quettabench.workloads import traces
 from quettabench.workloads.base import synth_ids
 from quettabench.workloads.live import RealTrace
+from tests.contracts import helpers
 from tests.contracts.helpers import bench_config, bench_run_dir, grid_run_dir
 from tests.contracts.test_launcher import SGLANG_LOG, VLLM_034_LOG
 from tests.golden._harness import FIXTURES, grid_argv, run_grid_cli
@@ -1379,6 +1381,10 @@ class NotComparableGate(unittest.TestCase):
         unlisted = {"summary": {"trace": {"manifest": {"file": "data/u.jsonl", "listed": False, "comparable": False}}}}
         self.assertEqual(compare.not_comparable(unlisted), "data/u.jsonl is not listed in data/MANIFEST.json")
         self.assertIsNone(compare.not_comparable({"run_status": {"status": "ok"}}))
+        # Since named traces: the run says whether its trace may be ranked, and why not.
+        retired = {"summary": {"trace": {"comparable": False, "not_comparable": "trace t@0123456789ab is retired"}}}
+        self.assertEqual(compare.not_comparable(retired), "trace t@0123456789ab is retired")
+        self.assertIsNone(compare.not_comparable({"summary": {"trace": {"comparable": True, "not_comparable": None}}}))
         ours = compare.read_bench_log(FIXTURES / "bench_loop.log")
         theirs = compare.read_baseline(BASELINE)
         ours.header["not_comparable"] = compare.not_comparable(partial)
@@ -2196,6 +2202,12 @@ class Xval(unittest.TestCase):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.yaml = xval_yaml(Path(root.name))
+        store = Path(root.name, "store")
+        self.sidecar = helpers.publish_trace(store, "terminalbench89", helpers.agent_sessions(sessions=8))
+        env = {"QBENCH_TRACE_ROOT": str(store), "XDG_CACHE_HOME": str(Path(root.name, "cache"))}
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_an_engine_prefix_scopes_only_engine_owned_paths(self):
         sets = xval.EngineSets.parse(
@@ -2306,7 +2318,7 @@ class Xval(unittest.TestCase):
     def test_report_only_writes_one_serving_report_per_point(self):
         with tempfile.TemporaryDirectory() as td:
             for engine in ("vllm", "sglang"):
-                serving_run(td, f"xval-{engine}-concurrency8-graph_max_batch64", engine)
+                self.archive_named_run(td, engine)
             argv = [
                 self.yaml,
                 "--engines",
@@ -2326,6 +2338,121 @@ class Xval(unittest.TestCase):
         self.assertEqual(report["engines"], ["vllm", "sglang"])
         # The fixture's configs differ from the yaml's, but both runs share theirs, so nothing is withheld.
         self.assertEqual(report["serving"]["withheld"], {"vllm": [], "sglang": []})
+
+    def test_one_resolution_of_a_named_trace_serves_every_engine(self):
+        # The alias moves after its first read: a second read would give the engines two versions.
+        real, reads = traces.TraceSource.resolve, []
+
+        def moving(source, spec):
+            reads.append(spec)
+            sidecar = real(source, spec)
+            return sidecar if len(reads) == 1 else dict(sidecar, sha256="0" * 64)
+
+        sets = xval.EngineSets.parse(XVAL_SETS, ["vllm", "sglang"])
+        with mock.patch.object(traces.TraceSource, "resolve", moving):
+            (point,) = xval.plan_points(self.yaml, ["vllm", "sglang"], sets, True)
+        self.assertEqual(reads, ["terminalbench89"])
+        self.assertEqual(len({cfg.trace["sha256"] for cfg in point.configs}), 1)
+
+    def archive_named_run(self, root, engine):
+        run = serving_run(root, f"xval-{engine}-concurrency8-graph_max_batch64", engine)
+        path = run / "run.json"
+        doc = json.loads(path.read_text())
+        doc["config"]["trace"] = self.sidecar
+        doc["config"]["workload"] = {"trace": f"terminalbench89@{self.sidecar['sha256']}"}
+        doc["provenance"]["trace_sha256"] = self.sidecar["sha256"]
+        path.write_text(json.dumps(doc))
+        return path
+
+    def test_report_only_reads_the_trace_each_run_recorded_and_no_trace_root(self):
+        sidecar = self.sidecar
+        argv = [self.yaml, "--engines", "vllm,sglang", "--allow-unverified", "--report-only"]
+        with tempfile.TemporaryDirectory() as td:
+            for engine in ("vllm", "sglang"):
+                path = self.archive_named_run(td, engine)
+            argv += [a for s in XVAL_SETS for a in ("--set", s)] + ["--results-dir", td]
+            with (
+                mock.patch.dict(os.environ, {"QBENCH_TRACE_ROOT": ""}),
+                mock.patch.object(traces.TraceSource, "from_root", side_effect=AssertionError("read a trace root")),
+                mock.patch.object(xval.Point, "preflight", side_effect=AssertionError("built a launch")),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(xval.main([str(a) for a in argv]), 0)
+                # A run whose run.json records another trace is not this yaml's run.
+                doc = json.loads(path.read_text())
+                doc["config"]["trace"] = dict(sidecar, name="other", file="other.jsonl")
+                path.write_text(json.dumps(doc))
+                with self.assertRaises(SystemExit) as stop:
+                    xval.main([str(a) for a in argv])
+        self.assertIn(f"replayed other@{sidecar['sha256']}, not terminalbench89", str(stop.exception.code))
+
+    def test_report_only_refuses_an_unverified_archive_pin(self):
+        argv = [str(self.yaml), "--engines", "vllm,sglang", "--allow-unverified", "--report-only"]
+        with tempfile.TemporaryDirectory() as td:
+            for engine in ("vllm", "sglang"):
+                path = self.archive_named_run(td, engine)
+                doc = json.loads(path.read_text())
+                del doc["config"]["trace"]
+                path.write_text(json.dumps(doc))
+            for spec in ("some-other-trace", "terminalbench89@1234abcd"):
+                args = [*argv, "--set", "hardware.backend=cpu", "--set", f"workload.trace={spec}", "--results-dir", td]
+                with self.subTest(spec=spec), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as stop:
+                        xval.main(args)
+                    self.assertIn(spec, str(stop.exception.code))
+
+    def test_report_only_checks_the_sidecar_against_the_runs_recorded_pins(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = self.archive_named_run(td, "vllm")
+            original = path.read_text()
+            resolve = xval.stored_traces(td)
+            for section, key, wrong in (
+                ("config", "workload", {"trace": "terminalbench89@" + "0" * 64}),
+                ("provenance", "trace_sha256", "0" * 64),
+            ):
+                with self.subTest(section=section):
+                    doc = json.loads(original)
+                    doc[section][key] = wrong
+                    path.write_text(json.dumps(doc))
+                    with self.assertRaisesRegex(ConfigError, "disagrees with its recorded sidecar"):
+                        resolve("", "terminalbench89", path.parent.name)
+
+    def test_report_only_names_the_run_with_a_non_object_workload_or_provenance(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = self.archive_named_run(td, "vllm")
+            original = path.read_text()
+            argv = [
+                str(self.yaml),
+                "--engines",
+                "vllm,sglang",
+                "--allow-unverified",
+                "--report-only",
+                "--set",
+                "hardware.backend=cpu",
+                "--results-dir",
+                td,
+            ]
+            for field in ("config.workload", "provenance"):
+                for value in (["bad"], None):
+                    with self.subTest(field=field, value=value):
+                        doc = json.loads(original)
+                        if field == "provenance":
+                            doc[field] = value
+                        else:
+                            doc["config"]["workload"] = value
+                        path.write_text(json.dumps(doc))
+                        with self.assertRaises(SystemExit) as stop:
+                            xval.main(argv)
+                        self.assertIn(f"{path.parent.name}: {field} must be an object", str(stop.exception.code))
+
+    def test_report_only_names_a_missing_engine_without_a_trace_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.archive_named_run(td, "vllm")
+            argv = [str(self.yaml), "--engines", "vllm,sglang", "--allow-unverified", "--report-only"]
+            with mock.patch.dict(os.environ, {"QBENCH_TRACE_ROOT": ""}), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(xval.main([*argv, "--set", "hardware.backend=cpu", "--results-dir", td]), 1)
+            report = json.loads((Path(td) / "compare" / "xval-xval-concurrency8-graph_max_batch64.json").read_text())
+            self.assertEqual(report["missing"], ["xval-sglang-concurrency8-graph_max_batch64"])
 
     def test_no_table_row_in_the_docs_is_cut_off_from_its_header(self):
         # Rows after a paragraph render as text: docs/xval.md's fairness table once lost half its rows that way.

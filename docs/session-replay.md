@@ -9,7 +9,7 @@ The README has the short version. This file is the reference: what each field me
 ## Trace files
 
 - Each turn's prompt is the session's whole context so far, with the `prompt_tokens` and `osl_tokens` the serving engine reported when the session was recorded. A turn without the counts refuses the file; nothing is estimated.
-- `just fetch` pulls the files in `data/MANIFEST.json` (sha256, source run, agent, model, date, token quantiles) and refuses one whose digest differs. `data/build_trajectories.py` rebuilds them from the recorded runs. A run on a file whose digest is not the manifest's needs `--allow-unverified` and is marked not comparable; a file the manifest does not list runs without the flag but is not comparable either, and `compare` withholds every ratio for both. The manifest is the `MANIFEST.json` beside the file, so a file in another directory (the Mooncake trace under `data/mooncake/`, or any path given directly) is not comparable until a manifest beside it lists it; run.json names the manifest the check read.
+- A recorded trace runs as a named trace (`workload.trace`): its sidecar under `workload.trace_root` pins its sha256, and the run reads the trace cache's copy, which must hash to that pin. `data/build_trajectories.py` rebuilds the agent files from the recorded runs. A retired trace runs only pinned by its sha256, and a file given as `workload.source` has no sidecar; either run says `summary.trace.comparable: false` with the reason, and `compare` withholds every ratio. A trajectory trace replays every recorded session and turn.
 
 ## Agents and sessions
 
@@ -21,10 +21,11 @@ The README has the short version. This file is the reference: what each field me
 ## The sample
 
 - Fixed before a sweep: every eligible session, or `workload.num_sessions` of a seeded shuffle, the same set at every concurrency (`sample_digest`).
+- Eligible, for a named trajectory trace, is what the run yaml's session window keeps, chosen before the sample and the strata: sessions of at least `workload.min_turns` recorded turns, each to its `workload.max_turns`-th turn. Unset, every session replays whole.
 - `workload.stratified` orders it round-robin across strata of turn count and prompt size, so the sessions open at any moment mix like the sample (`summary.trace.strata`).
-- A session is cut, never clipped, at the first turn that does not fit `isl_tokens` beside its output or whose output passes `osl_tokens`. The last turn kept says `truncated_by_context_limit`.
+- A session is cut, never clipped, at the first turn that does not fit `isl_tokens` beside its output and the 256-token margin, or whose output passes `osl_tokens` (`workload.isl_tokens` and `osl_tokens` for a named trace), and left out when fewer than `min_turns` remain. The last turn kept says `truncated_by_context_limit`.
 - A record that is not a session (no list of turns, or a turn without messages or recorded counts) is refused with its file and line, never skipped.
-- A file with fewer sessions than asked, or fewer than `mode.concurrency`, is refused.
+- A file with fewer sessions than asked is refused, and so, in a closed replay that plays each session once (no `mode.duration_s`), is one with fewer than `mode.concurrency`.
 
 ## Recycled replay (`mode.duration_s`)
 

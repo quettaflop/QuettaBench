@@ -242,21 +242,16 @@ def phase_config(args, results, base) -> dict:
     return {"passed": code == 0, "detail": f"dry run exit {code} on {point}; see config.log"}
 
 
-def phase_data(cfg, allow_unverified) -> tuple[dict, object]:
-    """Builds the trace as the real run does: the manifest check and the sample, which refuses a file with fewer
-    sessions than agents."""
+def phase_data(cfg) -> tuple[dict, object]:
+    """Builds the trace as the real run does: the named trace from the cache, checked against its sha256, and the
+    sample, which refuses a file with fewer sessions than agents."""
     try:
-        trace = runner.build_trace(cfg, allow_unverified=allow_unverified)
+        trace = runner.build_trace(cfg)
     except Exception as e:  # ConfigError or a missing file; the message says what to fix
         return {"passed": False, "detail": str(e)}, None
     meta = trace.source_meta()
-    manifest = getattr(trace, "manifest", None) or {}
-    name = Path(manifest.get("file") or cfg.workload.source).name
-    warnings = []
-    if not manifest.get("listed"):
-        warnings.append(f"{name} is not in data/MANIFEST.json; a run on it is not comparable")
-    elif manifest.get("comparable") is False:
-        warnings.append(f"{name} is not the manifest's file; a run on it is not comparable")
+    name = trace.named or Path(cfg.workload.source).name
+    warnings = [f"{trace.not_comparable}; a run on it is not comparable"] if trace.not_comparable else []
     kept = {
         k: meta[k] for k in ("sessions", "sessions_cut", "sessions_dropped", "sessions_dropped_no_waits") if k in meta
     }
@@ -434,7 +429,7 @@ def main(argv=None) -> int:
     sets = [*base, "hardware.launcher=attach", f"mode.concurrency={args.agents}"]
     sets += ["allow_unverified=true"] if args.allow_unverified else []
     cfg = loader.load(args.run_yaml, sets)[0]
-    outcome, trace = phase_data(cfg, args.allow_unverified)
+    outcome, trace = phase_data(cfg)
     if not record_phase("data", outcome):
         return 1
     served = served_name(cfg)

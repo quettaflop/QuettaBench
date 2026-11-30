@@ -17,7 +17,9 @@ qbench xval configs/runs/<run>.yaml --engines vllm,sglang \
 - `--set k=v` sets a path for every engine. `--set <engine>:k=v` sets one engine-owned path for one engine:
   `engine.image`, `engine.env`, `engine.port`, `engine.extra`, `hardware.provision`. Any other prefixed path is
   refused.
-- `--dry-run` prints every engine's Config and launch; `--report-only` rereads runs already on disk.
+- `--dry-run` prints every engine's Config and launch; `--report-only` rereads runs already on disk, each held to the
+  trace its run.json records, and reads no trace root and builds no launch.
+- A named trace resolves once for every engine, so the engines replay one version.
 - Every engine's launch is built and every run dir checked before the first server starts, so a setting one engine
   refuses costs no GPU time.
 
@@ -79,10 +81,19 @@ The archived point, run on 27 Nov 2026, used:
 | Weights | `meta-llama/Llama-3.1-8B-Instruct` from a local dir, run.json `weights_revision` `sha256:ac4bfc64042abb01` on both, over config.json and the index alone (before 30 Nov) |
 | Trace | the 74-session Terminal-Bench file, sha256 `e53c3655cf2cb4c7...`, then 20-39 steps of each session of 20 or more |
 
-1. Set up one venv per engine. SGLang 0.5.23 compiles prefill CUDA graphs at start with `ninja` from its venv, and
+The 27 Nov run replayed the 74-session version of the trace, retired on 13 Nov, which a run now takes only pinned
+(`terminalbench74@e53c3655`) and marks not comparable. The yaml names its live successor, `terminalbench89`, and keeps
+the run's window in its own workload (`min_turns: 20`, `max_turns: 39`, `isl_tokens: 131072`, `osl_tokens: 49152`): on
+the 74-session bytes that window replays 34 sessions, 980 turns and 2,373,453 output tokens, against 74, 1,563 and
+4,146,255 whole. A run of the yaml now, on the 89-session trace with the pool pinned, is a new point, not a rerun of
+the archived one.
+
+1. `qbench fetch terminalbench89` (with `QBENCH_TRACE_ROOT` naming the bucket) copies the trace into the trace cache and
+   checks its sha256; the run does the same before it starts.
+2. Set up one venv per engine. SGLang 0.5.23 compiles prefill CUDA graphs at start with `ninja` from its venv, and
    finds its CUDA toolkit at `nvidia/cu13` inside the venv. A server starts from an empty environment (law 6), so
    both go in through `engine.env`, as below.
-2. Run both engines on one GPU, one after the other:
+3. Run both engines on one GPU, one after the other:
 
 ```
 C=<a cache dir on an exec-mounted disk>; V=<vLLM venv>; S=<SGLang venv>

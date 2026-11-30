@@ -9,8 +9,9 @@ import yaml
 
 from quettabench.config import loader
 from quettabench.config.loader import ConfigError, load, parse_set
-from quettabench.config.schema import CHOICES
+from quettabench.config.schema import CHOICES, config_diff
 from quettabench.engines import base as engine_base
+from tests.contracts import helpers
 
 MODEL = {
     "name": "Toy-1B",
@@ -170,19 +171,58 @@ class LoaderRules(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "unknown salt 'prefix'; use"):
             self.load(overrides=["workload.salt=prefix"])
 
-    def test_a_trajectory_profile_forces_exact_output_length(self):
-        swe = ["workload.kind=sessions", "workload.source=swebench-qwen-multiturn-medium", "mode.timeout=3600"]
-        self.assertTrue(self.one(overrides=swe).mode.exact_output_length)
-        with self.assertRaisesRegex(ConfigError, "exact_output_length=False contradicts workload profile swebench"):
-            self.load(overrides=[*swe, "mode.exact_output_length=false"])
-        # A profile without recorded lengths keeps the default.
-        self.assertFalse(self.one(overrides=["workload.source=mooncake-trace"]).mode.exact_output_length)
+    def traces(self):
+        """A trace root holding a trajectory trace, agent, and a request trace, prefill; returns the root."""
+        root = self.root.parent / "store"
+        turn = {"messages": [{"role": "user", "content": "x"}], "prompt_tokens": 10, "osl_tokens": 4}
+        helpers.publish_trace(root, "agent", [{"session_id": "s", "turns": [turn]}])
+        helpers.publish_trace(root, "prefill", [{"prompt_len": 8000, "output_length": 1}], fmt="jsonl")
+        return root
 
-    def test_a_fixed_salt_run_needs_the_prefix_cache_reset(self):
-        with self.assertRaisesRegex(ConfigError, "salt_run salts every run's plays alike"):
-            self.load(overrides=["workload.salt_run=xval"])
-        cfg = self.one(overrides=["workload.salt_run=xval", "mode.reset_prefix_cache=true"])
-        self.assertEqual(cfg.workload.salt_run, "xval")
+    def test_a_trajectory_trace_replays_as_sessions_with_its_recorded_lengths_and_prefix_caching(self):
+        root = self.traces()
+        agent = [f"workload.trace_root={root}", "workload.trace=agent"]
+        cfg = self.one(overrides=agent)
+        values = (cfg.workload.kind, cfg.mode.exact_output_length, cfg.engine.prefix_caching)
+        self.assertEqual(values, ("sessions", True, True))
+        self.assertEqual({cfg.origins[p] for p in ("workload.kind", "engine.prefix_caching")}, {"trace"})
+        with self.assertRaisesRegex(ConfigError, "exact_output_length=False contradicts trace agent, whose turns"):
+            self.load(overrides=[*agent, "mode.exact_output_length=false"])
+        with self.assertRaisesRegex(ConfigError, "workload.kind=live contradicts trace agent, a trajectory trace"):
+            self.load(overrides=[*agent, "workload.kind=live"])
+        with self.assertRaisesRegex(ConfigError, "prefix_caching=False contradicts trace agent, which requires"):
+            self.load(overrides=[*agent, "engine.prefix_caching=false"])
+        # A request trace replays single requests, with no recorded lengths to keep and no prefix caching asked.
+        cfg = self.one(overrides=[f"workload.trace_root={root}", "workload.trace=prefill"])
+        self.assertEqual(
+            (cfg.workload.kind, cfg.mode.exact_output_length, cfg.engine.prefix_caching), ("live", False, None)
+        )
+
+    def test_a_named_trace_is_pinned_to_the_version_it_resolves(self):
+        root = self.traces()
+        cfg = self.one(overrides=["workload.trace=agent"], env={"QBENCH_TRACE_ROOT": str(root)})
+        sha = cfg.trace["sha256"]
+        self.assertEqual((cfg.workload.trace, cfg.origins["workload.trace"]), (f"agent@{sha}", "trace root"))
+        self.assertEqual(
+            cfg.trace, self.one(overrides=[f"workload.trace=agent@{sha[:8]}", f"workload.trace_root={root}"]).trace
+        )
+        # Where the bytes come from shapes nothing the run measured: the sidecar's sha256 pins them.
+        here, moved = (
+            self.one(overrides=["workload.trace=agent", f"workload.trace_root={r}"]) for r in (root, f"{root}/.")
+        )
+        self.assertEqual(config_diff(here.to_dict(), moved.to_dict()), [])
+
+    def test_a_named_trace_needs_a_root_and_replaces_source(self):
+        root = self.traces()
+        with self.assertRaisesRegex(ConfigError, "workload.trace=agent needs workload.trace_root .*QBENCH_TRACE_ROOT"):
+            self.load(overrides=["workload.trace=agent"])
+        both = ["workload.trace=agent", f"workload.trace_root={root}", "workload.source=chat-singleturn"]
+        with self.assertRaisesRegex(ConfigError, "workload.trace and workload.source both name what to replay"):
+            self.load(overrides=both)
+        with self.assertRaisesRegex(ConfigError, "a grid takes its prompts from workload.source"):
+            self.load(overrides=["workload.trace=agent", f"workload.trace_root={root}", "mode.grid=toy"])
+        with self.assertRaisesRegex(ConfigError, "no trace named nobody under"):
+            self.load(overrides=["workload.trace=nobody", f"workload.trace_root={root}"])
 
     def test_chunk_usage_is_refused_on_an_engine_that_does_not_take_it(self):
         with self.assertRaisesRegex(ConfigError, "engine.name=quettaserve does not take it"):
@@ -319,7 +359,7 @@ class LoaderRules(unittest.TestCase):
         for origin in ("default", "model", "hardware"):
             values = {"workload.source": "chat-singleturn", "mode.grid": None, "engine.prefix_caching": False}
             origins = {"engine.prefix_caching": origin}
-            loader._profile_prefix_caching(values, origins, "w")
+            loader._replay_needs(values, origins, None, "w")
             self.assertEqual((values["engine.prefix_caching"], origins["engine.prefix_caching"]), (True, "profile"))
 
     def test_open_loop_needs_rate_arrival_and_closed_loop_forbids_it(self):

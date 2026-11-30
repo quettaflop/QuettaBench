@@ -167,7 +167,7 @@ class LoadedSessionTrace(SessionTrace):
         profile=None,
         stratified=False,
     ):
-        # The replayed file's digest, the one data/MANIFEST.json lists; None when the source is not a file.
+        # The replayed file's digest, the one a named trace's sidecar pins; None when the source is not a file.
         self.file_sha256 = sha256_file(path) if isinstance(path, str) and os.path.isfile(path) else None
         random.Random(seed).shuffle(sessions)
         if num_sessions is not None and len(sessions) < num_sessions:

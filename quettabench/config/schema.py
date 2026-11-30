@@ -132,6 +132,9 @@ class EngineCfg:
 class WorkloadCfg:
     kind: str = "live"
     source: str = ""  # trace path, profile name, or QBENCH_CORPUS/QBENCH_TRACE file
+    # A named trace, name or name@<sha256 prefix>, found by its sidecar under trace_root (workloads/traces.py); the
+    # loader pins it to the full sha256 of the version it resolves. A run replays a trace or a source, not both.
+    trace: str = ""
     # Where named traces live: s3://<bucket>[/<prefix>] or a local folder, either holding traces/.
     trace_root: str = ""
     # steady | trace | poisson:<rate> | ramp:<start>:<end> | burst:<n>x<size>@<gap_s>
@@ -147,6 +150,14 @@ class WorkloadCfg:
     use_recorded_waits: bool = False
     use_recorded_arrivals: bool = False
     max_turn_index: int | None = None
+    # Which sessions of a named trajectory trace replay, chosen before the sample is drawn or stratified: those of at
+    # least min_turns recorded turns, each to its max_turns-th turn and cut before the first turn whose output passes
+    # osl_tokens or whose prompt and output pass isl_tokens (less runner.CONTEXT_SAFETY_MARGIN); a session cut below
+    # min_turns is left out. Unset, every session replays whole.
+    min_turns: int = 1
+    max_turns: int | None = None
+    isl_tokens: int | None = None
+    osl_tokens: int | None = None
     num_sessions: int | None = None  # None: the profile's count; at least concurrency
     # Order the sample round-robin across strata of turn count and prompt size (and, with num_sessions, take each
     # stratum's share), so the sessions open at any moment mix like the whole sample.
@@ -238,6 +249,8 @@ class Config:
     mode: ModeCfg
     hardware: HardwareCfg
     grid: GridCfg | None = None
+    # The sidecar of workload.trace, resolved once per matrix by the loader so every point replays that version.
+    trace: Mapping[str, Any] | None = None
     run_name: str = ""
     provenance: Mapping[str, Any] = field(default_factory=dict)  # engine_sha
     compare: Mapping[str, Any] = field(default_factory=dict)  # compare comm_bound_bs
@@ -251,13 +264,14 @@ class Config:
     def dump(self, origins=True, scrub=None):
         lines = []
         d = self.to_dict()
-        for path, value in flatten(scrub(d) if scrub else d, skip=("origins", "grid")):
+        for path, value in flatten(scrub(d) if scrub else d, skip=("origins", "grid", "trace")):
             tail = f"  ({self.origins.get(path, 'default')})" if origins else ""
             lines.append(f"{path} = {value!r}{tail}")
         if self.grid is not None:
             lines.append(f"grid.cells = {list(self.grid.cells)!r}")
             lines.append(f"grid.step_points = {list(self.grid.step_points)!r}")
             lines.append(f"grid.cells_over_maxlen = {list(self.grid.cells_over_maxlen)!r}")
+        lines += [f"trace.{k} = {v!r}" for k, v in (self.trace or {}).items()]
         return "\n".join(lines)
 
 

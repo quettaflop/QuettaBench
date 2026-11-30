@@ -120,7 +120,7 @@ def make_trace_request_id(
 
 def trace_name(trace) -> str:
     meta = trace.source_meta()
-    return meta.get("profile") or meta.get("path", "")
+    return getattr(trace, "named", None) or meta.get("profile") or meta.get("path", "")
 
 
 def sampling(mode, request) -> dict:
@@ -1158,17 +1158,17 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
             if stratum_of
             else None,
         }
-    # What was replayed, for a reader of run.json alone: the file and its digest, and the sessions in order.
-    manifest = getattr(trace, "manifest", None)
+    # What was replayed, for a reader of run.json alone: the file and its digest, the sessions in order, and whether a
+    # comparison may rank it (config.trace holds a named trace's sidecar).
+    why = getattr(trace, "not_comparable", None)
     summary.sections["trace"] = {
         **trace.source_meta(),
         "sample": list(getattr(trace, "sample", [])),
-        "manifest": manifest,
+        "comparable": why is None,
+        "not_comparable": why,
     }
-    if manifest and manifest.get("comparable") is False:
-        what = "is not listed in" if manifest.get("listed") is False else "is not the file listed in"
-        listing = manifest.get("manifest", "data/MANIFEST.json")
-        print(f"WARNING: {manifest['file']} {what} {listing}; this run is not comparable")
+    if why:
+        print(f"WARNING: {why}; this run is not comparable")
     summary.sections.update(
         {"goodput": goodput}
         if goodput

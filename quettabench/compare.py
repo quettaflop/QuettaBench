@@ -285,14 +285,18 @@ def read_rows(results_dir):
 
 
 def not_comparable(run) -> str | None:
-    """Keep a run out of comparisons: a status other than ok, or a file the manifest does not list."""
+    """Keep a run out of comparisons: a status other than ok, a trace that is retired or that no sidecar pins, or, in a
+    run.json from before named traces, a file data/MANIFEST.json did not list as it was."""
     validity = (run.get("summary") or {}).get("validity") or {}
     if validity.get("latency_valid") is False:
         return f"latency not valid: {'; '.join(validity.get('reasons') or [])}"
     status = run.get("run_status") or {}
     if status.get("status", "ok") != "ok":
         return f"run status {status['status']}: {status.get('reason')}"
-    manifest = ((run.get("summary") or {}).get("trace") or {}).get("manifest") or {}
+    trace = (run.get("summary") or {}).get("trace") or {}
+    if trace.get("comparable") is False:
+        return trace.get("not_comparable") or "its trace is not comparable"
+    manifest = trace.get("manifest") or {}
     listing = manifest.get("manifest", "data/MANIFEST.json")
     if manifest.get("listed") is False:
         return f"{manifest.get('file')} is not listed in {listing}"
@@ -448,7 +452,9 @@ def served_workload(summary) -> str | None:
 
 
 def grid_prompt_file(cfg, meta, prov) -> str | None:
-    """File-backed timing grids have no verified prompt identity. Scoring compares prompt digests instead."""
+    """Why a grid's timings cannot be ranked by the prompts it timed: they came from a file (prompt_mode trace or
+    corpus) that no sidecar pins, as a run on workload.source is not comparable; None for synthetic prompts. FIDELITY
+    and BAND hold scored prompts to their digests instead."""
     workload = cfg.get("workload") or {}
     if not {meta.get("prompt_mode"), workload.get("prompt_mode")} & {"trace", "corpus"}:
         return None

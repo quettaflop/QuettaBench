@@ -3,6 +3,7 @@
 import ast
 import os
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from quettabench.config import env_map, loader
@@ -67,6 +68,13 @@ class ReadEnv(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "QBENCH_CORPUS and QBENCH_TRACE"):
             read_env({"QBENCH_CORPUS": "a.txt", "QBENCH_TRACE": "b.jsonl"})
         self.assertEqual(read_env({"QBENCH_TRACE": "b.jsonl"}), {"workload.source": "b.jsonl"})
+
+    def test_the_cache_is_xdg_cache_home_else_dot_cache_in_home(self):
+        with mock.patch.dict(os.environ, {"HOME": "/h"}, clear=True):
+            self.assertEqual(env_map.cache_home(), Path("/h/.cache"))
+        with mock.patch.dict(os.environ, {"HOME": "/h", "XDG_CACHE_HOME": "/c"}, clear=True):
+            self.assertEqual(env_map.cache_home(), Path("/c"))
+        self.assertEqual(read_env({"QBENCH_TRACE_ROOT": "s3://b/p"}), {"workload.trace_root": "s3://b/p"})
 
     def test_afd_pools_become_a_serving_style(self):
         self.assertEqual(read_env({"QBENCH_AFD": "attn=2,ffn=6"}), {"engine.serving_style": "afd:2a6f"})

@@ -37,7 +37,10 @@ def setUpModule():
 
 
 RUNS = sorted((REPO / "configs" / "runs").glob("*.yaml"))
-REFUSED = {"qwen": "attention=hybrid needs kv_bytes_per_token"}
+REFUSED = {
+    "qwen": "attention=hybrid needs kv_bytes_per_token",
+    "xval-llama-terminalbench": "workload.trace=terminalbench89 needs workload.trace_root",
+}
 
 
 def qbench(*argv):
@@ -179,7 +182,7 @@ class ReuseServer(unittest.TestCase):
 
 class AttachProvenance(unittest.TestCase):
     def test_an_attached_server_records_what_it_answered_and_not_the_clients_env(self):
-        run = {"model": "llama31_8b", "workload": {"source": "mooncake-trace"}, "hardware": {"launcher": "attach"}}
+        run = {"model": "llama31_8b", "workload": {"source": "test"}, "hardware": {"launcher": "attach"}}
 
         def attach(spec, out, **kw):
             Path(out).mkdir(parents=True, exist_ok=True)
@@ -840,9 +843,12 @@ class NsysWindowRun(unittest.TestCase):
     def test_a_window_on_a_server_another_run_started_is_refused(self):
         sets = ["engine.model=<MODEL>", "allow_unverified=true", "hardware.backend=cpu", "hardware.link_profile=nvlink"]
         sets += ["engine.instrumentation=nsys", "engine.nsys_start_s=10"]
-        (cfg,) = loader.load(REPO / "configs/runs/xval-llama-terminalbench.yaml", sets, env={})
         shared = mock.Mock(spec=launcher.Handle)
         with tempfile.TemporaryDirectory() as td, self.assertRaisesRegex(ConfigError, "needs a server of its own"):
+            helpers.publish_trace(td, "terminalbench89", helpers.agent_sessions())
+            (cfg,) = loader.load(
+                REPO / "configs/runs/xval-llama-terminalbench.yaml", sets, env={"QBENCH_TRACE_ROOT": td}
+            )
             runner.serve_one(cfg, Path(td), {}, mock.Mock(provenance={}), server=shared)
         shared.stop.assert_not_called()
 
@@ -1080,6 +1086,14 @@ def handle_at(spec, out, **kw):
     return launcher.Handle("vllm", "http://127.0.0.1:1", 1, Path(out), mock.Mock(), gpu="Test GPU")
 
 
+def hashed_trace(cfg, *args, **kwargs):
+    """build_trace for a run that never reads its trace: a stand-in carrying the sha256 a trace takes of its file."""
+    path = runner.trace_file(cfg)
+    trace = mock.MagicMock()
+    trace.file_sha256 = runner.sha256_file(path) if path and os.path.isfile(path) else None
+    return trace
+
+
 @contextlib.contextmanager
 def measured(serve_run, source="c0ffee", build="vllm 1.0", gpu="Test GPU", weights="w1"):
     """Every run point launched as handle_at and measured by serve_run, on a host whose engine build, GPU name and
@@ -1204,6 +1218,173 @@ class KeepGoing(unittest.TestCase):
         self.assertEqual((got["started"], got["stopped"]), (2, 2))
 
 
+class PreLaunchRefusals(unittest.TestCase):
+    """A request the Config cannot serve is refused when the trace is built, before the server starts."""
+
+    def test_a_grid_trace_is_hashed_from_the_file_trace_file_names_as_the_rerun_check_hashes_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            corpus, other = Path(td, "corpus.txt"), Path(td, "other.txt")
+            corpus.write_text("words")
+            other.write_text("other words")
+            (cfg,) = loader.load(
+                RUNS[0].with_name("llama.yaml"),
+                [
+                    "engine.model=/w",
+                    "workload.prompt_mode=corpus",
+                    f"workload.source={corpus}",
+                    "mode.return_outputs=text",
+                ],
+                env={},
+            )
+            self.assertEqual(runner.build_trace(cfg).file_sha256, runner.sha256_file(corpus))
+            with mock.patch.object(runner, "trace_file", return_value=str(other)):
+                self.assertEqual(runner.build_trace(cfg).file_sha256, runner.sha256_file(other))
+            with mock.patch.object(runner, "trace_file", return_value=None):
+                self.assertIsNone(runner.build_trace(cfg).file_sha256)
+
+    def named(self, root, *sets):
+        (cfg,) = loader.load(
+            RUNS[0].with_name("llama.yaml"),
+            ["engine.model=/w", "mode.grid=null", f"workload.trace_root={root}", *sets],
+            env={},
+        )
+        return cfg
+
+    def test_a_named_trace_is_held_to_its_pin_by_the_sha256_its_reader_took(self):
+        with tempfile.TemporaryDirectory() as root, helpers.trace_cache() as cache:
+            sidecar = helpers.publish_trace(root, "t", [{"prompt_len": 8, "output_length": 4}], fmt="jsonl")
+            cfg = self.named(root, "workload.trace=t", "workload.kind=live")
+            with mock.patch.object(runner, "sha256_file", side_effect=AssertionError("hashed a second time")):
+                trace = runner.build_trace(cfg)
+            self.assertEqual((trace.file_sha256, trace.named, trace.not_comparable), (sidecar["sha256"], "t", None))
+            # The cached copy is what a run reads: one that no longer hashes to the pin is fetched again first.
+            cached = cache / "qbench" / "traces" / sidecar["sha256"]
+            cached.write_text('{"prompt_len": 9, "output_length": 4}\n')
+            self.assertEqual(runner.build_trace(cfg).file_sha256, sidecar["sha256"])
+            self.assertEqual(cached.read_bytes(), Path(root, "traces", sidecar["file"]).read_bytes())
+            # And the reader's own digest still refuses bytes that change after the fetch, before launch.
+            changed = Path(root, "changed.jsonl")
+            changed.write_text('{"prompt_len": 9, "output_length": 4}\n')
+            with (
+                mock.patch.object(runner.traces.TraceSource, "fetch", return_value=changed),
+                self.assertRaisesRegex(ConfigError, f"is not {sidecar['sha256']}, the trace t pins"),
+            ):
+                runner.build_trace(cfg)
+
+    def test_a_named_trace_that_cannot_be_fetched_stops_the_matrix_before_any_point(self):
+        with tempfile.TemporaryDirectory() as root, helpers.trace_cache():
+            sidecar = helpers.publish_trace(root, "t", [{"prompt_len": 8, "output_length": 4}], fmt="jsonl")
+            Path(root, "traces", sidecar["file"]).unlink()
+            cfgs = loader.load(
+                RUNS[0].with_name("llama.yaml"),
+                [
+                    "engine.model=/w",
+                    "mode.grid=null",
+                    "workload.kind=live",
+                    "workload.trace=t",
+                    f"workload.trace_root={root}",
+                ],
+                env={},
+            )
+            with (
+                mock.patch.object(runner, "run_one") as run_one,
+                self.assertRaisesRegex(ConfigError, "no such trace file"),
+            ):
+                runner.run_configs(cfgs, results_dir=Path(root, "results"))
+        run_one.assert_not_called()
+
+    def test_preflight_checks_each_declared_size_for_two_names_sharing_cached_bytes(self):
+        with tempfile.TemporaryDirectory() as root, helpers.trace_cache():
+            rows = [{"prompt_len": 8, "output_length": 4}]
+            helpers.publish_trace(root, "good", rows, fmt="jsonl")
+            other = helpers.publish_trace(root, "other", rows, fmt="jsonl")
+            side = Path(root, "traces", ".qbench", other["file"] + ".json")
+            side.write_text(json.dumps({**other, "bytes": other["bytes"] + 1}))
+            cfgs = [self.named(root, "workload.kind=live", f"workload.trace={name}") for name in ("good", "other")]
+            with (
+                mock.patch.object(runner, "run_one") as run_one,
+                self.assertRaisesRegex(ConfigError, "sidecar declares"),
+            ):
+                runner.run_configs(cfgs, results_dir=Path(root, "results"))
+            run_one.assert_not_called()
+
+    def test_a_run_on_a_retired_trace_or_a_bare_file_is_marked_not_comparable(self):
+        with tempfile.TemporaryDirectory() as root, helpers.trace_cache():
+            old = helpers.publish_trace(
+                root, "t", [{"prompt_len": 8, "output_length": 4}], "jsonl", "retired/t.jsonl", "retired"
+            )
+            with self.assertRaisesRegex(ConfigError, "t has no live version, only retired ones: retired/t.jsonl"):
+                self.named(root, "workload.trace=t", "workload.kind=live")
+            pinned = runner.build_trace(self.named(root, f"workload.trace=t@{old['sha256'][:8]}", "workload.kind=live"))
+            self.assertEqual(pinned.not_comparable, f"trace t@{old['sha256'][:12]} is retired: {old['retired_reason']}")
+            bare = self.named(root, "workload.kind=live", f"workload.source={root}/traces/retired/t.jsonl")
+            bare = runner.build_trace(bare)
+            self.assertRegex(bare.not_comparable, "is a file, not a named trace")
+
+    def test_a_named_trajectory_replays_the_session_window_its_run_sets_before_the_sample(self):
+        def turn(output):
+            return {"messages": [{"role": "user", "content": "x"}], "prompt_tokens": 10, "osl_tokens": output}
+
+        # Sessions of 1, 3 and 5 recorded turns; the fourth turn of the five outputs 9 tokens.
+        rows = [
+            {"session_id": "one", "turns": [turn(4)]},
+            {"session_id": "three", "turns": [turn(4)] * 3},
+            {"session_id": "five", "turns": [turn(4)] * 3 + [turn(9), turn(4)]},
+        ]
+        with tempfile.TemporaryDirectory() as root, helpers.trace_cache():
+            helpers.publish_trace(root, "agents", rows)
+            helpers.publish_trace(root, "t", [{"prompt_len": 8, "output_length": 4}], fmt="jsonl")
+            agents = ["workload.trace=agents", "workload.kind=sessions", "mode.concurrency=1"]
+
+            def lengths(*window):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    trace = runner.build_trace(self.named(root, *agents, *window))
+                return sorted(len(s) for s in trace.sessions())
+
+            self.assertEqual(lengths(), [1, 3, 5])
+            # Two sessions reach 2 turns once the five is cut before its 9-token output, so a sample of two fits.
+            window = [
+                "workload.min_turns=2",
+                "workload.max_turns=4",
+                "workload.stratified=true",
+                "workload.num_sessions=2",
+            ]
+            self.assertEqual(lengths(*window, "workload.osl_tokens=8"), [3, 3])
+            # 4 output tokens, 10 prompt tokens and the 256-token margin fit a 270-token context; 9 do not.
+            self.assertEqual(lengths(*window, "workload.isl_tokens=270"), [3, 3])
+            self.assertEqual(lengths("workload.min_turns=3", "workload.max_turns=3"), [3, 3])
+            with self.assertRaisesRegex(
+                ConfigError, "workload.min_turns choose the sessions of a named trajectory trace"
+            ):
+                self.named(root, "workload.trace=t", "workload.kind=live", "workload.min_turns=2")
+            with self.assertRaisesRegex(ConfigError, "workload.max_turns=2 is below workload.min_turns=3"):
+                self.named(root, *agents, "workload.min_turns=3", "workload.max_turns=2")
+
+    def test_a_run_that_fails_before_its_server_binds_still_records_its_gpu(self):
+        (cfg,) = loader.load(RUNS[0].with_name("llama.yaml"), ["engine.model=/w", "mode.grid=null"], env={})
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(runner.launcher, "accelerator", return_value=("NVIDIA H200", 143771 * 2**20)),
+            mock.patch.object(runner, "serve_one", side_effect=RuntimeError("launch failed before bind")),
+        ):
+            with self.assertRaises(RuntimeError):
+                runner.run_one(cfg, Path(td) / "r")
+            doc = json.loads(Path(td, "r", "run.json").read_text())
+        self.assertEqual((doc["provenance"]["gpu"], doc["run_status"]["status"]), ("NVIDIA H200", "failed"))
+
+    def test_the_xval_yaml_replays_the_window_of_its_27_nov_run(self):
+        # Sessions of 20 steps or more, each to its 39th, under the old profile's caps: on the archived 74-session
+        # bytes that is 34 sessions, 980 turns and 2,373,453 output tokens, where the whole trace is 74, 1,563 and
+        # 4,146,255.
+        with tempfile.TemporaryDirectory() as root:
+            helpers.publish_trace(root, "terminalbench89", helpers.agent_sessions())
+            (cfg,) = loader.load(
+                RUNS[0].with_name("xval-llama-terminalbench.yaml"), [], env={"QBENCH_TRACE_ROOT": root}
+            )
+        window = tuple(getattr(cfg.workload, k) for k in ("min_turns", "max_turns", "isl_tokens", "osl_tokens"))
+        self.assertEqual(window, (20, 39, 131072, 49152))
+
+
 class ServerChecks(unittest.TestCase):
     """What a launched server shows before and after the measured pass: a failure line in its log stops the run
     before it measures, one written during the pass fails the finished run, and an nsys server that keeps its GPUs
@@ -1239,7 +1420,7 @@ class ServerChecks(unittest.TestCase):
             mock.patch.object(runner.launcher, "start", side_effect=launched),
             mock.patch.object(launcher.Handle, "stop", autospec=True, side_effect=stop) as stopped,
             mock.patch.object(runner.observe, "observe_server", return_value=observed or {}),
-            mock.patch.object(runner, "build_trace", return_value=mock.MagicMock(file_sha256=None)),
+            mock.patch.object(runner, "build_trace", side_effect=hashed_trace),
             mock.patch.object(runner.serve, "run", side_effect=measure) as measured_pass,
             contextlib.redirect_stdout(io.StringIO()),
         ):

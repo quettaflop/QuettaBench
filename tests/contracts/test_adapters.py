@@ -19,6 +19,7 @@ from quettabench.engines.drivers import HttpDriver, InProcessDriver
 from quettabench.profiling import engine_side
 from quettabench.workloads.base import Request
 from quettabench.workloads.grid import GridTrace
+from tests.contracts import helpers
 from tests.golden._harness import ENV_OVERRIDE, FIXTURES, REPO
 
 
@@ -183,7 +184,9 @@ class ServerArgv(unittest.TestCase):
 
     def test_a_capture_window_launches_the_server_under_an_idle_nsys_session(self):
         sets = ["engine.instrumentation=nsys", "engine.nsys_start_s=1800", "run_name=r1"]
-        spec = engine_spec_for("xval-llama-terminalbench", sets=sets)
+        with tempfile.TemporaryDirectory() as root:
+            helpers.publish_trace(root, "terminalbench89", helpers.agent_sessions())
+            spec = engine_spec_for("xval-llama-terminalbench", sets=[*sets, f"workload.trace_root={root}"])
         session = base.nsys_session(Path("results/r1/nsys").resolve())
         self.assertEqual(
             list(spec.server_argv[:6]),

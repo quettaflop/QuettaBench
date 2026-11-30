@@ -41,8 +41,7 @@ def parser():
     run.add_argument(
         "--allow-unverified",
         action="store_true",
-        help="run a model whose yaml says verified: false, or a trace whose sha256 is not its manifest's "
-        "(the run is marked not comparable)",
+        help="run a model whose yaml says verified: false",
     )
     run.add_argument(
         "--overwrite", action="store_true", help="empty a results/<run>/ that already holds a run before running"

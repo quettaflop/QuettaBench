@@ -29,6 +29,7 @@ from quettabench.metrics.results import (
 )
 from quettabench.modes import serve
 from quettabench.probes import base as probes_base
+from quettabench.workloads import traces
 from quettabench.workloads.base import sha256_file
 from quettabench.workloads.grid import GridTrace
 from quettabench.workloads.live import (
@@ -39,6 +40,7 @@ from quettabench.workloads.live import (
     RealTrace,
     ShareGPTTrace,
     SmokeTrace,
+    WorkloadProfile,
     get_profile,
 )
 from quettabench.workloads.sessions import (
@@ -121,45 +123,61 @@ def session_trace(profile, num_sessions, seed, **trace_kw):
     raise ValueError(f"Profile '{profile.name}' does not use a multi-turn dataset")
 
 
-def manifest_check(path, allow_unverified=False) -> dict:
-    """The replayed file's sha256 against the MANIFEST.json beside it (data/MANIFEST.json). A mismatch is refused
-    unless allow_unverified, which marks the run not comparable; a file no manifest lists runs, but is not comparable
-    either, since nothing pins what it held."""
-    file = Path(path)
-    manifest = file.parent / "MANIFEST.json"
-    entry = json.loads(manifest.read_text()).get("files", {}).get(file.name) if manifest.is_file() else None
-    if not entry or "sha256" not in entry:
-        return {"file": str(file), "manifest": str(manifest), "listed": False, "comparable": False}
-    if not file.is_file():
-        # The trace's own loader says what is wrong with a missing file.
-        return {"file": str(file), "manifest": str(manifest), "listed": True}
-    actual = sha256_file(file)
-    out = {"file": str(file), "manifest": str(manifest), "listed": True, "sha256": actual, "expected": entry["sha256"]}
-    out["comparable"] = actual == entry["sha256"]
-    if not out["comparable"] and not allow_unverified:
-        raise ConfigError(
-            f"{file}: sha256 {actual[:12]} is not {manifest}'s {entry['sha256'][:12]}; rebuild it (just fetch), "
-            "or pass --allow-unverified to run it as not comparable"
-        )
-    return out
-
-
-def build_trace(cfg, tokenizer=None, allow_unverified=False):
-    """A profile's file is checked against its manifest first (manifest_check); the result rides on the trace."""
+def trace_file(cfg) -> str | None:
+    """The file a Config's requests come from; None when there is none (a grid of synthetic prompts, a profile
+    without a file)."""
     w = cfg.workload
     if cfg.mode.grid is not None:
-        return GridTrace.from_config(cfg, tokenizer=tokenizer)
-    if w.source not in PROFILES:
-        checked = manifest_check(w.source, allow_unverified)
-        real = RealTrace.from_jsonl(w.source, seed=w.seed)
-        real.manifest = checked
-        return real
-    profile = get_profile(w.source)
-    if profile.refused:
-        raise ConfigError(f"workload profile {w.source} cannot run: {profile.refused}")
-    manifest = manifest_check(profile.file_path, allow_unverified) if profile.file_path else None
-    trace = profile_trace(cfg, profile)
-    trace.manifest = manifest
+        return w.source if w.prompt_mode in ("trace", "corpus") else None
+    return get_profile(w.source).file_path if w.source in PROFILES else w.source
+
+
+def build_trace(cfg, tokenizer=None):
+    """A named trace (cfg.trace, the sidecar the loader resolved) is read from its copy in the trace cache and must
+    hash to the sha256 its sidecar pins; a file given as workload.source has no sidecar, so a run on it is not
+    comparable."""
+    w = cfg.workload
+    if cfg.mode.grid is not None:
+        grid = GridTrace.from_config(cfg, tokenizer=tokenizer)
+        # The file trace_file names, as keep_point hashes it.
+        path = trace_file(cfg)
+        grid.file_sha256 = sha256_file(path) if path and os.path.isfile(path) else None
+        return grid
+    if cfg.trace is not None:
+        sidecar = cfg.trace
+        path = str(traces.TraceSource.from_root(w.trace_root).fetch(sidecar))
+        if sidecar["format"] == traces.TRAJECTORY:
+            # The sessions the run's window chooses (workload.min_turns, max_turns, isl_tokens, osl_tokens), before
+            # the sample; unset, every recorded session in full.
+            profile = WorkloadProfile(
+                name=sidecar["name"],
+                isl_tokens=w.isl_tokens,
+                osl_tokens=w.osl_tokens,
+                dataset=TRAJECTORY_DATASETS[0],
+                file_path=path,
+                system_prompt="",
+                mode="multi-turn",
+                prefix_caching_required=sidecar["prefix_caching_required"],
+                min_turns=w.min_turns,
+                max_turns=w.max_turns,
+            )
+            trace = profile_trace(cfg, profile)
+        else:
+            trace = RealTrace.from_jsonl(path, seed=w.seed)
+        if trace.file_sha256 != sidecar["sha256"]:
+            raise ConfigError(
+                f"{path}: sha256 {trace.file_sha256} is not {sidecar['sha256']}, the trace {sidecar['name']} pins; "
+                "remove it so the next run fetches it again"
+            )
+        trace.named, trace.not_comparable = sidecar["name"], traces.not_comparable(sidecar)
+    elif w.source in PROFILES:
+        profile = get_profile(w.source)
+        if profile.refused:
+            raise ConfigError(f"workload profile {w.source} cannot run: {profile.refused}")
+        trace = profile_trace(cfg, profile)
+    else:
+        trace = RealTrace.from_jsonl(w.source, seed=w.seed)
+        trace.not_comparable = f"{w.source} is a file, not a named trace, so no sidecar pins what it held"
     return trace
 
 
@@ -381,7 +399,7 @@ def refuse_mixed_in_process(cfgs):
         )
 
 
-def run_one(cfg, out, exported=None, server=None, keep=False, allow_unverified=False):
+def run_one(cfg, out, exported=None, server=None, keep=False):
     """exported collects env names in-process points put into this process; server is a shared Handle."""
     exported = set() if exported is None else exported
     if cfg.mode.mode == "probe":
@@ -390,7 +408,7 @@ def run_one(cfg, out, exported=None, server=None, keep=False, allow_unverified=F
     writer = RunWriter(out, cfg)
     writer.provenance["gpu"] = launcher.accelerator(cfg.hardware.backend)[0]
     try:
-        return serve_one(cfg, out, exported, writer, server, keep, allow_unverified)
+        return serve_one(cfg, out, exported, writer, server, keep)
     except BaseException as e:
         writer.fail(e)
         raise
@@ -443,7 +461,7 @@ def end_window(window, writer, out):
         stamp_provenance(out / "run.json", nsys_window=record)
 
 
-def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverified=False):
+def serve_one(cfg, out, exported, writer, server=None, keep=False):
     """keep leaves the server up and returns its Handle; the caller stops it."""
     adapter = base.get(cfg.engine.name)
     shared = isinstance(server, launcher.Handle)
@@ -484,7 +502,7 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
             spec = pin_scored_weights(spec, weights, writer, cfg.hardware.hf_home)
         writer.provenance.update(weights_revision=weights, weights_revision_why=why)
     # Build the trace first so a bad workload fails before a long load.
-    trace = build_trace(cfg, allow_unverified=allow_unverified) if adapter.needs_server(cfg) else None
+    trace = build_trace(cfg) if adapter.needs_server(cfg) else None
     if shared:
         handle = server
         out.mkdir(parents=True, exist_ok=True)
@@ -529,10 +547,11 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
         driver = adapter.driver(spec, handle, trace)
         writer.bind(handle, driver)
         if trace is None:
-            trace = build_trace(cfg, getattr(driver, "tokenizer", None), allow_unverified)
+            trace = build_trace(cfg, getattr(driver, "tokenizer", None))
         if window is not None:
             writer.provenance["nsys_window"] = window.record
             window.begin()
+        writer.provenance["trace_sha256"] = trace.file_sha256
         serve.run(trace, driver, cfg.mode, writer, cfg.workload)
         if isinstance(handle, launcher.Handle) and (late := new_log_failures(handle)):
             reason = f"ABORT: the server log shows a failure after start-up: {late[0]}"
@@ -632,7 +651,7 @@ def main(
     """The first failed point's exit code; run_configs prints each failed point as it fails. allow_unverified lets the
     loader take a model whose yaml says verified: false."""
     sets = [*overrides, *(["allow_unverified=true"] if allow_unverified else [])]
-    failed = run_configs(loader.load(run_yaml, sets), dry, results_dir, allow_unverified, overwrite, reuse_server)
+    failed = run_configs(loader.load(run_yaml, sets), dry, results_dir, overwrite, reuse_server)
     return failed[0].code if failed else 0
 
 
@@ -643,12 +662,22 @@ def prepare_runs(cfgs, results_dir="results", overwrite=False):
         if cfg.mode.mode == "probe":
             check_probe(cfg)
     refuse_mixed_in_process(cfgs)
+    # Each named trace into the trace cache once, so one that is missing or does not hash to its pin stops the matrix
+    # before any point starts.
+    fetched = set()
+    for cfg in cfgs:
+        if cfg.trace is None:
+            continue
+        pin = (cfg.workload.trace_root, cfg.trace["sha256"], cfg.trace["bytes"])
+        if pin not in fetched:
+            traces.TraceSource.from_root(cfg.workload.trace_root).fetch(cfg.trace)
+            fetched.add(pin)
     refuse_held_pins(cfgs)
     for cfg in cfgs:
         clear_run_dir(Path(results_dir) / cfg.run_name, overwrite, results_dir)
 
 
-def run_configs(cfgs, dry=False, results_dir="results", allow_unverified=False, overwrite=False, reuse_server=False):
+def run_configs(cfgs, dry=False, results_dir="results", overwrite=False, reuse_server=False):
     """Run loaded Configs in order, each into results/<run_name>/, and return the points that failed; xval hands its
     engines' Configs here. A point that fails is recorded in its run.json, printed as a FAILED line at once and the
     next one runs; Ctrl-C, SIGTERM and SIGHUP stop them all."""
@@ -672,7 +701,6 @@ def run_configs(cfgs, dry=False, results_dir="results", allow_unverified=False, 
                         cfg,
                         Path(results_dir) / cfg.run_name,
                         exported,
-                        allow_unverified=allow_unverified,
                         server=shared,
                         keep=len(group) > 1 and shared is None,
                     )

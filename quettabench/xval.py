@@ -11,6 +11,7 @@ from quettabench.config import env_map, loader
 from quettabench.config.schema import ConfigError
 from quettabench.engines import base as adapters, launcher
 from quettabench.engines.base import UnsupportedField
+from quettabench.workloads import traces
 
 
 @dataclass(frozen=True)
@@ -126,16 +127,63 @@ class Point:
         return f"XVAL {self.name}\n" + serving.render(), doc, serving.complete
 
 
-def plan_points(run_yaml, engines, sets, allow_unverified) -> list[Point]:
-    """Load the yaml once per engine; the matrix is the same for each, so the n-th Config of every engine is the
-    same point."""
-    per_engine = [loader.load(run_yaml, sets.for_engine(e, run_yaml, allow_unverified)) for e in engines]
+def stored_traces(results_dir):
+    """--report-only's trace resolver: the sidecar a run's run.json in results_dir records, checked as a trace root's
+    is, so a report reads no trace root and stands on the version each run replayed. A missing run is reported by
+    the point; an existing run must identify the requested trace."""
+
+    def resolve(root, spec, run_name):
+        try:
+            doc = json.loads((Path(results_dir) / run_name / "run.json").read_text())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            raise ConfigError(f"{run_name}: cannot read its run.json to verify {spec}: {e}") from None
+        config = doc.get("config") if isinstance(doc, dict) else None
+        if not isinstance(config, dict) or config.get("trace") is None:
+            raise ConfigError(f"{run_name}: run.json has no trace sidecar to verify {spec}")
+        sidecar = config["trace"]
+        file = sidecar.get("file") if isinstance(sidecar, dict) else ""
+        sidecar = traces.check_sidecar(sidecar, traces.sidecar_key(file))
+        name, sha = traces.parse_spec(spec)
+        if sidecar["name"] != name or not sidecar["sha256"].startswith(sha or ""):
+            raise ConfigError(f"{run_name} replayed {sidecar['name']}@{sidecar['sha256']}, not {spec}")
+        pin = f"{sidecar['name']}@{sidecar['sha256']}"
+        workload = config.get("workload", {})
+        if not isinstance(workload, dict):
+            raise ConfigError(f"{run_name}: config.workload must be an object")
+        provenance = doc.get("provenance", {})
+        if not isinstance(provenance, dict):
+            raise ConfigError(f"{run_name}: provenance must be an object")
+        recorded = workload.get("trace")
+        measured = provenance.get("trace_sha256")
+        if recorded is not None and recorded != pin:
+            raise ConfigError(f"{run_name}: workload.trace {recorded!r} disagrees with its recorded sidecar {pin}")
+        if measured is not None and measured != sidecar["sha256"]:
+            raise ConfigError(
+                f"{run_name}: provenance.trace_sha256 {measured!r} disagrees with its recorded sidecar {pin}"
+            )
+        return sidecar
+
+    return resolve
+
+
+def plan_points(run_yaml, engines, sets, allow_unverified, recorded_in=None) -> list[Point]:
+    """Load the yaml once per engine, each named trace resolved once for all of them; the matrix is the same for each,
+    so the n-th Config of every engine is the same point. With recorded_in (--report-only) each run's trace is the one
+    its run.json there records, and only the points whose runs are all there are held to one setup: the report names
+    the runs that are missing."""
+    resolve = loader.catalog() if recorded_in is None else stored_traces(recorded_in)
+    per_engine = [
+        loader.load(run_yaml, sets.for_engine(e, run_yaml, allow_unverified), resolve=resolve) for e in engines
+    ]
     if len({len(cfgs) for cfgs in per_engine}) != 1:
         raise ConfigError(f"xval: the engines expand {run_yaml} into different matrices; set matrix axes for all")
     first = f"{sets.base_name(run_yaml)}-{engines[0]}"
     points = [Point(sets.base_name(run_yaml) + cfgs[0].run_name[len(first) :], cfgs) for cfgs in zip(*per_engine)]
     for point in points:
-        point.check_setup()
+        if recorded_in is None or all((d / "run.json").is_file() for d in point.dirs(recorded_in)):
+            point.check_setup()
     return points
 
 
@@ -185,9 +233,11 @@ def main(argv=None):
     engines = engine_list(args.engines, ap)
     try:
         sets = EngineSets.parse(args.overrides, engines)
-        points = plan_points(args.run_yaml, engines, sets, args.allow_unverified)
-        for point in points:
-            point.preflight(args.results_dir)
+        recorded_in = args.results_dir if args.report_only else None
+        points = plan_points(args.run_yaml, engines, sets, args.allow_unverified, recorded_in)
+        if not args.report_only:
+            for point in points:
+                point.preflight(args.results_dir)
         configs = [cfg for point in points for cfg in point.configs]
         if args.dry_run:
             runner.run_configs(configs, dry=True, results_dir=args.results_dir)
@@ -196,9 +246,7 @@ def main(argv=None):
         failed = (
             []
             if args.report_only
-            else runner.run_configs(
-                configs, results_dir=args.results_dir, allow_unverified=args.allow_unverified, overwrite=args.overwrite
-            )
+            else runner.run_configs(configs, results_dir=args.results_dir, overwrite=args.overwrite)
         )
     except (ConfigError, UnsupportedField) as e:
         sys.exit(str(e))

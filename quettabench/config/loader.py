@@ -27,7 +27,7 @@ from quettabench.config.schema import (
     dict_field,
     parse_serving_style,
 )
-from quettabench.workloads import arrival, live
+from quettabench.workloads import arrival, live, traces
 
 MODEL_KEYS = {
     "name": "engine.model_name",
@@ -62,10 +62,15 @@ UNSET_OK = (
     "engine.prefill_chunk_tokens",
     "engine.graph_max_batch",
     "engine.nsys_start_s",
+    "workload.max_turns",
+    "workload.isl_tokens",
+    "workload.osl_tokens",
 )
 # At most 200 chars (clear_run_dir's sibling name must fit in 255), no trailing '.'.
 RUN_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9_-])?")
 RESERVED_RUN_NAMES = ("probes", "compare", "baselines")
+# A named trajectory trace's session window (schema.WorkloadCfg): which sessions replay, and how far.
+SESSION_WINDOW = ("workload.min_turns", "workload.max_turns", "workload.isl_tokens", "workload.osl_tokens")
 # Inclusive (low, high) bounds, None for none; a third value True excludes the low bound itself.
 RANGES = {
     "mode.concurrency": (1, None),
@@ -83,6 +88,10 @@ RANGES = {
     "mode.min_success_rate": (0.0, 1.0),
     "workload.tool_wait_ms": (0.0, None),
     "workload.human_wait_ms": (0.0, None),
+    "workload.min_turns": (1, None),
+    "workload.max_turns": (1, None),
+    "workload.isl_tokens": (1, None),
+    "workload.osl_tokens": (1, None),
     # 0 would end every run at its first request.
     "mode.stall_abort_s": (0, None, True),
 }
@@ -261,34 +270,92 @@ def _force(values, origins, path, value, by, where):
     origins[path] = by
 
 
-def _profile_prefix_caching(values, origins, where):
-    source = values["workload.source"]
-    if values["mode.grid"] is not None or source not in live.PROFILES:
+def _require(values, origins, path, value, what, by, where):
+    """Set what the replayed workload needs of the run; a contrary value the yaml, env or --set asked for is refused."""
+    if values[path] == value:
         return
-    if values["engine.prefix_caching"] or not live.get_profile(source).prefix_caching_required:
-        return
-    if origins.get("engine.prefix_caching", "default") not in NOT_ASKED:
-        raise ConfigError(
-            f"{where}: engine.prefix_caching=False contradicts workload profile {source}, which requires prefix caching"
-        )
-    values["engine.prefix_caching"] = True
-    origins["engine.prefix_caching"] = "profile"
+    if origins.get(path, "default") not in NOT_ASKED:
+        raise ConfigError(f"{where}: {path}={values[path]} contradicts {what}")
+    values[path], origins[path] = value, by
 
 
-def _profile_exact_output_length(values, origins, where):
-    """A trace with recorded output lengths replays them exactly: a turn that stops short fails, it is not faster."""
+def _replay_needs(values, origins, sidecar, where):
+    """What the named trace or workload profile a point replays needs: prefix caching, and the exact output lengths of
+    turns that carry recorded ones (a turn that stops short fails, it is not faster); a named trace also sets the
+    workload kind its format replays as. The session window (SESSION_WINDOW) chooses a trajectory trace's sessions,
+    and is refused on a point that replays anything else; a trace a report-only load leaves unresolved is not held to
+    it."""
     source = values["workload.source"]
-    if values["mode.grid"] is not None or source not in live.PROFILES or not live.get_profile(source).recorded_lengths:
-        return
-    if values["mode.exact_output_length"]:
-        return
-    if origins.get("mode.exact_output_length", "default") not in NOT_ASKED:
+    defaults = default_values()
+    window = {p: values.get(p, defaults[p]) for p in SESSION_WINDOW}
+    asked = [p for p in SESSION_WINDOW if window[p] != defaults[p]]
+    trajectory = sidecar["format"] == traces.TRAJECTORY if sidecar is not None else bool(values.get("workload.trace"))
+    if asked and not trajectory:
         raise ConfigError(
-            f"{where}: mode.exact_output_length=False contradicts workload profile {source}, "
-            "whose turns carry recorded output lengths"
+            f"{where}: {', '.join(asked)} choose the sessions of a named trajectory trace; this point replays "
+            f"{values.get('workload.trace') or source or 'no trace'}"
         )
-    values["mode.exact_output_length"] = True
-    origins["mode.exact_output_length"] = "profile"
+    low, high = window["workload.min_turns"], window["workload.max_turns"]
+    if high is not None and high < low:
+        raise ConfigError(
+            f"{where}: workload.max_turns={high} is below workload.min_turns={low}, so no session would replay"
+        )
+    if sidecar is not None:
+        label, by = f"trace {sidecar['name']}", "trace"
+        caching, recorded = sidecar["prefix_caching_required"], sidecar["format"] == traces.TRAJECTORY
+        kind = "sessions" if recorded else "live"
+        _require(values, origins, "workload.kind", kind, f"{label}, a {sidecar['format']} trace", by, where)
+    elif values["mode.grid"] is None and source in live.PROFILES:
+        label, by = f"workload profile {source}", "profile"
+        profile = live.get_profile(source)
+        caching, recorded = profile.prefix_caching_required, profile.recorded_lengths
+    else:
+        return
+    if caching:
+        _require(values, origins, "engine.prefix_caching", True, f"{label}, which requires prefix caching", by, where)
+    if recorded:
+        what = f"{label}, whose turns carry recorded output lengths"
+        _require(values, origins, "mode.exact_output_length", True, what, by, where)
+
+
+def catalog():
+    """A named-trace resolver that reads each (trace root, spec) from the root once, so every load given one replays
+    one version of each trace: a matrix's points, and xval's engines."""
+    resolved: dict = {}
+
+    def resolve(root, spec, run_name):
+        if not root:
+            raise ConfigError(
+                f"workload.trace={spec} needs workload.trace_root (env QBENCH_TRACE_ROOT): "
+                "s3://<bucket>[/<prefix>] or a local folder holding traces/"
+            )
+        if (root, spec) not in resolved:
+            resolved[root, spec] = traces.TraceSource.from_root(root).resolve(spec)
+        return resolved[root, spec]
+
+    return resolve
+
+
+def _named_trace(values, origins, resolve, where):
+    """The sidecar of the trace workload.trace names, as resolve(root, spec, run_name) gives it, with the trace pinned
+    to that version's full sha256; None when the point names no trace, or resolve leaves it unresolved."""
+    spec = values["workload.trace"]
+    if not spec:
+        return None
+    if values["workload.source"]:
+        raise ConfigError(f"{where}: workload.trace and workload.source both name what to replay; set one")
+    if values["mode.grid"] is not None:
+        raise ConfigError(f"{where}: a grid takes its prompts from workload.source, not a named trace")
+    try:
+        sidecar = resolve(values["workload.trace_root"], spec, values["run_name"])
+    except ConfigError as e:
+        raise ConfigError(f"{where}: {e}") from None
+    if sidecar is None:
+        return None
+    pin = f"{sidecar['name']}@{sidecar['sha256']}"
+    if spec != pin:
+        values["workload.trace"], origins["workload.trace"] = pin, "trace root"
+    return sidecar
 
 
 def _one_of(allowed):
@@ -296,7 +363,7 @@ def _one_of(allowed):
     return ", ".join(words[:-1]) + " or " + words[-1]
 
 
-def _validate(values, origins, allow_unverified, where):
+def _validate(values, origins, allow_unverified, sidecar, where):
     # yaml reads `visible_devices: 0` as int 0, which would read as unset.
     if values["hardware.visible_devices"] is not None:
         values["hardware.visible_devices"] = str(values["hardware.visible_devices"])
@@ -366,8 +433,7 @@ def _validate(values, origins, allow_unverified, where):
         _force(values, origins, "engine.prefix_caching", False, by, where)
     elif profile in ("single-turn", "multi-turn"):
         _force(values, origins, "engine.prefix_caching", True, by, where)
-    _profile_prefix_caching(values, origins, where)
-    _profile_exact_output_length(values, origins, where)
+    _replay_needs(values, origins, sidecar, where)
     if values["mode.grid"] is not None:
         for path, value in GRID_ENGINE.items():
             if values[path] is None and origins.get(path, "default") != "default":
@@ -396,8 +462,8 @@ def _validate(values, origins, allow_unverified, where):
             else "the grid's cells"
         )
         raise ConfigError(
-            f"{where}: workload.num_requests only sizes a single-turn profile; {source!r} sets its own count, "
-            f"so use {use}"
+            f"{where}: workload.num_requests only sizes a single-turn profile; {values['workload.trace'] or source!r} "
+            f"sets its own count, so use {use}"
         )
     arrival = arrival_kind(values["workload.arrival"], values["workload.num_requests"] if drawn else 0)
     if values["mode.load"] == "open" and arrival not in RATE_ARRIVALS + ("trace",):
@@ -488,7 +554,7 @@ def _grid(values, grids, step_points, where):
     return GridCfg(cells=cells, step_points=tuple(step_points), cells_over_maxlen=over)
 
 
-def _build(values, origins, grid):
+def _build(values, origins, grid, sidecar):
     parts: dict[str, dict] = {s: {} for s in SECTIONS}
     for path, value in values.items():
         section, _, name = path.partition(".")
@@ -500,6 +566,7 @@ def _build(values, origins, grid):
     return Config(
         **{s: cls(**parts[s]) for s, cls in SECTIONS.items()},
         grid=grid,
+        trace=sidecar,
         run_name=values["run_name"],
         provenance=values["provenance"],
         compare=values["compare"],
@@ -507,7 +574,7 @@ def _build(values, origins, grid):
     )
 
 
-def _resolve(upper, configs, grids, step_points, detect, allow_unverified, where):
+def _resolve(upper, configs, grids, step_points, detect, allow_unverified, resolve, where):
     values = default_values()
     origins: dict[str, str] = {}
 
@@ -526,8 +593,9 @@ def _resolve(upper, configs, grids, step_points, detect, allow_unverified, where
     for origin, layer in [("hardware", _hardware_layer(configs, profile))] + upper:
         _apply(values, origins, layer, origin)
     values["hardware.backend"], values["hardware.link_profile"] = backend, profile
-    _validate(values, origins, allow_unverified, where)
-    cfg = _build(values, origins, _grid(values, grids, step_points, where))
+    sidecar = _named_trace(values, origins, resolve, where)
+    _validate(values, origins, allow_unverified, sidecar, where)
+    cfg = _build(values, origins, _grid(values, grids, step_points, where), sidecar)
     pinned, need = cfg.hardware.visible_devices, device_count(cfg.engine)
     # An attached server already holds its GPUs; every other point launches on the pinned ones.
     if pinned and (cfg.mode.mode == "probe" or cfg.hardware.launcher != "attach") and len(pinned.split(",")) < need:
@@ -546,8 +614,9 @@ def check_run_name(name, where):
         raise ConfigError(f"{where}: run_name {name!r} is reserved; results/{name}/ belongs to another writer")
 
 
-def load(run_yaml, overrides=(), env=None):
-    """env=None reads os.environ; the configs/ root is the run yaml's grandparent."""
+def load(run_yaml, overrides=(), env=None, resolve=None):
+    """env=None reads os.environ; the configs/ root is the run yaml's grandparent. resolve finds each named trace's
+    sidecar: a catalog() of this load's own unless the caller shares one."""
     run_path = Path(run_yaml)
     configs = run_path.resolve().parents[1]
     raw = _read_yaml(run_path)
@@ -580,7 +649,8 @@ def load(run_yaml, overrides=(), env=None):
     for path in cli:
         _check_path(path, "--set")
     grids, step_points = _read_grids(configs)
-
+    # Each named trace resolves once for the whole matrix, so its points replay one version even if the root changes.
+    resolve = resolve or catalog()
     out = []
     for combo in itertools.product(*axes):
         point = {p: v for part in combo for p, v in part.items()}
@@ -594,7 +664,8 @@ def load(run_yaml, overrides=(), env=None):
         name = named_by["run_name"]
         check_run_name(name, f"{run_path} [{name}]")
         upper = [("model", model), ("run", run_layer), ("env", from_env), ("cli", cli_layer)]
-        out.append(_resolve(upper, configs, grids, step_points, detect, allow_unverified, f"{run_path} [{name}]"))
+        where = f"{run_path} [{name}]"
+        out.append(_resolve(upper, configs, grids, step_points, detect, allow_unverified, resolve, where))
     names = [cfg.run_name for cfg in out]
     shared = sorted({n for n in names if names.count(n) > 1})
     if shared:

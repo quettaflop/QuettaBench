@@ -349,27 +349,22 @@ class SmokeTrace(DrawnTrace):
 WORKLOADS = Path(__file__).resolve().parents[2] / "configs" / "workloads.yaml"
 
 
-# Agent traces whose turns carry the output length the engine recorded.
-TRAJECTORY_DATASETS = (
-    "swebench-multi-turn",
-    "terminalbench-multi-turn",
-    "deepresearch-multi-turn",
-    "agentx",
-)
+# Agent sessions whose turns carry the output length the engine recorded: a named trace of the trajectory format.
+TRAJECTORY_DATASETS = ("trajectory",)
 
 
 @dataclass
 class WorkloadProfile:
     name: str
-    isl_tokens: int
-    osl_tokens: int
+    isl_tokens: int | None  # None: no context window cuts a session
+    osl_tokens: int | None  # None: no output cap cuts one
     dataset: str
     file_path: str = ""
     system_prompt: str = "You are a helpful assistant."
     mode: str = "single-turn"
     prefix_caching_required: bool = False  # server needs --enable-prefix-caching
     min_turns: int = 1
-    max_turns: int = 1
+    max_turns: int | None = 1  # None: every turn
     num_sessions: int | None = None  # None: every eligible session; a number is the same sample at every point
     active: bool = True  # False: runnable but hidden from default listings
     # Why the profile cannot run, until its file carries what is missing; empty when it can.

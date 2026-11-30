@@ -1,5 +1,6 @@
 """Traces, arrivals, grid prompts, pacing, profiles and pinned content hashes."""
 
+import builtins
 import contextlib
 import dataclasses
 import gc
@@ -21,6 +22,7 @@ from unittest.mock import patch
 
 from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
+from quettabench.engines import launcher, vllm
 from quettabench.modes.serve import make_trace_request_id
 from quettabench.workloads import traces
 from quettabench.workloads.arrival import (
@@ -33,6 +35,7 @@ from quettabench.workloads.base import Request, request_digest, workload_hash
 from quettabench.workloads.grid import GridTrace, clone_ids, take
 from quettabench.workloads.live import (
     PROFILES,
+    TRAJECTORY_DATASETS,
     MooncakeTrace,
     PromptJsonlTrace,
     RealTrace,
@@ -54,8 +57,11 @@ from quettabench.workloads.sessions import (
     session_arrival_ms,
     turn_wait_metadata,
 )
+from quettabench.workloads.traces import TRAJECTORY
 from tests.contracts import helpers
 from tests.contracts.helpers import P4Case
+from tests.contracts.test_runner import scratch_configs
+from tests.contracts.test_serve import FakeDriver
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -226,35 +232,8 @@ class SingleTurn(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "3 requests and 2 warmup from 4 rows would repeat prompts"):
             PromptJsonlTrace(path).draw(3, warmup=2)
 
-    def test_a_replayed_file_that_is_not_the_manifests_is_refused_unless_unverified(self):
-        cfg = profile_config("swebench-qwen-multiturn-medium", "sessions")
-        with fixture_cwd():
-            data = Path("data")
-            actual = hashlib.sha256((data / "swebench_native_trajectories.jsonl").read_bytes()).hexdigest()
-            files = {"swebench_native_trajectories.jsonl": {"sha256": "0" * 64}}
-            (data / "MANIFEST.json").write_text(json.dumps({"files": files}))
-            with self.assertRaisesRegex(ConfigError, f"sha256 {actual[:12]} is not .*'s 000000000000"):
-                runner.build_trace(cfg)
-            loose = runner.build_trace(cfg, allow_unverified=True).manifest
-            files["swebench_native_trajectories.jsonl"]["sha256"] = actual
-            (data / "MANIFEST.json").write_text(json.dumps({"files": files}))
-            listed = runner.build_trace(cfg).manifest
-            unlisted = runner.build_trace(profile_config("deepsearch-multiturn", "sessions")).manifest
-        self.assertEqual((loose["comparable"], loose["sha256"], loose["expected"]), (False, actual, "0" * 64))
-        self.assertEqual((listed["listed"], listed["comparable"]), (True, True))
-        # Unlisted runs, but nothing pins what the file held, so it compares with nothing.
-        self.assertEqual(
-            unlisted,
-            {
-                "file": "data/deepsearch_trajectories.jsonl",
-                "manifest": "data/MANIFEST.json",
-                "listed": False,
-                "comparable": False,
-            },
-        )
-
     def test_a_profile_with_estimated_output_lengths_is_refused(self):
-        for name in ("chat-singleturn", "coding-singleturn"):
+        for name in ("chat-singleturn",):
             cfg = profile_config(name, "live")
             with self.subTest(name), self.assertRaisesRegex(ConfigError, f"profile {name} cannot run: .*not recorded"):
                 runner.build_trace(cfg)
@@ -286,11 +265,16 @@ class SingleTurn(unittest.TestCase):
             self.dir / "m.jsonl",
             [{"timestamp": 1000, "input_length": 30, "output_length": 3, "hash_ids": [i]} for i in range(3)],
         )
+        # A Mooncake profile draws with laps; workloads.yaml holds none now, so the test brings its own.
+        profile = WorkloadProfile(
+            "mooncake", 131072, 4096, "mooncake-trace", str(path), "", prefix_caching_required=True
+        )
         for arrival, n, refused in (("trace", 4, True), ("trace", 3, False), ("steady", 4, False)):
-            cfg = config("mooncake-trace")
+            cfg = config("mooncake")
             cfg = dataclasses.replace(cfg, workload=dataclasses.replace(cfg.workload, arrival=arrival, num_requests=n))
             with (
                 self.subTest(arrival=arrival, n=n),
+                mock.patch.dict(PROFILES, {"mooncake": profile}),
                 mock.patch.object(runner, "single_turn_trace", return_value=MooncakeTrace(path)),
             ):
                 if refused:
@@ -305,19 +289,16 @@ class SingleTurn(unittest.TestCase):
         self.assertEqual(chat.to_dict(), plain.to_dict())
         self.assertEqual(workload_hash([chat]), workload_hash([plain]))
 
-    def test_a_single_turn_file_records_its_sha256_and_meets_its_manifest(self):
+    def test_a_single_turn_file_records_its_sha256_and_runs_as_not_comparable(self):
         path = write_rows(self.dir / "t.jsonl", [{"prompt_len": 4, "output_length": 2} for _ in range(3)])
         actual = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         self.assertEqual(RealTrace.from_jsonl(path).source_meta()["file_sha256"], actual)
-        (self.dir / "MANIFEST.json").write_text(json.dumps({"files": {"t.jsonl": {"sha256": "f" * 64}}}))
-        with self.assertRaisesRegex(ConfigError, "is not .*'s ffffffffffff"):
-            runner.build_trace(config(path))
-        loose = runner.build_trace(config(path), allow_unverified=True)
-        self.assertEqual((loose.manifest["comparable"], loose.file_sha256), (False, actual))
+        loose = runner.build_trace(config(path))
+        self.assertEqual(loose.file_sha256, actual)
+        self.assertEqual(loose.not_comparable, f"{path} is a file, not a named trace, so no sidecar pins what it held")
         with fixture_cwd():
-            drawn = runner.build_trace(config("mooncake-trace"))
-            mooncake = hashlib.sha256(Path(drawn.profile.file_path).read_bytes()).hexdigest()
-        self.assertEqual(drawn.source_meta()["file_sha256"], mooncake)
+            named = runner.build_trace(trace_config("mooncake"))
+        self.assertEqual((named.file_sha256, named.not_comparable), (trace_config("mooncake").trace["sha256"], None))
 
     def test_build_names_the_profile(self):
         trace = runner.build_trace(config("test"))
@@ -327,7 +308,7 @@ class SingleTurn(unittest.TestCase):
 
     def test_multi_turn_profile_is_refused_single_turn(self):
         with self.assertRaisesRegex(ValueError, "is multi-turn; run it with workload.kind=sessions"):
-            runner.build_trace(config("swebench-qwen-multiturn-medium"))
+            runner.build_trace(config("chat-multiturn-short"))
 
 
 class MultiTurn(unittest.TestCase):
@@ -675,7 +656,7 @@ class RealTraceWorkloadTests(unittest.TestCase):
                 name="fixture-real-trace",
                 isl_tokens=4096,
                 osl_tokens=50,
-                dataset="swebench-multi-turn",
+                dataset=TRAJECTORY_DATASETS[0],
                 file_path=str(path),
                 mode="multi-turn",
                 min_turns=1,
@@ -701,19 +682,7 @@ class ProfileRegistryTests(unittest.TestCase):
     def test_profiles_are_the_yaml_entries(self):
         self.assertEqual(
             sorted(PROFILES),
-            [
-                "chat-multiturn-short",
-                "chat-singleturn",
-                "coding-singleturn",
-                "deepresearch-multiturn",
-                "deepsearch-multiturn",
-                "mooncake-trace",
-                "swebench-qwen-multiturn-long",
-                "swebench-qwen-multiturn-medium",
-                "terminalbench-qwen-multiturn-long",
-                "terminalbench-qwen-multiturn-medium",
-                "test",
-            ],
+            ["chat-multiturn-short", "chat-singleturn", "test"],
         )
 
     def test_unknown_key_is_an_error(self):
@@ -750,33 +719,33 @@ class ProfileRegistryTests(unittest.TestCase):
         self.assertIn("pip install -e .", proc.stderr)
 
     def test_listings_hide_inactive_profiles(self):
-        self.assertEqual(active_profiles(), ["mooncake-trace"])
+        self.assertEqual(active_profiles(), [])
         with self.assertRaises(ValueError) as e:
             get_profile("nope")
         self.assertIn(str(active_profiles()), str(e.exception))
 
     def test_multiturn_profiles_remain_explicitly_runnable(self):
-        self.assertEqual(get_profile("swebench-qwen-multiturn-medium").dataset, "swebench-multi-turn")
+        self.assertEqual(get_profile("chat-multiturn-short").dataset, "sharegpt-multi-turn")
 
     def test_num_sessions_is_the_profile_or_the_override_never_the_concurrency(self):
-        profile = get_profile("swebench-qwen-multiturn-medium")
+        profile = get_profile("chat-multiturn-short")
         self.assertEqual(resolve_multi_turn_num_sessions(profile), (None, "all"))
         self.assertEqual(resolve_multi_turn_num_sessions(profile, 5), (5, "cli"))
         sized = dataclasses.replace(profile, num_sessions=8)
         self.assertEqual(resolve_multi_turn_num_sessions(sized), (8, "profile"))
 
     def test_run_metadata_names_the_file_by_its_digest(self):
-        cfg = profile_config("swebench-qwen-multiturn-medium", "sessions")
+        cfg = trace_config("swebench-native")
         with fixture_cwd():
             trace = runner.build_trace(cfg)
-            digest = hashlib.sha256(Path("data/swebench_native_trajectories.jsonl").read_bytes()).hexdigest()
-        self.assertEqual(trace.source_meta()["file_sha256"], digest)
+            digest = hashlib.sha256(Path(STORE, "traces/swebench_native_trajectories.jsonl").read_bytes()).hexdigest()
+        self.assertEqual((trace.source_meta()["file_sha256"], trace.named), (digest, "swebench-native"))
         self.assertFalse(trace.live_replies)
 
     def test_a_sample_is_the_same_at_every_concurrency(self):
         samples = {}
         for concurrency in (1, 2, 4):
-            cfg = profile_config("swebench-qwen-multiturn-medium", "sessions")
+            cfg = trace_config("swebench-native")
             cfg = dataclasses.replace(cfg, mode=dataclasses.replace(cfg.mode, concurrency=concurrency))
             with fixture_cwd():
                 trace = runner.build_trace(cfg)
@@ -785,21 +754,21 @@ class ProfileRegistryTests(unittest.TestCase):
         self.assertEqual(len(samples[1][0]), len(trace.sessions()))
 
     def test_a_short_file_is_refused_when_num_sessions_asks_for_more(self):
-        cfg = profile_config("swebench-qwen-multiturn-medium", "sessions")
+        cfg = trace_config("swebench-native")
         cfg = dataclasses.replace(cfg, workload=dataclasses.replace(cfg.workload, num_sessions=50))
         with fixture_cwd(), self.assertRaises(ValueError) as e:
             runner.build_trace(cfg)
         self.assertIn("eligible sessions, fewer than the 50 asked for", str(e.exception))
 
     def test_more_agents_than_sessions_is_refused(self):
-        cfg = profile_config("swebench-qwen-multiturn-medium", "sessions")
+        cfg = trace_config("swebench-native")
         cfg = dataclasses.replace(cfg, mode=dataclasses.replace(cfg.mode, concurrency=64))
         with fixture_cwd(), self.assertRaises(ValueError) as e:
             runner.build_trace(cfg)
         self.assertIn("sessions cannot keep 64 agents busy at once", str(e.exception))
 
     def test_workload_num_sessions_sets_the_session_count(self):
-        cfg = profile_config("swebench-qwen-multiturn-medium", "sessions")
+        cfg = trace_config("swebench-native")
         cfg = dataclasses.replace(cfg, workload=dataclasses.replace(cfg.workload, num_sessions=3))
         with fixture_cwd():
             trace = runner.build_trace(cfg)
@@ -813,15 +782,25 @@ WARMUP = 3
 # Pins (workload hash, trace digest); the trace digest may move without the requests sent changing.
 PINS = {
     "chat-multiturn-short": ("c51f134d3946f53d", "40b315fc6465cb47"),
-    "deepresearch-multiturn": ("3f95464ab226ff8f", "b42b5f4449e073e1"),
-    "mooncake-trace": ("a03be7b0ed268d81", "1b333bc510a3d736"),
-    "deepsearch-multiturn": ("e4224f2a4551c063", "839c68468820ad30"),
-    "swebench-qwen-multiturn-long": ("36475a9de1586a56", "8597a8a0a958c864"),
-    "swebench-qwen-multiturn-medium": ("152d31a287902055", "0dc0f204ba2642ce"),
-    "terminalbench-qwen-multiturn-long": ("304c01f98afc8c32", "5a59fe5d925983ae"),
-    "terminalbench-qwen-multiturn-medium": ("36d005dbd2cb0786", "2c01ecf05eb064e1"),
     "test": ("7ae706bdf8eeae1d", "846db887da5636ca"),
-    "cut": ("a7ffbc60a718ff0d", "b33a0f970b6da9ce"),
+    "deepresearch": ("f23ee97b7952cf81", "883efdca410c109a"),
+    "deepsearch": ("a592165bd9dd77a3", "1ee500ead4f186fd"),
+    "mooncake": ("1a90e88e3132e215", "7abc9a2cfa0b1a6d"),
+    "swebench-native": ("57e851f59acf3278", "747e3ca2cb778f8e"),
+    "terminalbench74": ("58302beee6a6ba5d", "02568da51d1b7d5a"),
+    "cut": ("474ea2018b5ec34e", "37daa3f864d7bef0"),
+}
+# The trace profiles of configs/workloads.yaml before named traces replaced them (30 Nov 2026): the named trace they
+# read, their window (isl, osl, min and max turns), their kind, and the workload hash they were pinned to.
+REMOVED_PROFILES = {
+    "deepresearch-multiturn": ("deepresearch", 131072, 65536, 1, 30, "sessions", "3f95464ab226ff8f"),
+    "deepsearch-multiturn": ("deepsearch", 131072, 65536, 1, 30, "sessions", "e4224f2a4551c063"),
+    "mooncake-trace": ("mooncake", 131072, 4096, 1, 1, "live", "a03be7b0ed268d81"),
+    "swebench-qwen-multiturn-long": ("swebench-native", 65536, 8192, 50, 80, "sessions", "36475a9de1586a56"),
+    "swebench-qwen-multiturn-medium": ("swebench-native", 65536, 8192, 30, 49, "sessions", "152d31a287902055"),
+    "terminalbench-qwen-multiturn-long": ("terminalbench74", 131072, 49152, 40, 100, "sessions", "304c01f98afc8c32"),
+    "terminalbench-qwen-multiturn-medium": ("terminalbench74", 131072, 49152, 20, 39, "sessions", "36d005dbd2cb0786"),
+    "cut": ("swebench-native", 65536, 8192, 30, 49, "sessions", "a7ffbc60a718ff0d"),
 }
 
 
@@ -874,29 +853,33 @@ def trajectory_rows(tag):
     return rows
 
 
-def write_fixtures(root):
-    files = {
-        "data/coding_agent_prompts.jsonl": [
-            {"system": f"sys{i}", "user": tagged_words(10 + i, f"u{i}."), "osl_tokens": 100 + i} for i in range(5)
-        ],
-        "data/mooncake/conversation_trace.jsonl": [
-            {
-                "timestamp": 10 * i,
-                "input_length": 700 + 300 * i,
-                "output_length": 5 + i,
-                "hash_ids": list(range(i % 3, i % 3 + 1 + i)),
-            }
-            for i in range(4)
-        ],
-        "data/swebench_native_trajectories.jsonl": trajectory_rows("swe"),
-        "data/terminalbench_qwen_trajectories.jsonl": trajectory_rows("tb"),
-        "data/deepresearch_trajectories.jsonl": trajectory_rows("dr"),
-        "data/deepsearch_trajectories.jsonl": trajectory_rows("ds"),
+# The fixture trace root, beside the fixture's configs and data.
+STORE = "store"
+
+
+def fixture_traces():
+    """The named traces write_fixtures publishes under STORE: name to (file, rows, format)."""
+    mooncake = [
+        {
+            "timestamp": 10 * i,
+            "input_length": 700 + 300 * i,
+            "output_length": 5 + i,
+            "hash_ids": list(range(i % 3, i % 3 + 1 + i)),
+        }
+        for i in range(4)
+    ]
+    return {
+        "swebench-native": ("swebench_native_trajectories.jsonl", trajectory_rows("swe"), TRAJECTORY),
+        "terminalbench74": ("terminalbench_qwen_trajectories.jsonl", trajectory_rows("tb"), TRAJECTORY),
+        "deepresearch": ("deepresearch_trajectories.jsonl", trajectory_rows("dr"), TRAJECTORY),
+        "deepsearch": ("deepsearch_trajectories.jsonl", trajectory_rows("ds"), TRAJECTORY),
+        "mooncake": ("conversation_trace.jsonl", mooncake, "jsonl"),
     }
-    for rel, rows in files.items():
-        path = Path(root) / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def write_fixtures(root):
+    for name, (file, rows, fmt) in fixture_traces().items():
+        helpers.publish_trace(Path(root, STORE), name, rows, fmt, file)
 
 
 class FakeTokenizer:
@@ -932,8 +915,27 @@ def profile_config(name, kind, max_turn_index=None):
         workload=WorkloadCfg(
             kind=kind, source=name, seed=SEED, num_requests=NUM_REQUESTS, max_turn_index=max_turn_index
         ),
-        # Two agents: the long agent profiles have three eligible fixture sessions.
-        mode=ModeCfg(concurrency=2, warmup=WARMUP),
+        # Two agents: the long agent profiles had three eligible fixture sessions. The timeout covers every turn.
+        mode=ModeCfg(concurrency=2, warmup=WARMUP, timeout=3600),
+    )
+
+
+def trace_config(name, max_turn_index=None):
+    """A Config replaying the fixture's named trace as the loader resolves it: pinned, with its sidecar."""
+    file, rows, fmt = fixture_traces()[name]
+    sidecar = helpers.trace_sidecar(name, helpers.trace_bytes(rows), fmt, file)
+    return Config(
+        engine=EngineCfg(model="fake-model"),
+        hardware=HardwareCfg(),
+        workload=WorkloadCfg(
+            kind="sessions" if fmt == TRAJECTORY else "live",
+            trace=f"{name}@{sidecar['sha256']}",
+            trace_root=STORE,
+            seed=SEED,
+            max_turn_index=max_turn_index,
+        ),
+        mode=ModeCfg(concurrency=2, warmup=WARMUP, timeout=3600),
+        trace=sidecar,
     )
 
 
@@ -955,10 +957,13 @@ def row(r):
 
 
 def digest(trace):
+    meta = trace.source_meta()
+    if trace.named:
+        meta.pop("path")  # the trace cache's, a temp dir here
     record = {
         "requests": [row(r) for r in trace.requests()],
         "warmup": [row(r) for r in trace.warmup_requests(WARMUP)],
-        "source_meta": trace.source_meta(),
+        "source_meta": meta,
         "max_turns": getattr(trace, "max_turns", None),
         "replies": {str(k): v for k, v in getattr(trace, "replies", {}).items()},
         "sessions": [[r.order for r in s] for s in trace.sessions()] if hasattr(trace, "sessions") else None,
@@ -969,7 +974,7 @@ def digest(trace):
 @contextlib.contextmanager
 def fixture_cwd():
     old = os.getcwd()
-    with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, FAKE_MODULES):
+    with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, FAKE_MODULES), helpers.trace_cache():
         write_fixtures(td)
         os.chdir(td)
         try:
@@ -980,18 +985,21 @@ def fixture_cwd():
 
 
 def pinned_build(name, max_turn_index=None):
-    kind = "sessions" if get_profile(name).dataset in MULTI_TURN else "live"
-    trace = runner.build_trace(profile_config(name, kind, max_turn_index))
+    if name in PROFILES:
+        kind = "sessions" if get_profile(name).dataset in MULTI_TURN else "live"
+        trace = runner.build_trace(profile_config(name, kind, max_turn_index))
+    else:
+        trace = runner.build_trace(trace_config(name, max_turn_index))
     return trace.workload_hash(), digest(trace)
 
 
 def runnable():
-    return sorted(name for name, p in PROFILES.items() if not p.refused)
+    return sorted(name for name, p in PROFILES.items() if not p.refused) + sorted(fixture_traces())
 
 
 class StratifiedOrder(unittest.TestCase):
     def build(self, stratified, num_sessions=None):
-        cfg = profile_config("deepsearch-multiturn", "sessions")
+        cfg = trace_config("deepsearch")
         cfg = dataclasses.replace(
             cfg, workload=dataclasses.replace(cfg.workload, stratified=stratified, num_sessions=num_sessions)
         )
@@ -1372,62 +1380,30 @@ class NativeTrajectoryBuilders(unittest.TestCase):
         )
 
 
-class DataManifest(unittest.TestCase):
-    def setUp(self):
-        spec = importlib.util.spec_from_file_location("fetch", ROOT / "data" / "fetch.py")
-        self.fetch = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.fetch)
-        self.files = self.fetch.manifest()
-
-    def test_every_fetched_file_and_every_agent_profile_file_has_a_sha256(self):
-        for name in self.fetch.DATASETS + self.fetch.TRACES:
-            with self.subTest(file=name):
-                self.assertRegex(self.files[name]["sha256"], r"^[0-9a-f]{64}$")
-        for name, profile in PROFILES.items():
-            if profile.dataset in runner.TRAJECTORY_DATASETS:
-                with self.subTest(profile=name):
-                    self.assertIn(Path(profile.file_path).name, self.files)
-
-    def test_check_covers_built_files_and_refuses_a_missing_one(self):
-        with tempfile.TemporaryDirectory() as td:
-            dest = Path(td)
-            (dest / "built.jsonl").write_text("{}\n")
-            files = {"built.jsonl": {"sha256": self.fetch.sha256_of(dest / "built.jsonl")}}
-            (dest / "MANIFEST.json").write_text(json.dumps({"files": files}))
-            with (
-                mock.patch.object(self.fetch, "DEST", dest),
-                mock.patch.object(self.fetch, "MANIFEST", dest / "MANIFEST.json"),
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                self.fetch.check()
-                (dest / "built.jsonl").unlink()
-                with self.assertRaises(SystemExit) as e:
-                    self.fetch.check()
-        self.assertIn("built.jsonl: not in", str(e.exception))
-
-    def test_a_file_whose_digest_differs_is_removed_and_refused(self):
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "x.jsonl"
-            path.write_text("{}\n")
-            self.fetch.verify(path, self.fetch.sha256_of(path))
-            self.assertTrue(path.exists())
-            with self.assertRaises(SystemExit) as e:
-                self.fetch.verify(path, "0" * 64)
-            self.assertIn("is not the manifest's", str(e.exception))
-            self.assertFalse(path.exists())
-
-
 class ProfileHashPins(unittest.TestCase):
-    def test_every_runnable_profile_is_pinned(self):
+    def test_every_runnable_profile_and_named_trace_is_pinned(self):
         self.assertEqual(sorted(PINS), sorted(runnable() + ["cut"]))
 
-    def test_profiles_build_the_pinned_traces(self):
+    def test_profiles_and_named_traces_build_the_pinned_traces(self):
         with fixture_cwd():
             got = {name: pinned_build(name) for name in runnable()}
-            got["cut"] = pinned_build("swebench-qwen-multiturn-medium", max_turn_index=3)
+            got["cut"] = pinned_build("swebench-native", max_turn_index=3)
         for name, pin in PINS.items():
             with self.subTest(profile=name):
                 self.assertEqual(got[name], pin)
+
+    def test_the_trace_profiles_named_traces_replaced_still_cut_the_requests_pinned_before(self):
+        # The readers replay a named trace whole; the windows the removed profiles set still give the same requests.
+        with fixture_cwd():
+            for name, (trace, isl, osl, lo, hi, kind, pinned) in REMOVED_PROFILES.items():
+                cfg = trace_config(trace, 3 if name == "cut" else None)
+                path = str(Path(STORE, "traces", cfg.trace["file"]))
+                dataset = TRAJECTORY_DATASETS[0] if kind == "sessions" else "mooncake-trace"
+                mode = "multi-turn" if kind == "sessions" else "single-turn"
+                profile = WorkloadProfile(name, isl, osl, dataset, path, "", mode, True, lo, hi)
+                cfg = dataclasses.replace(cfg, workload=dataclasses.replace(cfg.workload, num_requests=NUM_REQUESTS))
+                with self.subTest(profile=name):
+                    self.assertEqual(runner.profile_trace(cfg, profile).workload_hash(), pinned)
 
 
 class TestInterTurnWait(unittest.TestCase):
@@ -1674,3 +1650,108 @@ class TraceChallenge(P4Case):
         bad = dict(meta, name="bad", file="bad.jsonl", format=["jsonl"])
         (self.sidecars / "bad.jsonl.json").write_text(json.dumps(bad))
         self.assertRefusal(self.fetch("good"), "sidecar traces/.qbench/bad.jsonl.json: format is not")
+
+    def run_trace(self, ref, results, concurrency=(1,), after_first=None):
+        work = {"trace": ref, "trace_root": str(self.root)}
+        run = {
+            "model": "llama31_8b",
+            "engine": {"model": "/fixture/model"},
+            "hardware": {"launcher": "attach", "backend": "cuda", "link_profile": "pcie"},
+            "workload": work,
+            "mode": {"warmup": 0, "duration_s": 0},
+            "matrix": {"mode.concurrency": list(concurrency)},
+        }
+        real_run_one = runner.run_one
+        completed = []
+
+        def point(cfg, out, *args, **kw):
+            handle = real_run_one(cfg, out, *args, **kw)
+            completed.append(Path(out) / "run.json")
+            if len(completed) == 1 and after_first:
+                after_first()
+            return handle
+
+        def attach(spec, out):
+            return launcher.Attached(Path(out), "http://127.0.0.1:1", gpu="stub", served_models=["/fixture/model"])
+
+        with (
+            scratch_configs("p4", run) as (cfg, _),
+            mock.patch.object(runner, "run_one", side_effect=point),
+            mock.patch.object(launcher, "attach", side_effect=attach),
+            mock.patch.object(launcher, "accelerator", return_value=("stub", 0)),
+            mock.patch.object(launcher, "start", side_effect=AssertionError("unexpected server start")),
+            mock.patch.object(launcher, "idle_gpus", side_effect=AssertionError("unexpected GPU lookup")),
+            mock.patch.object(runner.observe, "observe_server", return_value={}),
+            mock.patch.object(vllm.VllmAdapter, "driver", return_value=FakeDriver()),
+        ):
+            output = self.assertSuccess("run", cfg, "--results-dir", results)
+        self.assertEqual(len(completed), len(concurrency), output)
+        return [json.loads(f.read_text()) for f in completed]
+
+    def assertRecorded(self, doc, meta):
+        self.assertEqual(doc["run_status"]["status"], "ok")
+        self.assertEqual(doc["provenance"]["trace_sha256"], meta["sha256"])
+
+        # Find the resolved metadata in the artifact, independently of where the writer nests it.
+        def mappings(value):
+            if isinstance(value, dict):
+                yield value
+                for child in value.values():
+                    yield from mappings(child)
+            elif isinstance(value, list):
+                for child in value:
+                    yield from mappings(child)
+
+        records = list(mappings(doc))
+        self.assertTrue(
+            any(all(row.get(k) == meta[k] for k in ("name", "sha256", "status", "collected")) for row in records),
+            "run.json lacks the resolved trace metadata",
+        )
+        if meta["status"] == "retired":
+            self.assertTrue(
+                any(row.get("comparable") is False and meta["sha256"] in json.dumps(row) for row in records),
+                "retired pin lacks a non-comparable trace record",
+            )
+
+    def test_retired_trace_requires_pin_and_marks_the_run(self):
+        old, raw = self.publish("history", "retired/old.jsonl", 77, status="retired")
+        output = self.assertRefusal(self.fetch("history"), "history")
+        self.assertTrue("retired" in output.lower() or old["sha256"][:8] in output or old["file"] in output, output)
+        pin = "history@" + old["sha256"][:8]
+        self.assertFetches(pin, old, raw)
+        live, live_raw = self.publish("history", "new.jsonl", 88)
+        self.assertFetches("history", live, live_raw)
+        (doc,) = self.run_trace(pin, self.tmp / "retired-result")
+        self.assertRecorded(doc, old)
+
+    def test_one_resolution_supplies_every_matrix_point(self):
+        old, _ = self.publish("matrix", "matrix.jsonl", 201)
+        sidecar = self.sidecars / "matrix.jsonl.json"
+        reads = []
+
+        def spy(opener):
+            def track(file, mode="r", *args, **kwargs):
+                if isinstance(file, (str, os.PathLike)) and Path(file) == sidecar and "r" in mode:
+                    reads.append(str(file))
+                return opener(file, mode, *args, **kwargs)
+
+            return track
+
+        def change_alias():
+            sidecar.write_text(json.dumps({**old, "status": "retired", "retired_reason": "new collection"}))
+            self.publish("matrix", "matrix-v2.jsonl", 202)
+
+        with (
+            mock.patch("builtins.open", side_effect=spy(builtins.open)),
+            mock.patch("io.open", side_effect=spy(io.open)),
+        ):
+            self.run_trace("matrix", self.tmp / "one")
+            per_resolution = len(reads)
+            self.assertGreater(per_resolution, 0, "control never consulted the alias")
+            reads.clear()
+            # Give both invocations a cold cache without changing the source.
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.tmp / "other-cache")}):
+                docs = self.run_trace("matrix", self.tmp / "two", (1, 2), change_alias)
+        self.assertEqual(len(reads), per_resolution, "a second point consulted a moving alias again")
+        for doc in docs:
+            self.assertRecorded(doc, old)

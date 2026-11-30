@@ -167,3 +167,5 @@ Run `python3 -m pytest tests/golden -q`. `QBENCH_GOLDEN_REGEN=1` rewrites the fi
 2026-11-29: `percentiles.json` loses the nearest-rank columns `compare_pct` and `compare_pcts`: qbench keeps one percentile method, linear interpolation as `vllm bench serve` computes it with `np.percentile`. `pcts` now holds the linear values `metrics_percentile` already held; no linear value moved.
 
 2026-11-29: `aggregate_summary.json` gains `percentile_method: linear`, which the summary now states itself instead of serve stamping it on afterwards; no value moved.
+
+2026-11-30: no fixture changed. `configs/workloads.yaml` loses its trace profiles to named traces (`workload.trace`), so `tests/contracts/test_workloads.py` pins the fixture's named traces instead (`PINS`), each replayed whole: `swebench-native`, `terminalbench74`, `deepresearch`, `deepsearch`, `mooncake` (a jsonl trace, each line one request) and `cut` (`swebench-native` to turn index 3). The removed profiles' windows, rebuilt over the same files, still give the workload hashes they were pinned to (`REMOVED_PROFILES`); `chat-multiturn-short` and `test` keep theirs.

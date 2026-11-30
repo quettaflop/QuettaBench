@@ -68,6 +68,10 @@ compare *args:
 xval *args:
     {{python_bin}} -m quettabench.cli xval {{args}}
 
+fetch *args:
+    {{python_bin}} -m quettabench.cli fetch {{args}}
+
+# Run dirs, or a trace (--trace FILE --name NAME), to the bucket; on the box with the bucket keys, never a GPU node
 upload *args:
     {{python_bin}} -m quettabench.cli upload {{args}}
 
