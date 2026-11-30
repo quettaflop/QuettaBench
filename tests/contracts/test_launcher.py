@@ -691,9 +691,12 @@ class IdleGpus(unittest.TestCase):
                         ConfigError, f"cannot tell whether {pin} names the retained GPU {held}"
                     ):
                         launcher.idle_gpus(1, "cuda", pinned=pin)
-                    with self.assertRaises(error) as exact:  # Identity is already known for an exact pin.
+                    with self.assertRaisesRegex(
+                        ConfigError, f"cannot check whether retained GPU {held} is free"
+                    ) as exact:
                         launcher.idle_gpus(1, "cuda", pinned=held)
-                    self.assertIs(type(exact.exception), error)
+                    self.assertIs(type(exact.exception.__cause__), error)
+                    self.assertIn("nvidia-smi failed:", str(exact.exception))
                     self.assertEqual(launcher.LEFT_HELD, {held})
 
     def test_cuda_picks_gpus_under_1000_mib(self):

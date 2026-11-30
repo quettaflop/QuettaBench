@@ -384,7 +384,10 @@ def idle_gpus(n, backend, pinned=None):
                         f"hardware.visible_devices={pinned}: cannot tell whether {pin} names the retained GPU {held}; "
                         f"nvidia-smi failed: {exc}"
                     ) from exc
-            raise
+            raise ConfigError(
+                f"hardware.visible_devices={pinned}: cannot check whether retained GPU {possible[0][1]} is free; "
+                f"nvidia-smi failed: {exc}"
+            ) from exc
         aliases = {
             name: (index, uuid) for index, uuid, _ in memory if uuid and uuid != "[N/A]" for name in (index, uuid)
         }
