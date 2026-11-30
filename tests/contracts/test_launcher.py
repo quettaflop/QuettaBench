@@ -991,6 +991,7 @@ class ServerObserved(unittest.TestCase):
                 "prefill_chunk_tokens": None,
                 "graph_max_batch": None,
                 "kv_pool_fit": None,
+                "cpu_kv_tier": None,  # no non-default args line to tell
             },
         )
         self.assertIn("no server log", missing["why"])
@@ -1020,6 +1021,7 @@ class ServerObserved(unittest.TestCase):
                 "prefill_chunk_tokens": 8192,
                 "kv_pool_fit": None,
                 "page_size": 1,
+                "cpu_kv_tier": False,
             },
         )
         self.assertFalse(unchunked["chunked_prefill"])
@@ -1111,6 +1113,17 @@ class ServerObserved(unittest.TestCase):
             capped = observe.log_settings(log, "vllm")
         self.assertEqual((got["graph_max_batch"], max(got["cudagraph_capture_sizes"])), (64, 128))
         self.assertEqual(capped["graph_max_batch"], 64)
+
+    def test_a_kv_tier_in_host_memory_is_read_from_each_engines_args(self):
+        offloaded = VLLM_034_LOG.replace("'max_num_seqs': 64, ", "'max_num_seqs': 64, 'kv_offloading_size': 64.0, ")
+        hicache = SGLANG_LOG.replace("'enable_hierarchical_cache': False", "'enable_hierarchical_cache': True")
+        cases = [(VLLM_034_LOG, "vllm", False), (offloaded, "vllm", True), (SGLANG_LOG, "sglang", False)]
+        cases.append((hicache, "sglang", True))
+        for text, adapter, tier in cases:
+            with self.subTest(adapter=adapter, tier=tier), tempfile.TemporaryDirectory() as td:
+                log = Path(td) / "server.log"
+                log.write_text(text)
+                self.assertIs(observe.log_settings(log, adapter)["cpu_kv_tier"], tier)
 
     def test_the_log_lines_that_say_the_server_failed(self):
         # Built from the f-strings in SGLang 0.5.23: kernels/ops/layernorm/norm.py and managers/scheduler.py.

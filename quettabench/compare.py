@@ -319,6 +319,7 @@ SERVER_LOG_KEYS = (
     "prefill_chunk_tokens",
     "graph_max_batch",
     "page_size",
+    "cpu_kv_tier",
 )
 # SERVER_LOG_KEYS an engine's startup log can leave out, so two read logs that both lack one show no difference
 # there. Both engines log the KV pool at every start, so a read log without it was misread and is not covered here.
@@ -1165,12 +1166,17 @@ EFFECTIVE_SETUP = (
     "max_running",
     "prefill_chunk_tokens",
     "graph_max_batch",
+    # A KV tier in host memory (vLLM's KV offloading, SGLang's hierarchical cache and the like) serves prefixes the
+    # GPU pool has evicted, which the other engine prefills again.
+    "cpu_kv_tier",
 )
 # Each engine names its draft method its own way and SGLang counts no accepted tokens, so two engines' speculative
 # setups cannot be shown to match, and acceptance decides what a token costs.
 SPEC_ACROSS_ENGINES = (
     "speculative decoding on in both: method, draft length and acceptance are not comparable across engines"
 )
+# Each engine sizes and fills its host-memory KV tier its own way, so two tiers cannot be shown to match either.
+CPU_KV_ACROSS_ENGINES = "a CPU KV tier on in both: each engine sizes and fills its own, so they are not comparable"
 
 
 # engine.env is engine-owned (an install path or cache dir differs by engine), but these change how any engine runs
@@ -1408,6 +1414,8 @@ class ServeRun:
         why = [f"server ran {k} {theirs[k]!r} vs {mine[k]!r}" for k in EFFECTIVE_SETUP if theirs[k] != mine[k]]
         if theirs["speculative_config"] == mine["speculative_config"] == "on":
             why.append(SPEC_ACROSS_ENGINES)
+        if theirs["cpu_kv_tier"] and mine["cpu_kv_tier"]:
+            why.append(CPU_KV_ACROSS_ENGINES)
         env = runtime_env(baseline.run.get("config")), runtime_env(self.run.get("config"))
         why += [
             f"engine.env {k} {env[0].get(k)!r} vs {env[1].get(k)!r}"

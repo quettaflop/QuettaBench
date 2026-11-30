@@ -1831,6 +1831,7 @@ def logged_run(root, name, engine, log_text):
 
 class EffectiveSetup(unittest.TestCase):
     VLLM = (
+        "non-default args: {'model_tag': 'm', 'model': 'm'}\n"
         "Initializing a V1 LLM engine (v0.31.0) with config: model='m', speculative_config=None, "
         "tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1, enable_prefix_caching=True, "
         "chunked_prefill_enabled=True\nChunked prefill is enabled with max_num_batched_tokens=8192.\n"
@@ -1941,6 +1942,19 @@ class EffectiveSetup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             table = serving(td, logged_run(td, "v", "vllm", vllm), logged_run(td, "s", "sglang", sglang))
         self.assertEqual(table.withheld["sglang"], [compare.SPEC_ACROSS_ENGINES])
+
+    def test_a_cpu_kv_tier_on_either_engine_withholds(self):
+        offloaded = self.VLLM.replace("'model': 'm'}", "'model': 'm', 'kv_offloading_size': 64.0}")
+        hicache = self.SGLANG.replace("'dp_size': 1,", "'dp_size': 1, 'enable_hierarchical_cache': True,")
+        cases = {
+            "vLLM offloads": (offloaded, self.SGLANG, ["server ran cpu_kv_tier True vs False"]),
+            "SGLang hicache": (self.VLLM, hicache, ["server ran cpu_kv_tier False vs True"]),
+            "both": (offloaded, hicache, [compare.CPU_KV_ACROSS_ENGINES]),
+        }
+        for case, (vllm, sglang, reasons) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as td:
+                table = serving(td, logged_run(td, "v", "vllm", vllm), logged_run(td, "s", "sglang", sglang))
+                self.assertEqual(table.withheld["sglang"], reasons)
 
     def test_a_server_whose_log_was_not_read_withholds_an_engine_comparison(self):
         with tempfile.TemporaryDirectory() as td:

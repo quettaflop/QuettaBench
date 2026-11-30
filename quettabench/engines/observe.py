@@ -20,6 +20,16 @@ LOG_HEAD_BYTES = 4 << 20
 # that line's groups.
 Pattern = str | tuple[str, ...]
 
+# Flags that give a server a KV tier in host memory beside its GPU pool, as each startup log lists them: vLLM 0.34.0's
+# KV offloading or a KV connector among its non-default args (config/vllm.py:1072-1105); SGLang 0.5.23's hierarchical
+# cache, LMCache, FlexKV or a radix cache backend of its own in its server_args (srt/arg_groups/fields/memory.py:90-101,
+# 256-275).
+VLLM_CPU_KV = re.compile(r"'kv_offloading_size'|'kv_transfer_config'")
+SGLANG_CPU_KV = re.compile(
+    r"'(?:enable_hierarchical_cache|enable_lmcache|enable_flexkv)': True|'radix_cache_backend': '"
+)
+
+
 # vLLM startup log lines (0.31, 0.34). max_running is read as passed, from the non-default args line, or where
 # speculative decoding lowers it: 0.34 logs the max_num_seqs it resolves only at debug level. The largest decode CUDA
 # graph is read from the engine config line, 0.34's max_decode_cudagraph_capture_requests or else 0.31's one shared
@@ -52,6 +62,7 @@ VLLM_LOG_SETTINGS: dict[str, tuple[Pattern, Callable]] = {
         r"Overriding num_gpu_blocks=(\d+) with num_gpu_blocks_override=(\d+)",
         lambda measured, pinned: {"pinned": int(pinned), "measured": int(measured)},
     ),
+    "cpu_kv_tier": (r"non-default args: (\{.*\})", lambda args: bool(VLLM_CPU_KV.search(args))),
 }
 # SGLang logs its resolved ServerArgs as a dict (`server_args={'tp_size': 4, ...}`) and the target model's
 # decode graph sizes as `Capture target decode CUDA graph end. bs=[...]` (`target verify` under spec decoding;
@@ -80,6 +91,7 @@ SGLANG_LOG_SETTINGS: dict[str, tuple[Pattern, Callable]] = {
         lambda pinned, measured: {"pinned": int(pinned), "measured": int(measured)},
     ),
     "page_size": (r"'page_size': (\d+)", int),
+    "cpu_kv_tier": (r"server_args=(\{.*\})", lambda args: bool(SGLANG_CPU_KV.search(args))),
 }
 LOG_SETTINGS = {"vllm": VLLM_LOG_SETTINGS, "sglang": SGLANG_LOG_SETTINGS}
 # Lines after which a server is not the engine its flags describe. SGLang 0.5.23: a manager process died ("Scheduler
