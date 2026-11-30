@@ -1663,12 +1663,20 @@ def test_rows_export_matches_the_per_probe_tables_export(tmp_path: Path) -> None
     old, new = exported(tmp_path / "old", BASE_NAMES), exported(tmp_path / "new")
     for tree_dir in ("data", "fresh"):
         assert [t for t in IDENTITY_TABLES if f"{tree_dir}/kernel_data/{t}" in old] == IDENTITY_TABLES
-    # Changed on purpose: the elementwise floor now comes from the smallest sizes, and the moe routing fits state
-    # GB/s (they were 1e6 too high) with their shapes beside a vllm_topk_softmax entry.
+    # Changed on purpose: the elementwise floor now comes from the smallest sizes, the moe routing fits state GB/s
+    # (they were 1e6 too high) with their shapes beside a vllm_topk_softmax entry, and flash decode rows state the
+    # causal=True their kernel ran with.
     changed = {k for k, v in new.items() if old.get(k) != v}
     assert changed == {
         f"{d}/kernel_data/{t}/elementwise/H200.json" for d in ("data", "fresh") for t in ("graph", "eager")
-    } | {f"{d}/kernel_data/graph/moe/H200_routing.json" for d in ("data", "fresh")}
+    } | {
+        f"{d}/kernel_data/graph/{t}"
+        for d in ("data", "fresh")
+        for t in ("moe/H200_routing.json", "flash_attn/H200.csv")
+    }
+    for d in ("data", "fresh"):
+        table = f"{d}/kernel_data/graph/flash_attn/H200.csv"
+        assert new[table] == old[table].replace(b",False,decode,", b",True,decode,")
     routing = json.loads(new["fresh/kernel_data/graph/moe/H200_routing.json"])
     assert routing["moe_topk"] == routing["torch_topk"]
     assert routing["vllm_topk_softmax"]["skipped"] == "ImportError: no vllm _moe_C here"

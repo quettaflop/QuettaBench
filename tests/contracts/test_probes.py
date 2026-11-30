@@ -613,6 +613,34 @@ def softmax_without_gpu():
         yield importlib.import_module("quettabench.probes.softmax")
 
 
+@pytest.mark.parametrize("timing", ["eager", "graph", "ncu"])
+def test_flash_decode_rows_record_the_causal_flag_the_kernel_ran_with(timing):
+    a = argparse.Namespace(
+        gpu_label="H100", n_heads=4, n_kv_heads=2, head_dim=16, layers=2, fa_version=3, ncu_bin="ncu"
+    )
+    a.ncu, a.graph = timing == "ncu", timing == "graph"
+
+    def timed(fn):
+        fn()
+        return 1.0
+
+    def ncu_child(inner, ncu_bin):
+        exec(inner, {})  # the code ncu would run, against the stand-in kernel
+        return 1.0
+
+    with softmax_without_gpu():
+        flash = importlib.import_module("quettabench.probes.flash_attn")
+        with (
+            mock.patch.object(flash, "time_call", timed),
+            mock.patch.object(flash, "graph_median_us", timed),
+            mock.patch.object(flash, "_ncu_us", ncu_child),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            row = flash.FlashAttnProbe(a).decode(16, 1)
+        kernel_causal = flash.flash_attn_varlen_func.call_args.kwargs["causal"]
+    assert row.key["causal"] is kernel_causal is True
+
+
 def softmax_args(**over):
     args = dict(gpu_label="RTX", tables=["standalone", "attention_split"], n_heads=32, n_kv_heads=8, head_dim=128)
     args |= dict(head_config="tp1", fa_version=2, max_mem_gb=40.0, kv_axis=None, batch_axis=None)

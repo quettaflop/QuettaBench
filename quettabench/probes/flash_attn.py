@@ -104,7 +104,7 @@ class FlashAttnProbe(Probe):
                 "n_kv_heads": a.n_kv_heads,
                 "head_dim": a.head_dim,
                 "batch": b,
-                "causal": False,
+                "causal": True,
                 "phase": "decode",
             },
             {"layers": a.layers, "latency_us": round(us * a.layers, 3)},
