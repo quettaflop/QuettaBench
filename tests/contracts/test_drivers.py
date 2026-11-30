@@ -51,7 +51,7 @@ class _Resp:
     def content(self):
         return _ChatResp._Lines(self._lines)
 
-    async def text(self):
+    async def text(self, errors="strict"):
         return "stub"
 
     async def __aenter__(self):
@@ -441,7 +441,7 @@ class _ChatResp:
                     await asyncio.sleep(self._pause_s)
                 yield line
 
-    async def text(self):
+    async def text(self, errors="strict"):
         return "stub"
 
     async def __aenter__(self):
@@ -499,6 +499,24 @@ class FailureKindTests(unittest.TestCase):
         self.assertEqual(drivers.failure_kind(ConnectionResetError()), "connection_error")
         self.assertEqual(drivers.failure_kind(ValueError("bad payload")), "client_error")
 
+    def test_an_error_body_that_is_not_utf8_is_an_http_error(self):
+        async def go():
+            async def broken(request):
+                return web.Response(status=500, body=b"\xff engine died", content_type="text/plain", charset="utf-8")
+
+            async with _web_server(broken) as base, aiohttp.ClientSession() as session:
+                return await send_request(
+                    session=session,
+                    url=base + "/v1/chat/completions",
+                    model="m",
+                    messages=[{"role": "user", "content": "hi"}],
+                    max_tokens=1,
+                )
+
+        r = asyncio.run(go())
+        self.assertEqual((r.success, r.error_kind), (False, "http_error"))
+        self.assertIn("engine died", r.error)
+
 
 class PinnedOutputTests(unittest.TestCase):
     def test_min_tokens_is_sent_when_given(self):
@@ -543,6 +561,48 @@ class PinnedOutputTests(unittest.TestCase):
         self.assertEqual((r.success, r.error_kind), (False, "malformed_stream"))
         self.assertIn("did not parse", r.error)
         self.assertIsNotNone(r.ttft)  # the timings it did see are kept
+
+    def test_a_line_of_another_shape_fails_the_request_as_the_servers_not_the_clients(self):
+        lines = _chat_sse([_delta("a")])
+        for name, bad in {
+            "null": b"data: null\n",
+            "a number": b"data: 42\n",
+            "a null choice": b'data: {"choices": [null]}\n',
+            "usage not an object": b'data: {"choices": [], "usage": 5}\n',
+            "content not text": b'data: {"choices": [{"delta": {"content": 7}}]}\n',
+            "bytes not UTF-8": b'data: {"choices": [{"delta": {"content": "\xff"}}]}\n',
+            "choices an object": b'data: {"choices": {"0": {"delta": {"content": "b"}}}}\n',
+            "reasoning not text": b'data: {"choices": [{"delta": {"reasoning_content": ["b"]}}]}\n',
+            "tool calls an object": b'data: {"choices": [{"delta": {"tool_calls": {"function": {}}}}]}\n',
+            "arguments not text": b'data: {"choices": [{"delta": {"tool_calls": [{"function": {"arguments": 1}}]}}]}\n',
+            "a count over int64": b'data: {"choices": [], "usage": {"completion_tokens": 9223372036854775808}}\n',
+            "a count not a number": b'data: {"choices": [], "usage": {"prompt_tokens": "12"}}\n',
+            "cached count not a number": (
+                b'data: {"choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": "4"}}}\n'
+            ),
+        }.items():
+            with self.subTest(name):
+                r = _run(_ChatSession([*lines[:-1], bad, lines[-1]]))
+                self.assertEqual((r.success, r.error_kind), (False, "malformed_stream"))
+                self.assertIsNotNone(r.ttft)
+        completions = HttpDriver("completions", "openai").send_request
+        r = asyncio.run(
+            completions(
+                session=_ChatSession([b'data: {"choices": [{"text": 5}]}\n', b"data: [DONE]\n"]),
+                url="http://stub/v1/completions",
+                model="m",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=1,
+            )
+        )
+        self.assertEqual((r.success, r.error_kind), (False, "malformed_stream"))
+
+    def test_an_error_in_qbench_past_reading_the_line_is_the_clients_not_the_servers(self):
+        # A well-formed chunk that qbench's own code then fails on is a client_error, which aborts the run; it is not
+        # filed against the server as malformed_stream.
+        with mock.patch.object(drivers, "_delta_chars", side_effect=TypeError("qbench bug")):
+            r = _run(_ChatSession(_chat_sse([_delta("a")])))
+        self.assertEqual((r.success, r.error_kind, r.error), (False, "client_error", "qbench bug"))
 
     def test_each_chunk_records_its_delta_characters_and_the_servers_count(self):
         role = {"choices": [{"delta": {"role": "assistant", "content": ""}}]}

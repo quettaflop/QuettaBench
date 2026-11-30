@@ -105,7 +105,7 @@ def _read_usage(usage: dict) -> tuple[int, int, int | None, bool]:
 def _stream_failure(done, bad_line) -> tuple[str, str] | None:
     """Fail a stream that ended without [DONE] or with a data line that did not parse."""
     if bad_line is not None:
-        return f"an SSE data line did not parse: {bad_line[:80]!r}", "malformed_stream"
+        return f"a stream line did not parse as a chunk: {bad_line[:80]!r}", "malformed_stream"
     if not done:
         return "stream ended without [DONE]; the reply is incomplete", "incomplete_stream"
     return None
@@ -150,6 +150,57 @@ async def sse_lines(content):
 # vLLM closes a connection idle for VLLM_HTTP_TIMEOUT_KEEP_ALIVE, 5 s by default; aiohttp keeps one 15 s. Reusing a
 # connection the server closed fails the request about 1 ms after it is sent ("Server disconnected").
 IDLE_CONNECTION_S = 4.0
+
+
+# A chunk's token count lands in an int64 series (array "q").
+INT64 = range(-(2**63), 2**63)
+
+
+def _field(obj: dict, key: str, kind: type):
+    """obj[key], or kind() when it is absent, null or empty, as the stream loops read it unset; ValueError when it is
+    set to another type."""
+    value = obj.get(key)
+    if value and not isinstance(value, kind):
+        raise ValueError(f"{key} is {type(value).__name__}, not {kind.__name__}")
+    return value or kind()
+
+
+def stream_chunk(data: str) -> dict:
+    """A data line's chunk, ValueError unless every field the stream loops read from it has the type they read it
+    as: the line is the server's, so it fails its request malformed_stream, and an error past this check is qbench's
+    own (client_error). It runs on every chunk, so the common fields are checked inline: measured at 0.4 to 0.6 us a
+    chunk beyond json.loads on a Xeon E3-1270 v6."""
+    chunk = json.loads(data)
+    if not isinstance(chunk, dict):
+        raise ValueError("not a JSON object")
+    if usage := chunk.get("usage"):
+        if not isinstance(usage, dict):
+            raise ValueError("usage is not an object")
+        _field(usage, "prompt_tokens", int)
+        if _field(usage, "completion_tokens", int) not in INT64:
+            raise ValueError("completion_tokens does not fit an int64")
+        _field(_field(usage, "prompt_tokens_details", dict), "cached_tokens", int)
+    choices = chunk.get("choices")
+    if not choices:
+        return chunk
+    if not isinstance(choices, list) or not isinstance(choices[0], dict):
+        raise ValueError("choices is not a list of objects")
+    choice = choices[0]
+    if (text := choice.get("text")) and not isinstance(text, str):
+        raise ValueError("text is not a string")
+    delta = choice.get("delta")
+    if isinstance(delta, dict):
+        for key in ("content", "reasoning", "reasoning_content"):
+            if (value := delta.get(key)) and not isinstance(value, str):
+                raise ValueError(f"{key} is not a string")
+        if calls := delta.get("tool_calls"):
+            if not isinstance(calls, list):
+                raise ValueError("tool_calls is not a list")
+            for call in calls:
+                if call and not isinstance(call, dict):
+                    raise ValueError("a tool call is not an object")
+                _field(_field(call or {}, "function", dict), "arguments", str)
+    return chunk
 
 
 def failure_kind(e: BaseException) -> str:
@@ -205,7 +256,7 @@ async def _stream_chat(
     output_tokens = 0
     usage_reported = False
     done = False
-    bad_line: str | None = None  # the first data line that did not parse
+    bad_line: str | None = None  # the first line the client could not read
     server_cached_tokens = None
     text_parts: list[str] = []
     chunk_chars = array("q")
@@ -214,7 +265,7 @@ async def _stream_chat(
     try:
         async with session.post(url, headers=headers, json=payload) as resp:
             if resp.status != 200:
-                body = await resp.text()
+                body = await resp.text(errors="replace")
                 return RequestResult(
                     sent_perf_s=start_time,
                     success=False,
@@ -224,22 +275,23 @@ async def _stream_chat(
                 )
 
             async for raw_line in sse_lines(resp.content):
-                line = raw_line.decode("utf-8").strip()
-
-                if not line.startswith("data:"):
+                # Only reading the server's line is caught: past it, an error is qbench's own.
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                    data = line[len("data:") :].strip() if line.startswith("data:") else None
+                    chunk = stream_chunk(data) if data not in (None, "[DONE]") else None
+                except ValueError:
+                    if bad_line is None:
+                        bad_line = raw_line.decode("utf-8", "replace").strip()
                     continue
 
-                data_str = line[len("data:") :].strip()
+                if data is None:
+                    continue
 
-                if data_str == "[DONE]":
+                if chunk is None:
                     done = True
                     break
 
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    bad_line = data_str if bad_line is None else bad_line
-                    continue
                 if chunk.get("error"):
                     return RequestResult(
                         sent_perf_s=start_time,
@@ -405,7 +457,7 @@ async def _stream_completions(
     output_tokens = 0
     usage_reported = False
     done = False
-    bad_line: str | None = None  # the first data line that did not parse
+    bad_line: str | None = None  # the first line the client could not read
     last_choices_time = start_time
     server_cached_tokens = None
     chunk_chars = array("q")
@@ -414,7 +466,7 @@ async def _stream_completions(
     try:
         async with session.post(url, headers=headers, **body) as resp:
             if resp.status != 200:
-                reply = await resp.text()
+                reply = await resp.text(errors="replace")
                 return RequestResult(
                     sent_perf_s=start_time,
                     success=False,
@@ -424,22 +476,23 @@ async def _stream_completions(
                 )
 
             async for raw_line in sse_lines(resp.content):
-                line = raw_line.decode("utf-8").strip()
-
-                if not line.startswith("data:"):
+                # Only reading the server's line is caught: past it, an error is qbench's own.
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                    data = line[len("data:") :].strip() if line.startswith("data:") else None
+                    chunk = stream_chunk(data) if data not in (None, "[DONE]") else None
+                except ValueError:
+                    if bad_line is None:
+                        bad_line = raw_line.decode("utf-8", "replace").strip()
                     continue
 
-                data_str = line[len("data:") :].strip()
+                if data is None:
+                    continue
 
-                if data_str == "[DONE]":
+                if chunk is None:
                     done = True
                     break
 
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    bad_line = data_str if bad_line is None else bad_line
-                    continue
                 if chunk.get("error"):
                     return RequestResult(
                         sent_perf_s=start_time,
