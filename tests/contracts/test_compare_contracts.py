@@ -23,6 +23,7 @@ from quettabench import compare, xval
 from quettabench.config import loader
 from quettabench.config.schema import ConfigError, check_ep_legal
 from quettabench.engines import observe
+from quettabench.engines.checkpoint import CHECKPOINT_RULE
 from quettabench.engines.drivers import BenchDriver
 from quettabench.metrics.results import RUN_SCHEMA_VERSION, RunWriter
 from quettabench.metrics.step_fit import fit_run
@@ -1015,6 +1016,7 @@ class FidelityCoverage(unittest.TestCase):
                 "finished": "2026-11-29T00:00:00+00:00",
                 "engine_version": version,
                 "scored_checkpoint": checkpoint,
+                "scored_checkpoint_rule": CHECKPOINT_RULE,
                 "scored_derivation": derivation,
             },
             "run_status": {"status": status},
@@ -1054,6 +1056,48 @@ class FidelityCoverage(unittest.TestCase):
         ours = self.run_dir("ours", dtype="auto", observed="bfloat16", checkpoint=self.CHILD, derivation=cut)
         floor = self.run_dir("floor", engine="reference", layers=13)
         self.assertEqual(self.verdicts([ours, self.anchor(layers=13), "--floor", floor], 0), ["PASS", "PASS"])
+
+    def test_legacy_model_weights_override_and_duplicate_tensor_records_withhold(self):
+        # The old writer issued these matching identities for a redirected model and a tensor in two shards.
+        for case, digest, extra in (
+            (
+                "redirect",
+                "f89a6a9a2babf7e9b58508755546ae9feebeda93a442a1782e84ed78940c084f",
+                {"vllm": {"model_weights": "s3://bucket/other-weights"}},
+            ),
+            ("duplicate", "4803e2bef829c895b4e873bed45e0be842eed27c7624ddd1ae9240362223a272", {}),
+        ):
+            with self.subTest(case=case):
+                identity = f"sha256:{digest}"
+                ours = self.run_dir(case, checkpoint=identity)
+                anchor = self.anchor(case + "-ref", checkpoint=identity)
+                floor = self.run_dir(case + "-floor", engine="reference", checkpoint=identity)
+                record = Path(ours, "run.json")
+                doc = json.loads(record.read_text())
+                doc["config"]["engine"]["extra"] = extra
+                del doc["provenance"]["scored_checkpoint_rule"]
+                record.write_text(json.dumps(doc))
+                self.assertEqual(self.verdicts([ours, anchor, "--floor", floor], 1), ["WITHHELD", "WITHHELD"])
+                rows = json.loads((self.root / "report.json").read_text())["agreement"]
+                self.assertEqual(
+                    [r["reason"] for r in rows if "verdict" in r],
+                    [f"{ours}: scored before the checkpoint allow-list; rescore"] * 2,
+                )
+
+    def test_checkpoint_rule_is_checked_on_the_anchor_and_every_floor(self):
+        ours, anchor = self.run_dir("ours"), self.anchor()
+        first, second = (self.run_dir(f"floor-{i}", engine="reference") for i in (1, 2))
+        args = [ours, anchor, "--floor", first, "--floor", second]
+        for path, fidelity in ((anchor, "WITHHELD"), (second, "PASS")):
+            record = Path(path, "run.json")
+            original = record.read_text()
+            for rule in (None, "unknown-rule", True):
+                with self.subTest(path=path, rule=rule):
+                    doc = json.loads(original)
+                    doc["provenance"]["scored_checkpoint_rule"] = rule
+                    record.write_text(json.dumps(doc))
+                    self.assertEqual(self.verdicts(args, 1), [fidelity, "WITHHELD"])
+            record.write_text(original)
 
     def test_missing_evidence_on_either_side_withholds(self):
         good = self.run_dir("good")

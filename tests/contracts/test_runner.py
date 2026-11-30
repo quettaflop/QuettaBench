@@ -230,6 +230,7 @@ class ScoredWeights(unittest.TestCase):
                 spec = LaunchSpec(adapter, engine_kwargs={"model": str(self.model)}, env={key: option})
                 writer = SimpleNamespace(provenance={})
                 runner.pin_scored_weights(spec, None, writer)
+                self.assertEqual(writer.provenance.get("scored_checkpoint_rule"), "checkpoint-allowlist-v1")
                 if withheld:
                     self.assertIsNone(writer.provenance["scored_checkpoint"])
                     self.assertIn(key, writer.provenance["scored_checkpoint_why"])

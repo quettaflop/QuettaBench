@@ -10,6 +10,8 @@ from huggingface_hub import errors
 
 from quettabench.workloads.base import sha256_file
 
+# Recorded with scored weights. Change this value when older checks can certify a different checkpoint.
+CHECKPOINT_RULE = "checkpoint-allowlist-v1"
 # Written by data/truncate_checkpoint.py beside a layer-cut dir: {"parent", "child", "layers"}.
 LINEAGE = "qbench-lineage.json"
 LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")

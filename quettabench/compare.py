@@ -17,6 +17,7 @@ import yaml
 
 from quettabench.config import env_map
 from quettabench.config.schema import MATCHED, config_diff, serving_style_compatible
+from quettabench.engines.checkpoint import CHECKPOINT_RULE
 from quettabench.engines.launcher import LAUNCH_TOKEN
 from quettabench.metrics.summary import percentile
 
@@ -800,6 +801,8 @@ def fidelity_blocker(runs) -> str | None:
     first, coverage, shared = runs[0], None, None
     paths, timestamps = set(), set()
     for r in runs:
+        if r.provenance.get("scored_checkpoint_rule") != CHECKPOINT_RULE:
+            return f"{r.path}: scored before the checkpoint allow-list; rescore"
         try:
             mine = r.coverage()
         except ValueError as err:

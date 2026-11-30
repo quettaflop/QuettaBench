@@ -17,7 +17,7 @@ from typing import NamedTuple
 from quettabench.config import env_map, loader
 from quettabench.config.schema import OTHER_ACCELERATORS, ConfigError, device_count
 from quettabench.engines import base, launcher, observe
-from quettabench.engines.checkpoint import hub_cache_dir, read_lineage, scored_checkpoint
+from quettabench.engines.checkpoint import CHECKPOINT_RULE, hub_cache_dir, read_lineage, scored_checkpoint
 from quettabench.metrics.results import (
     RUN_MARKERS,
     RunStopped,
@@ -346,7 +346,9 @@ def pin_scored_weights(spec, weights, writer, hf_home=None):
         )
     except ValueError as exc:
         why = str(exc)
-    writer.provenance.update(scored_checkpoint=loaded, scored_checkpoint_why=why)
+    writer.provenance.update(
+        scored_checkpoint=loaded, scored_checkpoint_why=why, scored_checkpoint_rule=CHECKPOINT_RULE
+    )
     if local:
         writer.provenance["scored_derivation"] = read_lineage(model, loaded)
     return spec
