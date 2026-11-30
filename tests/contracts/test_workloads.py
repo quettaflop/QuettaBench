@@ -1572,7 +1572,7 @@ class Sidecars(unittest.TestCase):
         for bad in ("T", "t@0123abc", "t@0123ABCD", "-t", "t@"):
             with self.subTest(bad), self.assertRaisesRegex(ConfigError, "is not <name> or <name>@<sha256>"):
                 traces.parse_spec(bad)
-        with self.assertRaisesRegex(ConfigError, "use a local folder"):
+        with self.assertRaisesRegex(ConfigError, "use s3://<bucket>"):
             traces.TraceSource.from_root("gs://b/traces")
         self.assertIsInstance(traces.TraceSource.from_root("data"), traces.LocalFolder)
 

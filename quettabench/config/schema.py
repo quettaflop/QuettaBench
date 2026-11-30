@@ -132,7 +132,7 @@ class EngineCfg:
 class WorkloadCfg:
     kind: str = "live"
     source: str = ""  # trace path, profile name, or QBENCH_CORPUS/QBENCH_TRACE file
-    # Where named traces live: a local folder holding traces/.
+    # Where named traces live: s3://<bucket>[/<prefix>] or a local folder, either holding traces/.
     trace_root: str = ""
     # steady | trace | poisson:<rate> | ramp:<start>:<end> | burst:<n>x<size>@<gap_s>
     arrival: str = "steady"

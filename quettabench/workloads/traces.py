@@ -117,7 +117,7 @@ def not_comparable(sidecar) -> str | None:
 
 
 class TraceSource(ABC):
-    """A local trace root holding traces/<file> and the sidecar
+    """A trace root, s3://<bucket>[/<prefix>] or a local folder, holding traces/<file> and the sidecar
     traces/.qbench/<file>.json that names and describes it. Keys are paths under the root."""
 
     def __init__(self, root):
@@ -125,8 +125,10 @@ class TraceSource(ABC):
 
     @staticmethod
     def from_root(root) -> "TraceSource":
+        if root.startswith("s3://"):
+            return S3Bucket(root)
         if "://" in root:
-            raise ConfigError(f"trace root {root!r}: use a local folder")
+            raise ConfigError(f"trace root {root!r}: use s3://<bucket>[/<prefix>] or a local folder")
         return LocalFolder(root)
 
     @abstractmethod
@@ -220,11 +222,76 @@ class LocalFolder(TraceSource):
         shutil.copyfile(source, dest)
 
 
+def conflicted(e) -> bool:
+    """A conditional write refused: the object exists, or is no longer the version read (412), or another conditional
+    write to it is in flight (409)."""
+    return e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") in (409, 412)
+
+
+def absent(e) -> bool:
+    return e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404")
+
+
+class S3Bucket(TraceSource):
+    """A bucket root, read and written through boto3 with the standard AWS credential chain and region. boto3 is the
+    s3 extra, imported here so a local root and the rest of qbench run without it."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.bucket, _, prefix = root.removeprefix("s3://").partition("/")
+        if not self.bucket:
+            raise ConfigError(f"trace root {root!r} names no bucket")
+        self.prefix = prefix.strip("/")
+        try:
+            import boto3
+            from botocore.exceptions import BotoCoreError, ClientError
+        except ModuleNotFoundError:
+            raise ConfigError(f"{root}: an s3:// root needs boto3; pip install -e '.[s3]'") from None
+        self.client_error, self.sdk_error = ClientError, BotoCoreError
+        self.client = boto3.client("s3")
+
+    def key(self, key) -> str:
+        return f"{self.prefix}/{key}" if self.prefix else key
+
+    def call(self, op, key, **kwargs):
+        """One S3 call on key. A missing key or a refused condition is left to the caller to read; any other error (no
+        credentials, an endpoint out of reach, access denied) stops qbench with the bucket named."""
+        try:
+            return getattr(self.client, op)(Bucket=self.bucket, Key=self.key(key), **kwargs)
+        except self.client_error as e:
+            if absent(e) or conflicted(e):
+                raise
+            raise ConfigError(f"{self.url(key)}: {e}") from None
+        except self.sdk_error as e:
+            raise ConfigError(f"{self.url(key)}: {e}") from None
+
+    def keys(self, prefix):
+        cut = len(self.key(""))
+        try:
+            pages = self.client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=self.key(prefix))
+            return sorted(o["Key"][cut:] for page in pages for o in page.get("Contents", []))
+        except (self.sdk_error, self.client_error) as e:
+            raise ConfigError(f"{self.url(prefix)}: {e}") from None
+
+    def read(self, key):
+        return self.call("get_object", key)["Body"].read()
+
+    def download(self, key, dest):
+        try:
+            body = self.call("get_object", key)["Body"]
+        except self.client_error:
+            raise ConfigError(f"{self.url(key)}: no such trace file") from None
+        with open(dest, "wb") as f:
+            shutil.copyfileobj(body, f, 1 << 20)
+
+
 def main(argv=None) -> int:
     """qbench fetch: each named trace into the trace cache, its path there printed."""
     ap = argparse.ArgumentParser(prog="qbench fetch", description=__doc__)
     ap.add_argument("traces", nargs="+", metavar="NAME[@SHA256]", help="a trace's name, or name@<8+ hex of its sha256>")
-    ap.add_argument("--root", help="a local folder holding traces/ (default: $QBENCH_TRACE_ROOT)")
+    ap.add_argument(
+        "--root", help="s3://<bucket>[/<prefix>] or a local folder holding traces/ (default: $QBENCH_TRACE_ROOT)"
+    )
     args = ap.parse_args(argv)
     root = args.root or env_map.read_env(only=("QBENCH_TRACE_ROOT",)).get("workload.trace_root")
     if not root:

@@ -229,7 +229,7 @@ data/                     data fetch scripts; not imported by the package
 
 ## Data
 
-Canonical data lives on the `agent-bench` R2 bucket:
+The bucket, an `s3://` trace root:
 
 | prefix | contents |
 |---|---|

@@ -36,7 +36,7 @@ ENV_MAP: dict[str, tuple[str, Callable[[str], Any], str]] = {
     "QBENCH_EVAL_DECODE_POS": ("mode.eval_decode_pos", int, "decode position where ms/step is evaluated"),
     "QBENCH_CORPUS": ("workload.source", str, "prompt source: text corpus"),
     "QBENCH_TRACE": ("workload.source", str, "prompt source: trace"),
-    "QBENCH_TRACE_ROOT": ("workload.trace_root", str, "where named traces live: a local folder"),
+    "QBENCH_TRACE_ROOT": ("workload.trace_root", str, "where named traces live: s3://<bucket>[/<prefix>] or a folder"),
     "QBENCH_QUANT": ("engine.quant", str, "weight quantization"),
     "QBENCH_SERVING_STYLE": ("engine.serving_style", str, "serving style"),
     "QBENCH_AFD": ("engine.serving_style", _attn_ffn, "attention/FFN disaggregated pools"),
