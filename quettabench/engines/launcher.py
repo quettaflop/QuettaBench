@@ -32,8 +32,7 @@ IDLE_MIB = 1000
 GPU_RELEASE_WAIT_S = 60
 # Chosen, not measured: nvidia-smi answers within a second on a working host, and a hung driver must not hang a run.
 NVIDIA_SMI_TIMEOUT_S = 60
-# The GPUs this process's nsys servers did not give back when stopped (Handle.stop): a later point pinned to one is
-# checked again before it launches, as the matrix's opening check (runner.refuse_held_pins) came before them.
+# Devices a local CUDA nsys server did not release. Only later CUDA launches consult these indices or UUIDs.
 LEFT_HELD: set[str] = set()
 
 # http_proxy would route local or cluster-private endpoints through a proxy that answers 403.
@@ -351,9 +350,11 @@ def gpu_memory():
     return [(index, uuid, float(mib)) for index, uuid, mib in (map(str.strip, row.split(",")) for row in rows if row)]
 
 
-def busy_gpus(devices) -> list[str]:
+def busy_gpus(devices, memory=None) -> list[str]:
     """The GPUs of a CUDA_VISIBLE_DEVICES list (indices or UUIDs) that are in use or that nvidia-smi does not list."""
-    used = {name: mib for index, uuid, mib in gpu_memory() for name in (index, uuid)}
+    if memory is None:
+        memory = gpu_memory()
+    used = {name: mib for index, uuid, mib in memory for name in (index, uuid)}
     busy = []
     for device in (d.strip() for d in devices.split(",")):
         if device not in used:
@@ -364,21 +365,45 @@ def busy_gpus(devices) -> list[str]:
 
 
 def idle_gpus(n, backend, pinned=None):
-    """The pinned GPUs (hardware.visible_devices), else the first n idle ones; only cuda can tell a GPU in use, so other
-    backends take 0..n-1. A pinned list is checked for use once before a matrix's first point (runner.refuse_held_pins),
-    since here a later point would find this process's own CUDA context on it; only a GPU an earlier point's nsys
-    server left held (LEFT_HELD) is checked again."""
+    """Return the pins, or the first n idle CUDA devices (0..n-1 on other backends). CUDA pins are checked at
+    matrix admission; recheck a GPU left held by a later nsys stop before another CUDA point uses it."""
+    if backend != "cuda":
+        return pinned or ",".join(str(i) for i in range(n))
     if pinned:
-        left = [d for d in (d.strip() for d in pinned.split(",")) if d in LEFT_HELD]
-        if left and (busy := busy_gpus(",".join(left))):
+        pins = [d.strip() for d in pinned.split(",")]
+        # Different identifiers of the same kind cannot name the same GPU.
+        possible = [(pin, h) for pin in pins for h in LEFT_HELD if pin == h or pin.isdecimal() != h.isdecimal()]
+        if not possible:
+            return pinned
+        try:
+            memory = gpu_memory()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            for pin, held in possible:
+                if pin != held:
+                    raise ConfigError(
+                        f"hardware.visible_devices={pinned}: cannot tell whether {pin} names the retained GPU {held}; "
+                        f"nvidia-smi failed: {exc}"
+                    ) from exc
+            raise
+        aliases = {
+            name: (index, uuid) for index, uuid, _ in memory if uuid and uuid != "[N/A]" for name in (index, uuid)
+        }
+        left = []
+        for pin, held in possible:
+            if held in aliases.get(pin, (pin,)):
+                left.append(held)
+            elif pin not in aliases and held not in aliases:
+                raise ConfigError(
+                    f"hardware.visible_devices={pinned}: cannot tell whether {pin} names the retained GPU {held}; "
+                    "nvidia-smi lists no complete index/UUID pair for either identifier"
+                )
+        if left and (busy := busy_gpus(",".join(dict.fromkeys(left)), memory)):
             raise ConfigError(
                 f"hardware.visible_devices={pinned}: GPU {', '.join(busy)} still held after an earlier point's nsys "
                 "server stopped; stop what holds it"
             )
         LEFT_HELD.difference_update(left)
         return pinned
-    if backend != "cuda":
-        return ",".join(str(i) for i in range(n))
     ids = [index for index, _, mib in gpu_memory() if mib < IDLE_MIB]
     if len(ids) < n:
         raise RuntimeError(f"NEED {n} FREE GPUS, have: {' '.join(ids) or 'none'}")

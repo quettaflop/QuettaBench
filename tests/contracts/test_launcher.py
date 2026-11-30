@@ -618,6 +618,84 @@ class IdleGpus(unittest.TestCase):
         self.assertEqual(launcher.idle_gpus(2, "cpu"), "0,1")
         self.assertEqual(launcher.idle_gpus(2, "rocm", pinned="4,5"), "4,5")
 
+    def test_non_cuda_points_ignore_devices_a_cuda_nsys_server_left_held(self):
+        for backend in ("cpu", "rocm", "tpu", "neuron"):
+            with (
+                self.subTest(backend=backend),
+                mock.patch.object(launcher, "LEFT_HELD", {"0"}),
+                mock.patch.object(launcher, "gpu_memory", side_effect=FileNotFoundError("nvidia-smi")) as memory,
+            ):
+                self.assertEqual(launcher.idle_gpus(2, backend, pinned="1,0"), "1,0")
+                self.assertEqual(launcher.idle_gpus(2, backend), "0,1")
+                self.assertEqual(launcher.LEFT_HELD, {"0"})
+                memory.assert_not_called()
+
+    def test_cuda_rechecks_the_same_retained_gpu_by_index_or_uuid(self):
+        for held, pin in (("0", "GPU-a0"), ("GPU-a0", "0")):
+            with (
+                self.subTest(held=held, pin=pin),
+                mock.patch.object(launcher, "LEFT_HELD", {held}),
+                mock.patch.object(launcher, "gpu_memory", return_value=[("0", "GPU-a0", 50000.0)]) as memory,
+            ):
+                with self.assertRaisesRegex(ConfigError, "50000 MiB used.*still held"):
+                    launcher.idle_gpus(1, "cuda", pinned=pin)
+                self.assertEqual(launcher.LEFT_HELD, {held})
+                memory.return_value = [("0", "GPU-a0", 2.0)]
+                self.assertEqual(launcher.idle_gpus(1, "cuda", pinned=pin), pin)
+                self.assertEqual(launcher.LEFT_HELD, set())
+
+    def test_cuda_only_refuses_unlisted_aliases_when_their_identity_is_uncertain(self):
+        # Either listed identifier reveals the index/UUID pair. Missing both leaves the overlap unknown.
+        for held, pin in (("GPU-a0", "7"), ("7", "GPU-a0")):
+            with (
+                self.subTest(held=held, pin=pin),
+                mock.patch.object(launcher, "LEFT_HELD", {held}),
+                mock.patch.object(launcher, "gpu_memory", return_value=[("0", "GPU-a0", 50000.0)]) as memory,
+            ):
+                self.assertEqual(launcher.idle_gpus(1, "cuda", pinned=pin), pin)
+                memory.return_value = [("1", "GPU-b1", 50000.0)]
+                with self.assertRaisesRegex(ConfigError, f"cannot tell whether {pin} names.*{held}") as error:
+                    launcher.idle_gpus(1, "cuda", pinned=pin)
+                self.assertNotIn("still held", str(error.exception))
+                self.assertEqual(launcher.LEFT_HELD, {held})
+
+    def test_unreported_uuid_cannot_resolve_a_retained_alias(self):
+        for held, pin in (("GPU-a0", "1"), ("1", "GPU-a0")):
+            with (
+                self.subTest(held=held, pin=pin),
+                mock.patch.object(launcher, "LEFT_HELD", {held}),
+                mock.patch.object(launcher, "gpu_memory", return_value=[("1", "[N/A]", 0.0)]),
+                self.assertRaisesRegex(ConfigError, "cannot tell whether"),
+            ):
+                launcher.idle_gpus(1, "cuda", pinned=pin)
+
+    def test_unavailable_inventory_names_both_cuda_identifiers_when_a_pin_might_alias_a_hold(self):
+        for outcome in (
+            FileNotFoundError("nvidia-smi"),
+            subprocess.TimeoutExpired("nvidia-smi", 60),
+            subprocess.CalledProcessError(9, "nvidia-smi"),
+            PermissionError("nvidia-smi"),
+            subprocess.CompletedProcess("nvidia-smi", 0, stdout="0, GPU-a0, [N/A]\n"),
+        ):
+            error = type(outcome) if isinstance(outcome, Exception) else ValueError
+            for held, pin in (("GPU-a0", "1"), ("1", "GPU-a0")):
+                with (
+                    self.subTest(error=error.__name__, held=held, pin=pin),
+                    mock.patch.object(launcher, "LEFT_HELD", {held}),
+                    mock.patch.object(launcher.subprocess, "run", side_effect=[outcome, outcome]) as smi,
+                ):
+                    other = "2" if held.isdecimal() else "GPU-b1"
+                    self.assertEqual(launcher.idle_gpus(1, "cuda", pinned=other), other)
+                    smi.assert_not_called()
+                    with self.assertRaisesRegex(
+                        ConfigError, f"cannot tell whether {pin} names the retained GPU {held}"
+                    ):
+                        launcher.idle_gpus(1, "cuda", pinned=pin)
+                    with self.assertRaises(error) as exact:  # Identity is already known for an exact pin.
+                        launcher.idle_gpus(1, "cuda", pinned=held)
+                    self.assertIs(type(exact.exception), error)
+                    self.assertEqual(launcher.LEFT_HELD, {held})
+
     def test_cuda_picks_gpus_under_1000_mib(self):
         with mock.patch.object(launcher.subprocess, "run", return_value=mock.Mock(stdout=SMI)) as smi:
             self.assertEqual(launcher.idle_gpus(2, "cuda"), "1,2")
@@ -708,6 +786,19 @@ class GpuRelease(unittest.TestCase):
                 launcher.idle_gpus(1, "cuda", pinned="0")
             self.assertEqual(launcher.idle_gpus(1, "cuda", pinned="0"), "0")  # freed since
             self.assertEqual(launcher.LEFT_HELD, set())
+
+    def test_cpu_nsys_stop_does_not_record_a_cuda_hold(self):
+        cpu = self.handle(backend="cpu", nsys_report="/r/nsys", devices="0")
+        with (
+            mock.patch.object(launcher.Handle, "_signal_group", return_value=False),
+            mock.patch.object(launcher, "wait_for_report"),
+            mock.patch.object(launcher, "LEFT_HELD", {"1"}),
+            mock.patch.object(launcher, "gpu_memory", side_effect=FileNotFoundError("nvidia-smi")) as memory,
+        ):
+            cpu.stop()
+            self.assertEqual(cpu.held_gpus, [])
+            self.assertEqual(launcher.LEFT_HELD, {"1"})
+            memory.assert_not_called()
 
     def test_only_a_local_cuda_nsys_server_is_checked(self):
         with mock.patch.object(launcher, "gpu_memory") as memory:
