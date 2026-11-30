@@ -17,10 +17,11 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
+from huggingface_hub import snapshot_download, try_to_load_from_cache
 from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 
 from ..config.schema import ConfigError, WorkloadCfg
+from ..engines.checkpoint import WEIGHT_SUFFIXES, hub_cache_dir
 from ..engines.drivers import PrefixCacheResetError
 from ..metrics.results import goodput_probe_line, grid_event_line, print_grid_tag_lines, print_summary_tag_lines
 from ..metrics.step_fit import GIB, fit, fit_run
@@ -1084,10 +1085,12 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
 WEIGHT_FILES = ("config.json", "model.safetensors.index.json")
 
 
-def weights_revision(model, revision=None, cache_dir=None) -> tuple[str | None, str | None]:
+def weights_revision(model, revision=None, hf_home=None) -> tuple[str | None, str | None]:
     """The weights a server loading model resolves to now, and why when that cannot be told. A local dir is a sha256
-    over WEIGHT_FILES; a Hugging Face id is the snapshot cached under cache_dir (hardware.hf_home) for revision
-    (engine.revision), refs/main without one, which another tool's download can move."""
+    over WEIGHT_FILES and the path and size of each weight file, at its top level or named by its shard index, not
+    the weights' bytes, so two checkpoints of one shape and layout read alike; a Hugging Face id is the snapshot
+    cached under hardware.hf_home/hub for revision (engine.revision), refs/main without one, which another tool's
+    download can move."""
     if os.path.isdir(model):
         files = [f for f in WEIGHT_FILES if os.path.isfile(os.path.join(model, f))]
         if not files:
@@ -1095,14 +1098,35 @@ def weights_revision(model, revision=None, cache_dir=None) -> tuple[str | None, 
         h = hashlib.sha256()
         for f in files:
             h.update(f.encode() + b"\0" + Path(model, f).read_bytes())
+        root = Path(model)
+        weights = {p.name for p in root.iterdir() if p.suffix in WEIGHT_SUFFIXES and p.is_file()}
+        try:
+            index = json.loads((root / WEIGHT_FILES[1]).read_text())
+        except (OSError, ValueError):
+            index = None
+        shards = index.get("weight_map") if isinstance(index, dict) else None
+        if isinstance(shards, dict):
+            weights |= {os.path.normpath(p) for p in shards.values() if isinstance(p, str)}
+        if weights:
+            # One JSON list of [path, size] pairs (size null for a shard the index names but the dir lacks), so no
+            # name can run into a size or the next name.
+            sizes = [[p, (root / p).stat().st_size if (root / p).is_file() else None] for p in sorted(weights)]
+            h.update(json.dumps(sizes).encode())
         return f"sha256:{h.hexdigest()[:16]}", None
+    cache_dir = hub_cache_dir(hf_home)
     try:
+        config = try_to_load_from_cache(model, "config.json", revision=revision, cache_dir=cache_dir)
+        if isinstance(config, str):
+            return Path(config).parent.name, None
         return os.path.basename(
             snapshot_download(model, revision=revision, cache_dir=cache_dir, local_files_only=True)
         ), None
     except HFValidationError:
         return None, f"{model} is neither a directory nor a Hugging Face id"
-    except LocalEntryNotFoundError:
+    except LocalEntryNotFoundError as exc:
+        # Newer clients report the known snapshot even when some files still need downloading.
+        if snapshot := getattr(exc, "snapshot_path", None):
+            return Path(snapshot).name, None
         at = f"@{revision}" if revision else ""
         return None, f"{model}{at} is not in the Hugging Face cache {cache_dir or '(the default)'}"
 

@@ -877,11 +877,60 @@ class Sessions(unittest.TestCase):
         snapshot = "/hf/hub/models--a--b/snapshots/dba1be0"
         with mock.patch.object(serve, "snapshot_download", return_value=snapshot) as download:
             self.assertEqual(serve.weights_revision("a/b", "v2", "/hf"), ("dba1be0", None))
-        download.assert_called_once_with("a/b", revision="v2", cache_dir="/hf", local_files_only=True)
+        download.assert_called_once_with("a/b", revision="v2", cache_dir="/hf/hub", local_files_only=True)
         with mock.patch.object(serve, "snapshot_download", side_effect=serve.LocalEntryNotFoundError("no")):
             self.assertEqual(
-                serve.weights_revision("a/b", "v2", "/hf"), (None, "a/b@v2 is not in the Hugging Face cache /hf")
+                serve.weights_revision("a/b", "v2", "/hf"), (None, "a/b@v2 is not in the Hugging Face cache /hf/hub")
             )
+
+    def test_a_local_dirs_revision_names_each_weight_file_and_its_size(self):
+        # One config.json, no shard index: a single-file checkpoint exported at another precision, or a copy cut short.
+        revisions = []
+        for shards in ({"model.safetensors": 16}, {"model.safetensors": 8}, {"model.bin": 16}, {}):
+            with tempfile.TemporaryDirectory() as td:
+                (Path(td) / "config.json").write_text("{}")
+                (Path(td) / "tokenizer.json").write_text("{}")
+                for name, size in shards.items():
+                    (Path(td) / name).write_bytes(b"\0" * size)
+                revisions.append(serve.weights_revision(td)[0])
+        self.assertEqual(len(set(revisions)), 4, revisions)
+        # Only names and sizes are read, not the weights: two checkpoints of one shape hash alike.
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "config.json").write_text("{}")
+            (Path(td) / "tokenizer.json").write_text('{"other": 1}')
+            (Path(td) / "model.safetensors").write_bytes(b"\1" * 16)
+            self.assertEqual(serve.weights_revision(td)[0], revisions[0])
+
+    def test_a_local_dirs_weight_files_are_framed_apart_and_include_every_shard_its_index_names(self):
+        def revision(sizes, weight_map=None):
+            with tempfile.TemporaryDirectory() as td:
+                (Path(td) / "config.json").write_text("{}")
+                if weight_map is not None:
+                    (Path(td) / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+                for name, size in sizes.items():
+                    (Path(td) / name).parent.mkdir(parents=True, exist_ok=True)
+                    (Path(td) / name).write_bytes(b"\0" * size)
+                return serve.weights_revision(td)[0]
+
+        # The same characters in a row, cut between name and size elsewhere: two different checkpoints.
+        self.assertNotEqual(
+            revision({"0-first.safetensors": 160, "8second.safetensors": 168}),
+            revision({"0-first.safetensors": 1608, "second.safetensors": 168}),
+        )
+        # A shard the index keeps in a subdir counts as one at the top does: by its path and size, or as missing.
+        nested = {"w": "weights/model.safetensors"}
+        kept = revision({"weights/model.safetensors": 160}, nested)
+        self.assertEqual(revision({"weights/model.safetensors": 160}, nested), kept)
+        self.assertNotEqual(revision({"weights/model.safetensors": 168}, nested), kept)
+        self.assertNotEqual(revision({}, nested), kept)
+        # One JSON list of [path, size] after the two files, a shard both at the top and in the index listed once.
+        index = {"a": "model.safetensors", "b": "./model.safetensors"}
+        want = hashlib.sha256(
+            b"config.json\0{}model.safetensors.index.json\0"
+            + json.dumps({"weight_map": index}).encode()
+            + b'[["model.safetensors", 16]]'
+        ).hexdigest()
+        self.assertEqual(revision({"model.safetensors": 16}, index), f"sha256:{want[:16]}")
 
     def test_run_json_carries_the_trace_and_its_sample(self):
         with tempfile.TemporaryDirectory() as td:
