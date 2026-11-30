@@ -18,7 +18,7 @@ Env reaches the config only through `config/env_map.py`, the only reader of `os.
 A `--set` naming a matrix axis replaces its choices, so `--set 'mode.concurrency+engine.max_running=[[32, 256]]'` runs that point alone.
 `engine.extra.<engine>.<flag>` sets one flag in that engine's extra block and keeps the rest.
 A whole `engine.extra.<engine>` from a higher layer replaces the block.
-`engine.extra.vllm` and `engine.extra.sglang` scalars become server flags (`chunked_prefill_size: 4096` is `--chunked-prefill-size 4096`, `true` a bare switch, `false` nothing); a key the adapter's table already sets is refused.
+`engine.extra.vllm` and `engine.extra.sglang` scalars become server flags (`chunked_prefill_size: 4096` is `--chunked-prefill-size 4096`, `true` a bare switch, `false` nothing); a key that reaches a flag the adapter's table sets is refused, whether it names the flag, a dotted field inside it (`compilation_config.cudagraph_mode`) or a prefix the engine's argument parser expands to it (`enforce` for `--enforce-eager`).
 Unknown keys are refused.
 `qbench xval` takes the same `--set`, given to every engine; an `<engine>:` prefix (`--set sglang:engine.image=...`) sets a path for that engine only, and only a path the engine owns: `engine.image`, `engine.env`, `engine.port`, `engine.extra`, `hardware.provision`.
 `just dry-run` prints every value with its origin.

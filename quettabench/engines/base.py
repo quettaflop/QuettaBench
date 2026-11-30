@@ -110,16 +110,22 @@ SCALARS = (str, int, float, bool)
 
 def extra_fragments(engine, extra, taken):
     """Extra scalars as flags after the table's; api_key never goes on argv, the adapter puts it in the env or refuses
-    it. A key the table already sets is refused."""
+    it. A key that reaches a flag the table sets is refused: the flag, a field inside it (vLLM's dotted
+    --compilation-config.cudagraph_mode) or a prefix of it, which both engines' argparse expands to the flag (neither
+    vLLM 0.34.0's parser, utils/argparse_utils.py:170-178, nor SGLang 0.5.23's, srt/server_args.py:679, turns
+    allow_abbrev off)."""
     if not isinstance(extra, dict):
         raise UnsupportedField(engine, f"extra.{engine}", "expected a mapping of flag: value")
     argv, kwargs = [], {}
     for key, value in extra.items():
+        # The engines read --max-num-seqs and --max_num_seqs alike, so the table's flags are refused in either spelling.
+        key = key.replace("-", "_")
         if key == "api_key":
             continue
-        if not isinstance(value, SCALARS) or key in taken:
+        owned = any(flag.startswith(key.split(".")[0]) for flag in taken)
+        if not isinstance(value, SCALARS) or owned:
             raise UnsupportedField(
-                engine, f"extra.{engine}.{key}", "a table field" if key in taken else "value must be a scalar"
+                engine, f"extra.{engine}.{key}", "a table field" if owned else "value must be a scalar"
             )
         name = "--" + key.replace("_", "-")
         argv += [name] if value is True else [] if value is False else [name, str(value)]

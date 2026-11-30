@@ -94,6 +94,19 @@ TABLE_FLAGS = frozenset(
         "cuda_graph_max_bs_decode",
         "revision",
         "max_total_tokens",
+        # Second ways to CUDA graphs on, off and their decode sizes (srt/arg_groups/fields/exec_.py:606-690).
+        "cuda_graph_config",
+        "disable_decode_cuda_graph",
+        "disable_prefill_cuda_graph",
+        "cuda_graph_bs_decode",
+        "debug_cuda_graph",
+        # A whole file of flags, merged under the command line's (srt/server_args.py:683-690,
+        # srt/utils/server_args_config_parser.py:75-105), and the parallel sizes' aliases
+        # (srt/arg_groups/fields/parallel.py:45-64, 281-286).
+        "config",
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "expert_parallel_size",
     }
 )
 

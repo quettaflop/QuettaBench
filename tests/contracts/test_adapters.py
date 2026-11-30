@@ -234,6 +234,99 @@ def engine_with(engine, **fields):
     return dataclasses.replace(cfg, engine=dataclasses.replace(cfg.engine, **fields))
 
 
+def with_extra(engine, extra):
+    return engine_with(engine, extra={engine: extra})
+
+
+class TableFlags(unittest.TestCase):
+    """What a field-table row sets, at any value, no extra block may set as well (law 5), so a config that says one
+    thing never ran another."""
+
+    PROBES = (None, True, False, 1, 64, 0.5, "auto", "aggregated", "fp8")
+
+    @classmethod
+    def emitted(cls, fields):
+        keys = set()
+        for row in fields.values():
+            for emit in row if isinstance(row, tuple) else (row,):
+                for value in cls.PROBES:
+                    try:
+                        out = emit(value)
+                    except (base.UnsupportedField, TypeError, ValueError):
+                        continue
+                    # A dotted flag (--compilation-config.x) is its JSON flag's, as extra_fragments reads it.
+                    keys |= (
+                        set(out)
+                        if isinstance(out, dict)
+                        else {a[2:].split(".")[0].replace("-", "_") for a in out if a[:2] == "--"}
+                    )
+        return keys
+
+    def test_every_flag_and_key_a_row_can_emit_is_one_an_extra_may_not_set(self):
+        for adapter in (vllm_adapter, sglang):
+            with self.subTest(adapter.__name__):
+                self.assertEqual(self.emitted(adapter.FIELDS) - adapter.TABLE_FLAGS, set())
+
+    def test_an_extra_cannot_turn_cuda_graphs_off_while_the_config_says_on(self):
+        routes = {
+            "vllm": [
+                {"compilation_config": '{"cudagraph_mode": "NONE"}'},
+                {"compilation_config.cudagraph_mode": "NONE"},
+                {"optimization_level": 0},
+                {"enforce": True},
+                {"cudagraph_capture_sizes": 8},
+            ],
+            "sglang": [
+                {"disable_decode_cuda_graph": True},
+                {"cuda_graph_config": '{"decode": {"backend": "disabled"}}'},
+                {"cuda_graph_backend_dec": "disabled"},
+                {"cuda_graph_bs_decode": 8},
+                {"debug_cuda_graph": True},
+            ],
+        }
+        for engine, extras in routes.items():
+            for extra in extras:
+                with (
+                    self.subTest(engine=engine, extra=extra),
+                    self.assertRaisesRegex(base.UnsupportedField, "a table field"),
+                ):
+                    base.get(engine).translate(with_extra(engine, extra))
+
+    def test_a_flag_file_or_another_name_for_a_table_flag_is_refused(self):
+        # A --config file sets any flag; each other name is one the engine's own parser maps to a table row.
+        routes = {
+            "vllm": [
+                {"config": "/x.yaml"},
+                {"device_memory_utilization": 0.5},
+                {"no_enable_chunked_prefill": True},
+                {"disable_chunked_prefill": True},
+                {"disable_prefix_caching": True},
+                {"no_enforce_eager": True},
+                {"max_num_active_seqs": 8},
+                {"no_enable_extensible_kv_cache": True},
+            ],
+            "sglang": [
+                {"config": "/x.yaml"},
+                {"tensor_parallel_size": 2},
+                {"pipeline_parallel_size": 2},
+                {"expert_parallel_size": 2},
+            ],
+        }
+        for engine, extras in routes.items():
+            for extra in extras:
+                with (
+                    self.subTest(engine=engine, extra=extra),
+                    self.assertRaisesRegex(base.UnsupportedField, "a table field"),
+                ):
+                    base.get(engine).translate(with_extra(engine, extra))
+
+    def test_a_flag_that_only_starts_with_a_table_flag_is_the_engines_own(self):
+        vllm_argv = vllm_adapter.ADAPTER.translate(with_extra("vllm", {"data_parallel_size": 2})).server_argv
+        sglang_argv = sglang.ADAPTER.translate(with_extra("sglang", {"disable_cuda_graph_padding": True})).server_argv
+        self.assertEqual(vllm_argv[-2:], ("--data-parallel-size", "2"))
+        self.assertEqual(sglang_argv[-1], "--disable-cuda-graph-padding")
+
+
 class EngineSettings(unittest.TestCase):
     """stock leaves each engine its own default for what the yaml leaves unset; a KV pool in tokens and a largest CUDA
     graph batch reach each engine as it takes them, or are refused before launch."""

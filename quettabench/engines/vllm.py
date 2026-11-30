@@ -102,9 +102,21 @@ FIELDS = {
     "revision": (unless(None, "--revision"), kw_when("revision", lambda v: v is not None)),
 }
 
-# Every flag the table can set, whether or not this run's value emits one: engine.extra may not set them (law 5),
-# so an xval cannot give one engine fp8 KV or a quantization through its extra block.
-TABLE_FLAGS = frozenset(
+
+def spellings(flags) -> frozenset:
+    """Each flag with the other names vLLM 0.34.0's parser takes for a switch: --no-<flag>, and --disable-x for
+    --enable-x and back (utils/argparse_utils.py:120-144, 179)."""
+    named = set(flags)
+    for name in flags:
+        for prefix, inverse in (("enable_", "disable_"), ("disable_", "enable_")):
+            if name.startswith(prefix):
+                named.add(inverse + name.removeprefix(prefix))
+    return frozenset(named | {"no_" + name for name in named})
+
+
+# Every flag the table can set, whether or not this run's value emits one, in every spelling: engine.extra may not set
+# them (law 5), so an xval cannot give one engine fp8 KV or a quantization through its extra block.
+TABLE_FLAGS = spellings(
     {
         "model",
         "port",
@@ -117,11 +129,9 @@ TABLE_FLAGS = frozenset(
         "max_model_len",
         "gpu_memory_utilization",
         "enable_prefix_caching",
-        "no_enable_prefix_caching",
         "enforce_eager",
         "max_num_seqs",
         "max_num_batched_tokens",
-        "max_cudagraph_capture_size",
         "revision",
         "block_size",
         "num_gpu_blocks_override",
@@ -130,6 +140,15 @@ TABLE_FLAGS = frozenset(
         "enable_chunked_prefill",
         "trust_remote_code",
         "enable_prompt_tokens_details",
+        # Other inputs vLLM's parser takes that would override a setting a row owns.
+        "config",
+        "device_memory_utilization",
+        "kv_cache_memory_bytes",
+        "enable_extensible_kv_cache",
+        "max_num_active_seqs",
+        "optimization_level",
+        "cudagraph_capture_sizes",
+        "max_cudagraph_capture_size",
     }
 )
 
