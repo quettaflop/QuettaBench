@@ -1001,6 +1001,7 @@ def test_append_cannot_be_abbreviated(name, capsys):
     "name,flags,said",
     [
         ("moe", ["--geometries", "nope"], "unknown --geometries"),
+        ("moe", ["--backend", "flashinfer", "--dtype", "fp8"], "--backend flashinfer supports bf16 only"),
         ("gemm", ["--model-shapes", "nope"], "unknown --model-shapes"),
         ("gemm", ["--dtype", "fp8", "--ncu"], "no --ncu path"),
     ],

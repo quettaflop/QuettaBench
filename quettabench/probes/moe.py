@@ -125,10 +125,6 @@ def sweep_expert_kernel(name, e, k, inter, hidden, tokens_axis, dev, max_mem_gb)
                 tuple(fused_topk(x, torch.randn(m, e, device=dev, dtype=DT), k, True)[:2]) for _ in range(ROUTINGS)
             ]
             if _BACKEND == "flashinfer":
-                if _FP8:
-                    raise RuntimeError(
-                        "--backend flashinfer supports bf16 only here (the served CUTLASS Unquantized path)"
-                    )
                 cutlass_fused_moe = _flashinfer_moe()
                 out = torch.empty_like(x)
                 us = _time(
@@ -466,6 +462,8 @@ def main(argv=None) -> None:
     unknown = [k for k in a.geometries.split(",") if k.strip() and k.strip() not in GEOMETRIES]
     if unknown and not a.geometry_spec:
         ap.error(f"unknown --geometries {unknown}; use {','.join(GEOMETRIES)}")
+    if a.backend == "flashinfer" and a.dtype == "fp8":
+        ap.error("--backend flashinfer supports bf16 only here (the served CUTLASS unquantized path)")
     _timing.require_backend("moe", "cuda", "rocm")
     global _GRAPH, _FP8, _BACKEND
     _GRAPH = a.graph
