@@ -523,6 +523,52 @@ def test_gemm_rotates_enough_weights_to_span_twice_l2():
     assert seen == ["w0", "w1", "w2", "w0"]
 
 
+def import_torchrun_probe(name, package="probes"):
+    """A torchrun probe imported against a fake torch and torch.distributed; returns it and the fake dist."""
+    # Loaded first: patch.dict drops what was imported under it, and numpy's C extension cannot load twice.
+    importlib.import_module("numpy")
+    torch = mock.MagicMock(name="torch")
+    torch.empty.return_value.data_ptr.return_value = 4096
+    fakes = {"torch": torch, "torch.distributed": torch.distributed, "torch.nn": torch.nn}
+    with mock.patch.dict(sys.modules, fakes):
+        sys.modules.pop(f"quettabench.{package}.{name}", None)
+        return importlib.import_module(f"quettabench.{package}.{name}"), torch.distributed
+
+
+@contextlib.contextmanager
+def recorded_rows(probe, rank=0, world=2):
+    """Runs as rank of world with the device layer faked; yields the ProbeRows the probe emits, in order. Taken at
+    the probe's own emit, since a test that re-imports probes.base leaves the probe bound to another copy."""
+    rows: list = []
+    env = {"RANK": str(rank), "WORLD_SIZE": str(world), "LOCAL_RANK": str(rank)}
+    with (
+        mock.patch.dict(os.environ, env),
+        mock.patch.object(probe, "emit", side_effect=rows.append),
+        mock.patch.object(probe._timing, "backend", return_value="cuda"),
+        mock.patch.object(probe._timing, "device", return_value="cuda"),
+        mock.patch.object(probe._timing, "device_count", return_value=world),
+        mock.patch.object(probe._timing, "set_device"),
+        mock.patch.object(probe._timing, "sync"),
+        mock.patch.object(probe._timing, "empty_cache"),
+    ):
+        yield rows
+
+
+def test_collective_records_each_point_as_it_is_timed_so_a_crash_keeps_them():
+    collective, dist = import_torchrun_probe("collective")
+    dist.get_rank.return_value, dist.get_world_size.return_value = 0, 2
+    with (
+        recorded_rows(collective) as rows,
+        mock.patch.object(collective, "_time_op", side_effect=[1e-6, 2e-6, KeyboardInterrupt]),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        collective.main(["--gpu-label", "H100", "--hidden", "4096", "--layers", "32", "--ops", "all_reduce"])
+    assert [(r.table, r.key["bytes"], r.value["latency_us"]) for r in rows] == [
+        ("collectives/H100_tp2.csv", 2048, 1.0),
+        ("collectives/H100_tp2.csv", 4096, 2.0),
+    ]
+
+
 def test_moe_rotates_routings():
     moe = import_without_torch("moe")
     seen = []

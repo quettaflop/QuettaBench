@@ -57,7 +57,8 @@ def main(argv=None):
     # Small sizes give the latency floor, large ones the bandwidth.
     sizes = [2**k for k in range(10, 28)]  # 1K to 128M elements
     ops = [o.strip() for o in a.ops.split(",") if o.strip()]
-    rows: list[tuple[str, int, int, float]] = []  # (op, world, bytes, us)
+    table = f"collectives/{a.gpu_label}_tp{world}.csv"
+    rows: list[str] = []  # the op of each row
     lat_us, bw = [], []
     for op in ops:
         for n in sizes:
@@ -67,7 +68,17 @@ def main(argv=None):
                 if rank == 0:
                     print(f"  skip {op} n={n}: {e}")
                 continue
-            rows.append((op, world, n * 2, t * 1e6))
+            if rank == 0 and a.out_dir != "-":
+                emit(
+                    ProbeRow(
+                        "collective",
+                        table,
+                        {"op": op, "world": world, "bytes": n * 2},
+                        {"latency_us": round(t * 1e6, 4), "dtype_bytes": 2},
+                        "amortized_wallclock",
+                    )
+                )
+            rows.append(op)
             if op == "all_reduce":
                 lat_us.append(t * 1e6)
                 # Ring all-reduce moves 2*(world-1)/world of the bytes over the link.
@@ -86,19 +97,7 @@ def main(argv=None):
 
     if rank == 0:
         if a.out_dir != "-":
-            table = f"collectives/{a.gpu_label}_tp{world}.csv"
-            for op, wd, nbytes, t_us in rows:
-                emit(
-                    ProbeRow(
-                        "collective",
-                        table,
-                        {"op": op, "world": wd, "bytes": nbytes},
-                        {"latency_us": round(t_us, 4), "dtype_bytes": 2},
-                        "amortized_wallclock",
-                    )
-                )
-            got = sorted({op for op, _, _, _ in rows})
-            print(f"{len(rows)} rows of {table}  (world={world}, ops={got})\n")
+            print(f"{len(rows)} rows of {table}  (world={world}, ops={sorted(set(rows))})\n")
 
         # The tp_comm scalars are tp-invariant; the grid is not.
         print(f"[{a.gpu_label}] all-reduce over {world} ranks, hidden={a.hidden} layers={a.layers}\n")
