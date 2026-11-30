@@ -264,28 +264,6 @@ def _profile_exact_output_length(values, origins, where):
     origins["mode.exact_output_length"] = "profile"
 
 
-def _agentx_source(values, origins, where):
-    """workload.source=agentx names the AgentX corpus the served context holds: the full one from a 1M context, the
-    256K one from 256K. InferenceX picks it by model family (infx/bench/agentic/traces.py); the context is what
-    decides whether every request fits."""
-    if values["workload.source"] != "agentx":
-        return
-    max_len = values["engine.max_model_len"]
-    if max_len is None:
-        raise ConfigError(
-            f"{where}: workload.source=agentx picks agentx-1m or agentx-256k by engine.max_model_len, which is unset; "
-            "set it or name the profile"
-        )
-    for name in AGENTX_PROFILES:
-        if max_len >= live.get_profile(name).isl_tokens:
-            values["workload.source"], origins["workload.source"] = name, "derived"
-            return
-    raise ConfigError(
-        f"{where}: engine.max_model_len={max_len} holds neither {' nor '.join(AGENTX_PROFILES)}, which need "
-        f"{live.get_profile(AGENTX_PROFILES[-1]).isl_tokens} tokens at least"
-    )
-
-
 def _one_of(allowed):
     words = [str(a) for a in allowed]
     return ", ".join(words[:-1]) + " or " + words[-1]
@@ -349,7 +327,6 @@ def _validate(values, origins, allow_unverified, where):
             f"{where}: attention={values['engine.attention']} needs kv_bytes_per_token; "
             "the dense per-head formula overestimates its KV"
         )
-    _agentx_source(values, origins, where)
     profile = values["mode.serve_profile"]
     by = origins.get("mode.serve_profile", "default")
     if profile == "stress-test":

@@ -187,25 +187,6 @@ class LoaderRules(unittest.TestCase):
         # A profile without recorded lengths keeps the default.
         self.assertFalse(self.one(overrides=["workload.source=mooncake-trace"]).mode.exact_output_length)
 
-    def test_agentx_names_the_corpus_the_served_context_holds(self):
-        agentx = ["workload.kind=sessions", "workload.source=agentx", "mode.timeout=12000"]
-        for max_len, profile in ((1048576, "agentx-1m"), (2000000, "agentx-1m"), (262144, "agentx-256k")):
-            cfg = self.one(overrides=[*agentx, f"engine.max_model_len={max_len}"])
-            self.assertEqual((cfg.workload.source, cfg.origins["workload.source"]), (profile, "derived"))
-            self.assertTrue(cfg.mode.exact_output_length and cfg.engine.prefix_caching)
-        with self.assertRaisesRegex(ConfigError, r"max_model_len=200000 holds neither agentx-1m nor agentx-256k"):
-            self.load(overrides=[*agentx, "engine.max_model_len=200000"])
-        with self.assertRaisesRegex(ConfigError, "by engine.max_model_len, which is unset; set it or name the profile"):
-            self.load(overrides=[*agentx, "engine.max_model_len=null"])
-        # A named profile is taken as named.
-        named = self.one(overrides=[*agentx[:1], "workload.source=agentx-256k", "mode.timeout=12000"])
-        self.assertEqual(named.origins["workload.source"], "cli")
-
-    def test_agentx_refuses_a_barrier_per_turn(self):
-        agentx = ["workload.kind=sessions", "workload.source=agentx-256k", "mode.timeout=12000"]
-        with self.assertRaisesRegex(ConfigError, "use workload.pacing=per-session"):
-            self.load(overrides=[*agentx, "workload.pacing=interleaved"])
-
     def test_a_fixed_salt_run_needs_the_prefix_cache_reset(self):
         with self.assertRaisesRegex(ConfigError, "salt_run salts every run's plays alike"):
             self.load(overrides=["workload.salt_run=xval"])

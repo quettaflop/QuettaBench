@@ -27,7 +27,6 @@ from quettabench.engines import launcher
 from quettabench.engines.base import EngineAdapter, LaunchSpec, register
 from quettabench.metrics.summary import NO_COUNT, RequestResult, spec_decode_counts
 from quettabench.profiling import engine_side
-from quettabench.workloads.agentx import BlockBodies
 from quettabench.workloads.base import Request
 from quettabench.workloads.grid import distinct_ids
 
@@ -411,15 +410,13 @@ async def _stream_completions(
     tools: list | None = None,
     cache_salt: str | None = None,
     chunk_usage: bool = False,
-    prompt_parts: list | None = None,
     pin_sampling: bool = False,
 ) -> RequestResult:
-    """prompt_parts is the prompt's JSON array in parts (BlockBodies.prompt_parts), sent as they are."""
     if tools:
         return RequestResult(
             success=False, e2el=0.0, error="completions backend cannot send a tool schema", error_kind="client_error"
         )
-    prompt = prompt_parts or resolve_prompt(prompt_token_ids, messages)
+    prompt = resolve_prompt(prompt_token_ids, messages)
     if prompt is None:
         return RequestResult(
             success=False,
@@ -431,7 +428,7 @@ async def _stream_completions(
     headers = _headers(api_key, extra_headers, request_id)
     payload = _payload(
         model,
-        {} if prompt_parts else {"prompt": prompt},
+        {"prompt": prompt},
         max_tokens,
         temperature,
         ignore_eos,
@@ -443,12 +440,6 @@ async def _stream_completions(
         chunk_usage,
         pin_sampling,
     )
-    if prompt_parts:
-        # json.dumps of a 100K-token id list takes 10 ms of a client loop that may stall 5 ms at most.
-        body = {"data": JsonPartsPayload([b'{"prompt":', *prompt_parts, b",", json.dumps(payload).encode()[1:]])}
-    else:
-        body = {"json": payload}
-
     start_time = time.perf_counter()
     ttft = None
     itl = array("d")
@@ -464,14 +455,14 @@ async def _stream_completions(
     chunk_tokens = array("q")
 
     try:
-        async with session.post(url, headers=headers, **body) as resp:
+        async with session.post(url, headers=headers, json=payload) as resp:
             if resp.status != 200:
-                reply = await resp.text(errors="replace")
+                body = await resp.text(errors="replace")
                 return RequestResult(
                     sent_perf_s=start_time,
                     success=False,
                     e2el=time.perf_counter() - start_time,
-                    error=f"HTTP {resp.status}: {reply[:200]}",
+                    error=f"HTTP {resp.status}: {body[:200]}",
                     error_kind="http_error",
                 )
 
@@ -581,36 +572,6 @@ async def _stream_completions(
         )
 
 
-# A parts body goes out in writes of about this many bytes, aiohttp's own read size for a file, with the event loop
-# given back between them.
-BODY_WRITE_BYTES = 2**18
-
-
-class JsonPartsPayload(aiohttp.payload.Payload):
-    """A JSON request body sent as its parts, never joined into one buffer: a 1M-token prompt is 6 MB, and copying
-    it whole into fresh pages, then again into aiohttp's header write, held the event loop 4 to 7 ms each time."""
-
-    def __init__(self, parts):
-        super().__init__(parts, content_type="application/json")
-        self._size = sum(len(part) for part in parts)
-
-    def decode(self, encoding="utf-8", errors="strict"):
-        return b"".join(self._value).decode(encoding, errors)
-
-    async def write(self, writer):
-        batch: list = []
-        size = 0
-        for part in self._value:
-            batch.append(part)
-            size += len(part)
-            if size >= BODY_WRITE_BYTES:
-                await writer.write(b"".join(batch))
-                await asyncio.sleep(0)
-                batch, size = [], 0
-        if batch:
-            await writer.write(b"".join(batch))
-
-
 # endpoint -> (stream body, first-token rule)
 ENDPOINTS: dict[str, tuple[Callable[..., Awaitable[RequestResult]], str]] = {
     "chat": (_stream_chat, "first_choices_chunk"),
@@ -707,23 +668,15 @@ class HttpDriver(Driver):
         request_id=None,
         capture_text=False,
         chunk_usage=False,
-        prompt_parts=None,
         pin_sampling=False,
     ) -> RequestResult:
-        """prompt_parts is a hash-block request's prompt as the session dispatcher's BlockBodies built it; without
-        it the request's blocks are formatted here, every one of them."""
-        extra: dict = {}
+        extra = {}
         if chunk_usage:
             extra["chunk_usage"] = True
         if pin_sampling:
             extra["pin_sampling"] = True
         if request.prompt_token_ids:
             extra["prompt_token_ids"] = request.prompt_token_ids
-        elif request.block_ids is not None:
-            if self.endpoint != "completions":
-                error = "a hash-block prompt is token ids, which only /v1/completions takes"
-                return RequestResult(success=False, e2el=0.0, error=error, error_kind="client_error")
-            extra["prompt_parts"] = prompt_parts or await BlockBodies().prompt_parts(request)
         if capture_text:
             extra["capture_text"] = True
         if request.tools:

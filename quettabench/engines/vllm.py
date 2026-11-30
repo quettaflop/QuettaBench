@@ -170,11 +170,10 @@ class VllmAdapter(EngineAdapter):
 
 
 def chat_requests(trace):
-    """A session trace goes to chat unless its prompts are hash blocks, which are token ids."""
     if trace is None or isinstance(trace, GridTrace):
         return False
     if isinstance(trace, SessionTrace):
-        return not any(r.block_ids is not None for r in trace.requests())
+        return True
     requests = trace.requests()
     return bool(requests) and all(r.messages and not r.prompt_token_ids for r in requests)
 

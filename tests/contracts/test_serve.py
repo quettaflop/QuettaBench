@@ -30,14 +30,7 @@ from quettabench.modes import serve
 from quettabench.workloads.base import Request
 from quettabench.workloads.live import RealTrace
 from quettabench.workloads.plan import freeze, sent_digest
-from quettabench.workloads.sessions import (
-    LoadedSessionTrace,
-    MultiTurnSession,
-    SessionTrace,
-    Subagent,
-    TurnPacing,
-    play,
-)
+from quettabench.workloads.sessions import SessionTrace, TurnPacing, play
 from tests.contracts import helpers
 from tests.golden._harness import DENSE_CONFIG, RUNS, grid_argv, run_grid_cli
 
@@ -1089,90 +1082,6 @@ class Sessions(unittest.TestCase):
         not_sent = summary.sections["workload"]["turns_not_sent"]
         self.assertEqual(not_sent, [{"session": 0, "turn": 1}, {"session": 0, "turn": 2}])
         self.assertEqual(summary.status, "partial")
-
-
-def tree_trace(sessions=1):
-    """Roots of three turns, each with a subagent spawned after turn 0 that turn 2 joins, one started with turn 1's
-    send that turn 2 joins too, and one spawned after turn 1 that runs in the background."""
-
-    def chain(n, first):
-        return [
-            Request([], 64, output_length=2, block_ids=(first + t).to_bytes(4, "little"), block_scope="row")
-            for t in range(n)
-        ]
-
-    subagents = [
-        Subagent(tuple(chain(2, 100)), 0, 2, 0.0, "joined"),
-        Subagent(tuple(chain(1, 200)), 1, 2, 0.0, "with-send", spawn_on_send=True),
-        Subagent(tuple(chain(3, 300)), 1, None, 0.0, "background"),
-    ]
-    with contextlib.redirect_stdout(io.StringIO()):
-        return LoadedSessionTrace(
-            [MultiTurnSession(i, chain(3, 0), subagents=subagents) for i in range(sessions)], "t", "t"
-        )
-
-
-class TreeDriver(FakeDriver):
-    """A root request takes 20 ms and a subagent's 30 ms; every send and completion is logged."""
-
-    def __init__(self, fail=lambda r: False):
-        super().__init__(fail)
-        self.log: list = []
-
-    async def send(self, request, **kw):
-        self.log.append(("send", str(request.session_id), request.turn, time.perf_counter()))
-        await asyncio.sleep(0.03 if ":sa" in str(request.session_id) else 0.02)
-        result = await super().send(request, **kw)
-        self.log.append(("done", str(request.session_id), request.turn, time.perf_counter()))
-        return result
-
-    def at(self, event, session, turn):
-        return next(t for e, s, k, t in self.log if (e, s, k) == (event, session, turn))
-
-
-class SubagentTrees(unittest.TestCase):
-    def test_a_subagent_starts_after_its_turn_and_the_turn_it_joins_waits_for_it(self):
-        driver = TreeDriver()
-        summary, _ = run(tree_trace(), driver, ModeCfg(concurrency=1, warmup=0))
-        self.assertGreaterEqual(driver.at("send", "0:sa0", 0), driver.at("done", "0", 0))
-        self.assertGreaterEqual(driver.at("send", "0:sa2", 0), driver.at("done", "0", 1))
-        # Started with turn 1's send, not after it.
-        self.assertLess(driver.at("send", "0:sa1", 0), driver.at("done", "0", 1))
-        joined = max(driver.at("done", "0:sa0", 1), driver.at("done", "0:sa1", 0))
-        self.assertGreaterEqual(driver.at("send", "0", 2), joined)
-        self.assertEqual((summary.sections["workload"]["match"], summary.sections["workload"]["n"]), (True, 9))
-
-    def test_a_play_finishes_when_its_background_subagent_does(self):
-        trace, driver = tree_trace(), TreeDriver()
-        dispatcher = serve.SessionDispatcher(
-            trace, ModeCfg(concurrency=1, warmup=0), WorkloadCfg(), driver.send, lambda *a: None, lambda q, r: None
-        )
-        asyncio.run(dispatcher.run({}))
-        done = {}
-        for q, r in dispatcher.served:
-            done[q.session_id] = max(done.get(q.session_id, 0.0), r.completed_at_s)
-        self.assertGreater(done["0:sa2"], done[0])
-        self.assertEqual(dispatcher.session_times[0][2], done["0:sa2"])
-
-    def test_a_failed_root_turn_leaves_its_later_turns_and_unstarted_subagents_unsent(self):
-        driver = TreeDriver(fail=lambda r: (r.session_id, r.turn) == (0, 1))
-        summary, _ = run(tree_trace(), driver, ModeCfg(concurrency=1, warmup=0, min_success_rate=0.0))
-        workload = summary.sections["workload"]
-        # The subagents of turn 0 and of turn 1's send went out; the one turn 1's completion would start did not.
-        self.assertEqual(
-            workload["turns_not_sent"],
-            [{"session": 0, "turn": 2}, *({"session": "0:sa2", "turn": t} for t in range(3))],
-        )
-        self.assertTrue(workload["match"])
-        self.assertEqual(summary.core.error_kinds["not_sent"], 4)
-
-    def test_a_recycled_run_with_subagents_sends_every_planned_turn_as_planned(self):
-        driver = TreeDriver()
-        summary, _ = run(tree_trace(2), driver, ModeCfg(concurrency=2, warmup=0, duration_s=0.2))
-        workload = summary.sections["workload"]
-        self.assertTrue(workload["match"])
-        self.assertEqual(workload["n"], workload["of"])
-        self.assertEqual(workload["n"], 9 * summary.sections["plays"]["plays"])
 
 
 class TokenDriver(FakeDriver):

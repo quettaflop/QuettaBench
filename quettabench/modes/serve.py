@@ -48,7 +48,6 @@ from ..metrics.summary import (
     usage_gate,
     withhold_latency,
 )
-from ..workloads.agentx import BlockBodies
 from ..workloads.arrival import offered_rate, parse_arrival, rebase_arrivals
 from ..workloads.base import Request
 from ..workloads.plan import freeze, sent_digest, spliced_at
@@ -568,8 +567,6 @@ class Measurement:
     stagger_s: float | None = None
     # session_id -> the agent that played it, for the window's opening.
     agent_of: dict | None = None
-    # Subagent chains a failed root turn never started; their turns were not sent.
-    unspawned: set = field(default_factory=set)
 
 
 async def measure(trace, driver, mode, emit, workload, request_id, plan=None) -> Measurement:
@@ -621,7 +618,6 @@ async def measure(trace, driver, mode, emit, workload, request_id, plan=None) ->
         executed,
         stagger_s=sessions.stagger_s if not sessions.open_loop else None,
         agent_of=sessions.agent_of or None,
-        unspawned=sessions.unspawned,
     )
 
 
@@ -852,18 +848,14 @@ def enforce(gate, writer, summary):
         writer.stop(summary.to_dict(), "aborted", message, 1)
 
 
-def turns_not_sent(planned, executed, pairs, unspawned=()) -> list:
-    """The planned (session, turn) keys after each chain's first failed turn, and every turn of a subagent a failed
-    root turn never started: a failed turn ends its chain, so these were never sent."""
+def turns_not_sent(planned, executed, pairs) -> list:
+    """The planned (session, turn) keys after each session's first failed turn: a failed turn ends its session, so
+    these were never sent."""
     failed_at: dict = {}
     for q, r in pairs:
         if not r.success:
             failed_at[q.session_id] = min(q.turn, failed_at.get(q.session_id, q.turn))
-    return [
-        k
-        for k in planned
-        if k not in executed and ((k[0] in failed_at and k[1] > failed_at[k[0]]) or k[0] in unspawned)
-    ]
+    return [k for k in planned if k not in executed and k[0] in failed_at and k[1] > failed_at[k[0]]]
 
 
 def key_row(key) -> dict:
@@ -955,10 +947,14 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     results, by_turn, pairs, duration = measured.results, measured.by_turn, measured.pairs, measured.duration
     server_spec_decode, session_times, client = measured.spec_decode, measured.session_times, measured.client
     plays = measured.plays
+    if plays:
+        planned_turns = {p[0].session_id: len(p) for p in plays}
+    elif multi:
+        planned_turns = {s[0].session_id: len(s) for s in trace.sessions()}
+    else:
+        planned_turns = None
     planned = plan.planned_keys(measured.executed)
-    # Turns per chain: a session's, or a play's, and each subagent's under its own id.
-    planned_turns = dict(collections.Counter(key[0] for key in planned)) if multi else None
-    not_sent = turns_not_sent(planned, measured.executed, pairs, measured.unspawned) if multi else []
+    not_sent = turns_not_sent(planned, measured.executed, pairs) if multi else []
     writer.fill_rows("planned_digest", planned_digests(plan, pairs, multi))
 
     core = aggregate(
@@ -1363,7 +1359,6 @@ class SessionDispatcher:
         # session_id -> its last turn's completed_at_s, the rows' clock: a session finishes there
         self.last_done: dict = {}
         self.plays: list = []
-        self.unspawned: set = set()
         self.deadline_s: float | None = None
         self.stagger_s = first_start_stagger_s(self.mode.concurrency)
         self.start = time.perf_counter()
@@ -1383,7 +1378,7 @@ class SessionDispatcher:
                 flat.append(r)
         return flat, self.by_turn, self.served, self.start
 
-    async def _dispatch(self, request, index, scheduled_at_s=None, bodies=None):
+    async def _dispatch(self, request, index, scheduled_at_s=None):
         sid, turn = request.session_id, request.turn
 
         def elapsed():
@@ -1395,13 +1390,9 @@ class SessionDispatcher:
         async with self.slots if gated else no_limit():
             granted = elapsed()
             self.executed[sid, turn] = sent_digest(request, spliced_at(request, self.trace.replies))
-            prompt_body = {"prompt_parts": await bodies.prompt_parts(request)} if bodies is not None else {}
             # The reply text is read only to splice it into a later prompt, so only live replies ask for it.
             result = await self.send(
-                request,
-                capture_text=self.trace.live_replies,
-                request_id=self.request_id(sid, turn, index),
-                **prompt_body,
+                request, capture_text=self.trace.live_replies, request_id=self.request_id(sid, turn, index)
             )
         result.sent_digest = self.executed[sid, turn]
         annotate_request_observability(
@@ -1477,54 +1468,19 @@ class SessionDispatcher:
                 f"recorded={'on' if p.use_recorded_waits else 'off'}"
             )
 
-    async def _turns(self, turns, index_of, arrive_at_s=None, subagents=(), bodies=None):
-        """One agent playing a session: its turns in order, each after the recorded wait; a failed turn ends the play.
-        A subagent starts once its spawning turn completes (with the turn's send under spawn_on_send) and runs beside
-        the root; the turn it joins goes out as soon as it is done, with no wait, as AgentX sends a join turn. The
-        play ends when every chain it started has, and finishes at the last of their completions. A hash-block play
-        formats its prompts through one BlockBodies, which its subagents share."""
+    async def _turns(self, turns, index_of, arrive_at_s=None):
+        """One agent playing a session: its turns in order, each after the recorded wait; a failed turn ends the play."""
         last = len(turns) - 1
         result = None
-        started: dict = {}
-        if bodies is None and turns[0].block_ids is not None:
-            bodies = BlockBodies()
-        try:
-            for request in turns:
-                self._start_subagents(subagents, started, request.turn, True, index_of, bodies)
-                arrive = arrive_at_s if request.turn == 0 else None
-                result = await self._dispatch(request, index_of(request), arrive, bodies)
-                self._record(request, result)
-                if not result.success:
-                    break
-                self._start_subagents(subagents, started, request.turn, False, index_of, bodies)
-                joining = [
-                    task
-                    for k, task in started.items()
-                    if subagents[k].join_before_turn == request.turn + 1 and not task.done()
-                ]
-                wait_s = self._wait_s(request)
-                if joining:
-                    await asyncio.wait(joining)
-                elif wait_s > 0 and request.turn < last:
-                    await asyncio.sleep(wait_s)
-            await asyncio.gather(*started.values())
-        except asyncio.CancelledError:
-            for task in started.values():
-                task.cancel()
-            raise
-        self.unspawned.update(sub.turns[0].session_id for k, sub in enumerate(subagents) if k not in started)
-        chains = [turns[0].session_id, *(subagents[k].turns[0].session_id for k in started)]
-        self.last_done[turns[0].session_id] = max(self.last_done[c] for c in chains if c in self.last_done)
+        for request in turns:
+            result = await self._dispatch(request, index_of(request), arrive_at_s if request.turn == 0 else None)
+            self._record(request, result)
+            if not result.success:
+                break
+            wait_s = self._wait_s(request)
+            if wait_s > 0 and request.turn < last:
+                await asyncio.sleep(wait_s)
         return result
-
-    def _start_subagents(self, subagents, started, turn, on_send, index_of, bodies):
-        for k, sub in enumerate(subagents):
-            if sub.spawn_after_turn == turn and sub.spawn_on_send == on_send:
-                started[k] = asyncio.create_task(self._subagent(sub, index_of, bodies))
-
-    async def _subagent(self, sub, index_of, bodies):
-        await asyncio.sleep(sub.start_delay_ms / 1000)
-        await self._turns(list(sub.turns), index_of, bodies=bodies)
 
     async def _open(self):
         n = len(self.sessions)
@@ -1548,8 +1504,7 @@ class SessionDispatcher:
 
         async def session(turns, arrive_at_s):
             await sleep_until_elapsed(self.start, arrive_at_s)
-            subagents = self.trace.subagents_of(turns[0].session_id)
-            await self._turns(turns, lambda r: next(counter), arrive_at_s, subagents)
+            await self._turns(turns, lambda r: next(counter), arrive_at_s)
 
         await asyncio.gather(*[session(s, t) for s, t in zip(self.sessions, arrivals)])
         done = [r for v in self.by_turn.values() for r in v if r is not None]
@@ -1557,11 +1512,7 @@ class SessionDispatcher:
             raise RunAborted(f"ABORT: all {len(done)} requests failed. First error: {first_error(done)}")
 
     async def _per_session(self):
-        chains = [
-            *self.sessions,
-            *(sub.turns for s in self.sessions for sub in self.trace.subagents_of(s[0].session_id)),
-        ]
-        index = {(r.session_id, r.turn): i for i, r in enumerate(r for turns in chains for r in turns)}
+        index = {(r.session_id, r.turn): i for i, r in enumerate(r for s in self.sessions for r in s)}
         print(
             f"  Per-session pacing: {len(self.sessions)} sessions, {len(index)} requests, "
             f"{self.mode.concurrency} agents at once; an agent runs its session's turns back to back, "
@@ -1588,10 +1539,8 @@ class SessionDispatcher:
                 # that finishes early frees its agent for the next session instead of a fresh one.
                 agent = self.free_agents.pop(0)
                 admitted = elapsed()
+                await self._turns(turns, lambda r: index[(r.session_id, r.turn)])
                 sid = turns[0].session_id
-                await self._turns(
-                    turns, lambda r: index[(r.session_id, r.turn)], subagents=self.trace.subagents_of(sid)
-                )
                 self.session_times[sid] = (arrived if recorded else admitted, admitted, self.last_done[sid])
                 self.agent_of[sid] = agent
                 self.free_agents.append(agent)
@@ -1617,7 +1566,6 @@ class SessionDispatcher:
         self._print_waits()
         draws, indexes = itertools.count(), itertools.count()
         streak_limit = max(agents, DEAD_SERVER_STREAK)
-        seed, salt = self.workload.seed, self.workload.salt
 
         def elapsed():
             return time.perf_counter() - self.start
@@ -1626,17 +1574,10 @@ class SessionDispatcher:
             await asyncio.sleep(a * self.stagger_s)
             while elapsed() < self.deadline_s:
                 k = next(draws)
-                root = self.sessions[k % n][0].session_id
-                turns = play(self.sessions[k % n], seed, k // n, salt, self.salt_run)
-                subagents = [
-                    dataclasses.replace(
-                        sub, turns=tuple(play(list(sub.turns), seed, k // n, salt, self.salt_run, root))
-                    )
-                    for sub in self.trace.subagents_of(root)
-                ]
+                turns = play(self.sessions[k % n], self.workload.seed, k // n, self.workload.salt, self.salt_run)
                 self.plays.append(turns)
                 admitted = elapsed()
-                await self._turns(turns, lambda r: next(indexes), subagents=subagents)
+                await self._turns(turns, lambda r: next(indexes))
                 self.session_times[turns[0].session_id] = (admitted, admitted, self.last_done[turns[0].session_id])
                 self.agent_of[turns[0].session_id] = a
                 if self.failed_in_a_row >= streak_limit:

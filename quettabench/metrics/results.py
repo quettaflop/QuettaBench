@@ -379,9 +379,8 @@ class RunWriter:
             self._fh = (self.dir / "requests.jsonl").open("a")
             # A flush can block for 100 ms on a network disk; on the event loop that stalls every stream.
             self._row_pool = ThreadPoolExecutor(max_workers=1)
-        # Rows appended and not yet encoded, in order: on an event loop one task encodes them a slice at a time,
-        # since a thread building them would hold the GIL against the loop (measured: every stall over 15 ms on
-        # agentx-1m had one beside it); what a closed loop left is encoded when the rows close.
+        # Rows appended and not yet encoded, in order: on an event loop one task encodes them a slice at a time, since
+        # a thread building them would hold the GIL against the loop; what a closed loop left is encoded at close.
         self._pending: collections.deque = collections.deque()
         self._encoder: asyncio.Task | None = None
 

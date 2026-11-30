@@ -1,6 +1,5 @@
 """Traces, arrivals, grid prompts, pacing, profiles and pinned content hashes."""
 
-import asyncio
 import contextlib
 import dataclasses
 import gc
@@ -20,19 +19,9 @@ from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
 
-import numpy as np
-
 from quettabench import runner
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.modes.serve import make_trace_request_id
-from quettabench.workloads.agentx import (
-    BLOCK_TOKENS,
-    COLD_BLOCKS_PER_SLICE,
-    AgentxSessionTrace,
-    BlockBodies,
-    IdleGapWarp,
-    block_tokens,
-)
 from quettabench.workloads.arrival import (
     parse_arrival,
     poisson_arrivals,
@@ -43,27 +32,20 @@ from quettabench.workloads.base import Request, request_digest, workload_hash
 from quettabench.workloads.grid import GridTrace, clone_ids, take
 from quettabench.workloads.live import (
     PROFILES,
-    TOKEN_ID_HIGH,
-    TOKEN_ID_LOW,
     MooncakeTrace,
     PromptJsonlTrace,
     RealTrace,
     ShareGPTTrace,
     WorkloadProfile,
     active_profiles,
-    fill_tail,
     get_profile,
     load_profiles,
 )
-from quettabench.workloads.plan import freeze, sent_digest
+from quettabench.workloads.plan import sent_digest
 from quettabench.workloads.sessions import (
-    LoadedSessionTrace,
-    MultiTurnSession,
     SessionTrace,
-    Subagent,
     TrajectorySessionTrace,
     TurnPacing,
-    cut_subagents,
     inter_turn_wait_s,
     play,
     quartile,
@@ -718,8 +700,6 @@ class ProfileRegistryTests(unittest.TestCase):
         self.assertEqual(
             sorted(PROFILES),
             [
-                "agentx-1m",
-                "agentx-256k",
                 "chat-multiturn-short",
                 "chat-singleturn",
                 "coding-singleturn",
@@ -768,7 +748,7 @@ class ProfileRegistryTests(unittest.TestCase):
         self.assertIn("pip install -e .", proc.stderr)
 
     def test_listings_hide_inactive_profiles(self):
-        self.assertEqual(active_profiles(), ["agentx-1m", "agentx-256k", "mooncake-trace"])
+        self.assertEqual(active_profiles(), ["mooncake-trace"])
         with self.assertRaises(ValueError) as e:
             get_profile("nope")
         self.assertIn(str(active_profiles()), str(e.exception))
@@ -830,8 +810,6 @@ WARMUP = 3
 
 # Pins (workload hash, trace digest); the trace digest may move without the requests sent changing.
 PINS = {
-    "agentx-1m": ("d979f64247b70f17", "c4b8b37eddde7f92"),
-    "agentx-256k": ("46786c8ac66826bb", "a97e31d0bb3237a9"),
     "chat-multiturn-short": ("c51f134d3946f53d", "40b315fc6465cb47"),
     "deepresearch-multiturn": ("3f95464ab226ff8f", "b42b5f4449e073e1"),
     "mooncake-trace": ("a03be7b0ed268d81", "1b333bc510a3d736"),
@@ -912,8 +890,6 @@ def write_fixtures(root):
         "data/terminalbench_qwen_trajectories.jsonl": trajectory_rows("tb"),
         "data/deepresearch_trajectories.jsonl": trajectory_rows("dr"),
         "data/deepsearch_trajectories.jsonl": trajectory_rows("ds"),
-        "data/agentx_062126.jsonl": agentx_rows(),
-        "data/agentx_062126_256k.jsonl": agentx_rows()[1:],
     }
     for rel, rows in files.items():
         path = Path(root) / rel
@@ -1547,298 +1523,6 @@ class TestConfigDefaults(unittest.TestCase):
         self.assertFalse(w.use_recorded_waits)
         self.assertFalse(w.use_recorded_arrivals)
         self.assertEqual(ModeCfg().load, "closed")
-
-
-def block_ids(*ids):
-    return np.asarray(ids, np.int32).tobytes()
-
-
-def block_request(ids, scope="row", prompt_len=None, **kw):
-    n = len(np.frombuffer(ids, np.int32)) * BLOCK_TOKENS
-    return Request([], n if prompt_len is None else prompt_len, block_ids=ids, block_scope=scope, **kw)
-
-
-class HashBlockPrompts(unittest.TestCase):
-    def test_one_scope_and_ids_give_one_prompt_and_another_scope_another(self):
-        ids = block_ids(0, 1, 2)
-        same = block_tokens("row", ids, 192)
-        self.assertEqual(same.tolist(), block_tokens("row", ids, 192).tolist())
-        self.assertEqual(len(same), 192)
-        self.assertNotEqual(same.tolist(), block_tokens("row:abc", ids, 192).tolist())
-        self.assertTrue(((same >= TOKEN_ID_LOW) & (same < TOKEN_ID_HIGH)).all())
-
-    def test_a_shared_block_expands_to_the_same_tokens_wherever_it_sits(self):
-        a, b = block_tokens("row", block_ids(0, 1, 2), 192), block_tokens("row", block_ids(0, 1, 7, 8), 256)
-        self.assertEqual(a[:128].tolist(), b[:128].tolist())
-        self.assertNotEqual(a[128:].tolist(), b[128:192].tolist())
-        lone = block_tokens("row", block_ids(7), 64)
-        self.assertEqual(lone.tolist(), b[128:192].tolist())
-
-    def test_a_length_past_the_blocks_is_filled_and_one_short_of_them_is_cut(self):
-        ids = block_ids(0, 1)
-        whole = block_tokens("row", ids, 128)
-        self.assertEqual(block_tokens("row", ids, 100).tolist(), whole[:100].tolist())
-        long = block_tokens("row", ids, 140)
-        self.assertEqual(long[:128].tolist(), whole.tolist())
-        self.assertEqual(long[128:].tolist(), fill_tail(2, 12, "row"))
-
-    def test_digests_cover_the_ids_the_scope_and_the_length(self):
-        base = block_request(block_ids(0, 1), output_length=3)
-        changed = [
-            block_request(block_ids(0, 2), output_length=3),
-            block_request(block_ids(0, 1), scope="row:abc", output_length=3),
-            block_request(block_ids(0, 1), prompt_len=100, output_length=3),
-        ]
-        for other in changed:
-            self.assertNotEqual(sent_digest(other), sent_digest(base))
-            self.assertNotEqual(request_digest(other), request_digest(base))
-        self.assertEqual(sent_digest(base), sent_digest(block_request(block_ids(0, 1), output_length=3)))
-
-    def test_a_plays_bodies_parse_to_the_blocks_tokens_and_format_each_block_once(self):
-        bodies = BlockBodies()
-        first, second = block_request(block_ids(0, 1)), block_request(block_ids(0, 1, 2, 3))
-        for request in (first, second):
-            body = b"".join(asyncio.run(bodies.prompt_parts(request)))
-            expected = block_tokens("row", request.block_ids, request.prompt_len).tolist()
-            self.assertEqual(json.loads(body), expected)
-        self.assertEqual(sorted(bodies.blocks), [0, 1, 2, 3])
-        expand = mock.Mock(wraps=block_tokens)
-        with mock.patch.dict(BlockBodies.prompt_parts.__globals__, block_tokens=expand):
-            asyncio.run(bodies.prompt_parts(block_request(block_ids(0, 1, 2, 3, 4))))
-        self.assertEqual(np.frombuffer(expand.call_args.args[1], np.int32).tolist(), [4])
-        # Another scope is another prompt; a length off the blocks is expanded whole.
-        salted = block_request(block_ids(0, 1), scope="row:abc")
-        self.assertEqual(
-            json.loads(b"".join(asyncio.run(bodies.prompt_parts(salted)))),
-            block_tokens("row:abc", salted.block_ids, 128).tolist(),
-        )
-        odd = block_request(block_ids(0, 1), prompt_len=100)
-        self.assertEqual(
-            json.loads(b"".join(asyncio.run(bodies.prompt_parts(odd)))),
-            block_tokens("row", odd.block_ids, 100).tolist(),
-        )
-
-    def test_a_cold_turn_gives_the_loop_back_after_each_slice_and_a_warm_one_never(self):
-        def drive(coroutine):
-            yields = 0
-            while True:
-                try:
-                    coroutine.send(None)
-                except StopIteration as done:
-                    return done.value, yields
-                yields += 1
-
-        bodies = BlockBodies()
-        request = block_request(np.arange(2 * COLD_BLOCKS_PER_SLICE + 1, dtype=np.int32).tobytes())
-        cold, yields = drive(bodies.prompt_parts(request))
-        self.assertEqual(yields, 3)
-        self.assertEqual(
-            json.loads(b"".join(cold)), block_tokens("row", request.block_ids, request.prompt_len).tolist()
-        )
-        self.assertEqual(drive(bodies.prompt_parts(request)), (cold, 0))
-
-    def test_a_chains_prompt_that_extends_its_last_is_that_one_plus_the_new_blocks_and_any_other_is_whole(self):
-        bodies = BlockBodies()
-        chains = {
-            "root": [block_ids(0, 1), block_ids(0, 1, 2), block_ids(0, 1, 2), block_ids(5, 6), block_ids(5, 6, 7)],
-            "child": [block_ids(0, 9), block_ids(0, 9, 8)],
-        }
-        for turn in range(5):
-            for chain, prompts in chains.items():
-                if turn < len(prompts):
-                    request = block_request(prompts[turn], session_id=chain)
-                    body = b"".join(asyncio.run(bodies.prompt_parts(request)))
-                    expected = block_tokens("row", request.block_ids, request.prompt_len).tolist()
-                    self.assertEqual(json.loads(body), expected, (chain, turn))
-        self.assertEqual(sorted(bodies.last), ["child", "root"])
-
-    def test_the_replay_row_leaves_the_ids_out(self):
-        row = block_request(block_ids(0, 1), output_length=3).to_dict()
-        self.assertNotIn("block_ids", row)
-        self.assertEqual(row["block_scope"], "row")
-
-
-def tree_session(session_id, root_turns=3, scope="row"):
-    """A root of root_turns block turns with two subagents: one spawned after turn 0 joining turn 2, one spawned
-    after turn 1 in the background."""
-
-    def turns(n, first):
-        return [block_request(block_ids(*range(first, first + t + 1)), scope, output_length=2) for t in range(n)]
-
-    subagents = [
-        Subagent(tuple(turns(2, 100)), 0, 2, 0.0, "a"),
-        Subagent(tuple(turns(4, 200)), 1, None, 5.0, "b"),
-    ]
-    return MultiTurnSession(session_id, turns(root_turns, 0), subagents=subagents)
-
-
-def tree_trace(sessions=2, **kw):
-    return LoadedSessionTrace([tree_session(i) for i in range(sessions)], "tree", "test", **kw)
-
-
-class SubagentTrees(unittest.TestCase):
-    def test_sessions_are_roots_and_each_subagent_chain_has_its_own_id(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            trace = tree_trace()
-        self.assertEqual(len(trace.sessions()), 2)
-        self.assertEqual(len(trace.requests()), 2 * (3 + 2 + 4))
-        root = trace.sessions()[0][0].session_id
-        subs = trace.subagents_of(root)
-        self.assertEqual([s.turns[0].session_id for s in subs], [f"{root}:sa0", f"{root}:sa1"])
-        self.assertEqual([r.turn for r in subs[1].turns], [0, 1, 2, 3])
-        self.assertEqual([(s.spawn_after_turn, s.join_before_turn) for s in subs], [(0, 2), (1, None)])
-        self.assertEqual(trace.max_turns, 4)
-        self.assertEqual(trace.subagents_of("nobody"), [])
-
-    def test_a_cut_drops_later_spawns_and_sends_later_joins_to_the_background(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            trace = tree_trace(max_turn_index=0)
-        root = trace.sessions()[0][0].session_id
-        (only,) = trace.subagents_of(root)
-        self.assertEqual((only.source_agent_id, only.join_before_turn, len(only.turns)), ("a", None, 1))
-        self.assertEqual(len(trace.requests()), 2 * 2)
-        self.assertEqual(cut_subagents(tree_session(0).subagents, 2), tree_session(0).subagents)
-
-    def test_a_text_play_reseeds_the_whole_tree_with_the_roots_tag(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            trace = tree_trace()
-        turns = trace.sessions()[0]
-        sub = trace.subagents_of(turns[0].session_id)[0]
-        root = play(turns, 42, 1)
-        child = play(list(sub.turns), 42, 1, root=turns[0].session_id)
-        scopes = {r.block_scope for r in root + child}
-        self.assertEqual(len(scopes), 1)
-        (scope,) = scopes
-        self.assertRegex(scope, r"^row:[0-9a-f]{12}$")
-        self.assertNotEqual(scope, play(turns, 42, 2)[0].block_scope)
-        self.assertNotEqual(scope, play(list(sub.turns), 42, 1)[0].block_scope)
-        self.assertEqual(child[0].session_id, f"{sub.turns[0].session_id}#1")
-        salted = play(turns, 42, 1, "cache_salt")
-        self.assertEqual({r.block_scope for r in salted}, {"row"})
-        self.assertEqual(salted[0].cache_salt, scope.rpartition(":")[2])
-
-    def test_a_recycled_plan_lists_a_started_plays_subagent_turns_salted_with_the_roots_tag(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            trace = tree_trace()
-        plan = freeze(trace, recycled=True, seed=42, run="r")
-        root = trace.sessions()[0][0].session_id
-        # Only the root's first turn went out; its subagents never started, and are still planned.
-        keys = plan.planned_keys({(f"{root}#3", 0): "x"})
-        self.assertEqual(len(keys), 3 + 2 + 4)
-        self.assertIn((f"{root}:sa1#3", 3), keys)
-        child = trace.subagents_of(root)[0].turns[1]
-        want = sent_digest(play([child], 42, 3, "text", "r", root=root)[0])
-        self.assertEqual(plan.digest((f"{root}:sa0#3", 1)), want)
-        self.assertNotEqual(plan.digest((f"{root}:sa0#3", 1)), sent_digest(play([child], 42, 3, "text", "r")[0]))
-
-    def test_a_plan_digests_every_subagent_turn(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            trace = tree_trace()
-        digests = freeze(trace).digests
-        self.assertEqual(set(digests), {(r.session_id, r.turn) for r in trace.requests()})
-
-
-def agentx_request(t, n_blocks, out=5, api=1.0, first_id=0, model="claude-opus-4-8"):
-    ids = list(range(first_id, first_id + n_blocks))
-    return {"t": t, "model": model, "in": 64 * n_blocks, "out": out, "hash_ids": ids, "api_time": api, "type": "s"}
-
-
-def agentx_subagent(agent_id, t, duration_ms, requests):
-    entry = {"type": "subagent", "t": t, "agent_id": agent_id, "subagent_type": "Explore", "duration_ms": duration_ms}
-    return {**entry, "status": "completed", "requests": requests}
-
-
-def agentx_rows():
-    """Row a: a subagent listed before any root turn, a root turn with out 0, a subagent the third root turn joins,
-    a 37 s gap between request starts, and a background subagent started with its turn's send. Row b fits but for a
-    subagent request over 1000 tokens of prompt and output. Row c is two plain turns."""
-    joined = agentx_subagent("join", 1.5, 2000, [agentx_request(1.5, 1, api=0.5, first_id=50), agentx_request(2.5, 2)])
-    background = agentx_subagent("bg", 40.5, 100_000, [agentx_request(41.0, 1, first_id=70, model="claude-haiku-4-5")])
-    early = agentx_subagent("early", 0.0, 10, [agentx_request(0.0, 1, first_id=90)])
-    a = [
-        early,
-        agentx_request(0.0, 2, out=0),
-        joined,
-        agentx_request(3.0, 3),
-        agentx_request(40.0, 4),
-        background,
-        agentx_request(45.0, 5),
-    ]
-    big = agentx_subagent("big", 0.5, 10, [agentx_request(0.5, 15, out=100)])
-    b = [agentx_request(0.0, 1), big, agentx_request(5.0, 2)]
-    c = [agentx_request(0.0, 1), agentx_request(2.0, 2)]
-    return [
-        {"id": row_id, "models": ["claude-opus-4-8"], "block_size": 64, "hash_id_scope": "local", "requests": reqs}
-        for row_id, reqs in (("a", a), ("b", b), ("c", c))
-    ]
-
-
-def agentx_trace(**kw):
-    with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
-        return AgentxSessionTrace(write_rows(Path(td) / "agentx.jsonl", agentx_rows()), 1000, 10.0, **kw)
-
-
-class AgentxLoader(unittest.TestCase):
-    def setUp(self):
-        self.trace = agentx_trace()
-        by_row = {s[0].metadata["source_session_id"]: s for s in self.trace.sessions()}
-        self.root = by_row["a"]
-        self.subagents = self.trace.subagents_of(self.root[0].session_id)
-
-    def test_a_row_over_the_context_limit_anywhere_in_its_tree_is_dropped_before_sampling(self):
-        meta = self.trace.source_meta()
-        self.assertEqual(len(self.trace.sessions()), 2)
-        self.assertEqual((meta["sessions_dropped_context"], meta["subagents_dropped"], meta["subagents"]), (1, 1, 2))
-
-    def test_turns_send_the_recorded_blocks_and_output_with_a_zero_sent_as_one(self):
-        first = self.root[0]
-        self.assertEqual(np.frombuffer(first.block_ids, np.int32).tolist(), [0, 1])
-        self.assertEqual((first.prompt_len, first.block_scope, first.max_tokens), (128, "a", 1))
-        self.assertEqual(first.metadata["planned_output_tokens"], 0)
-        self.assertEqual(first.metadata["source_model"], "claude-opus-4-8")
-        self.assertEqual(self.subagents[1].turns[0].metadata["source_model"], "claude-haiku-4-5")
-
-    def test_a_gap_over_the_cap_is_cut_and_each_wait_is_the_idle_time_from_one_end_to_the_next_start(self):
-        # Starts 0, 3, 40 and 45 s, each request 1 s long; 3 s to 40 s is cut to 10 s, so 40 s becomes 13 s.
-        self.assertEqual([r.metadata["tool_wait_after_ms"] for r in self.root], [2000.0, 9000.0, 4000.0, 0.0])
-        # The joined subagent's first request ends at 2 s and its second starts at 2.5 s.
-        self.assertEqual([r.metadata["tool_wait_after_ms"] for r in self.subagents[0].turns], [500.0, 0.0])
-        warp = IdleGapWarp([0.0, 30.0, 35.0], 10.0)
-        self.assertEqual([warp(t) for t in (5.0, 15.0, 30.0, 35.0)], [5.0, 10.0, 10.0, 15.0])
-
-    def test_a_subagent_spawns_off_the_turn_before_it_and_joins_the_first_turn_starting_after_its_end(self):
-        joined, background = self.subagents
-        self.assertEqual(
-            (joined.source_agent_id, joined.spawn_after_turn, joined.join_before_turn, joined.spawn_on_send),
-            ("join", 0, 2, False),
-        )
-        self.assertEqual(joined.start_delay_ms, 0.0)
-        # Spawned at 13.5 s on the warped clock, before turn 2 (13 s to 14 s) ends: it starts with that turn's send,
-        # and its first request, at 14 s, goes out 1 s after it.
-        self.assertEqual(
-            (background.source_agent_id, background.spawn_after_turn, background.join_before_turn), ("bg", 2, None)
-        )
-        self.assertTrue(background.spawn_on_send)
-        self.assertEqual(background.start_delay_ms, 1000.0)
-
-    def test_the_profiles_replay_recorded_lengths_with_idle_gaps_cut_at_ten_seconds(self):
-        for name, context in (("agentx-1m", 1048576), ("agentx-256k", 262144)):
-            profile = get_profile(name)
-            self.assertEqual((profile.dataset, profile.isl_tokens, profile.idle_gap_cap_s), ("agentx", context, 10.0))
-            self.assertTrue(profile.recorded_lengths)
-        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
-            path = write_rows(Path(td) / "agentx.jsonl", agentx_rows())
-            profile = dataclasses.replace(get_profile("agentx-256k"), file_path=path, isl_tokens=1000)
-            trace = runner.session_trace(profile, None, 42)
-        self.assertIsInstance(trace, AgentxSessionTrace)
-        self.assertEqual(trace.source_meta()["sessions_dropped_context"], 1)
-
-    def test_a_cut_session_keeps_the_subagents_of_its_kept_turns(self):
-        trace = agentx_trace(max_turns=2)
-        root = next(s for s in trace.sessions() if s[0].metadata["source_session_id"] == "a")
-        self.assertEqual(len(root), 2)
-        kept = trace.subagents_of(root[0].session_id)
-        self.assertEqual([(s.source_agent_id, s.join_before_turn) for s in kept], [("join", None)])
 
 
 class TraceGridPrompts(unittest.TestCase):

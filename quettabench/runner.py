@@ -28,7 +28,6 @@ from quettabench.metrics.results import (
 )
 from quettabench.modes import serve
 from quettabench.probes import base as probes_base
-from quettabench.workloads.agentx import AgentxSessionTrace
 from quettabench.workloads.base import sha256_file
 from quettabench.workloads.grid import GridTrace
 from quettabench.workloads.live import (
@@ -102,18 +101,6 @@ def session_trace(profile, num_sessions, seed, **trace_kw):
             system_prompt=profile.system_prompt,
             max_isl_tokens=profile.isl_tokens,
             max_osl_tokens=profile.osl_tokens,
-            profile=profile,
-            **trace_kw,
-        )
-    if profile.dataset == "agentx":
-        return AgentxSessionTrace(
-            profile.file_path,
-            max_context_tokens=profile.isl_tokens,
-            idle_gap_cap_s=profile.idle_gap_cap_s,
-            min_turns=profile.min_turns,
-            max_turns=profile.max_turns,
-            num_sessions=num_sessions,
-            seed=seed,
             profile=profile,
             **trace_kw,
         )

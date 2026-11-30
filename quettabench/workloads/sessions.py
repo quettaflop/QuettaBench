@@ -28,23 +28,16 @@ class TurnPacing:
 
 
 class SessionTrace(RealTrace):
-    """Requests are turns; sessions() groups them by session_id. A subagent's chain is in requests() under its own
-    session id but is not a session: its root starts it (subagents_of)."""
+    """Requests are turns; sessions() groups them by session_id."""
 
     pacing = TurnPacing()
     replies: Mapping = MappingProxyType({})
-    subagents: Mapping = MappingProxyType({})
 
     def sessions(self):
-        children = {sub.turns[0].session_id for subs in self.subagents.values() for sub in subs}
         groups: dict[object, list[Request]] = {}
         for r in self.requests():
-            if r.session_id not in children:
-                groups.setdefault(r.session_id, []).append(r)
+            groups.setdefault(r.session_id, []).append(r)
         return [sorted(turns, key=lambda r: (r.turn is None, r.turn or 0, r.order)) for turns in groups.values()]
-
-    def subagents_of(self, session_id) -> list:
-        return list(self.subagents.get(session_id, ()))
 
     def source_meta(self):
         return {**super().source_meta(), "sessions": len(self.sessions()), "pacing": self.pacing.pacing}
@@ -79,32 +72,6 @@ def session_arrival_ms(entry: dict) -> float:
     return 0.0
 
 
-@dataclass(frozen=True)
-class Subagent:
-    """A chain of requests a root turn starts, as AgentX replays a Claude Code subagent: it starts once turn
-    spawn_after_turn completes (with its send when spawn_on_send), start_delay_ms after that, and root turn
-    join_before_turn waits for it; None joins nothing, so it runs in the background until the play ends."""
-
-    turns: tuple
-    spawn_after_turn: int
-    join_before_turn: int | None
-    start_delay_ms: float
-    source_agent_id: str
-    spawn_on_send: bool = False
-
-
-def cut_subagents(subagents, last_turn) -> list:
-    """The subagents of a session cut after root turn last_turn: one spawned later is dropped, one joining later
-    runs in the background."""
-    kept = []
-    for sub in subagents:
-        if sub.spawn_after_turn > last_turn:
-            continue
-        join = sub.join_before_turn
-        kept.append(replace(sub, join_before_turn=None) if join is not None and join > last_turn else sub)
-    return kept
-
-
 @dataclass
 class MultiTurnSession:
     """assistant_messages are the dicts later turns share; empty for a trajectory."""
@@ -113,7 +80,6 @@ class MultiTurnSession:
     turns: list
     assistant_messages: list = field(default_factory=list)
     arrival_time_ms: float = 0.0
-    subagents: list = field(default_factory=list)
 
 
 def quartile(values: list, v) -> int:
@@ -148,19 +114,16 @@ def stratify(sessions: list, take: int | None) -> tuple[list, dict]:
 # How play() salts a play under each workload.salt; part of a recycled run's plan hash, so change one when its
 # salt changes.
 PLAY_RULES = {
-    "text": "rid-v3: [rid:<sha256(seed:run:session:play)[:12]>] and a blank line before the first user message; "
-    "a hash-block prompt's scope gets :<that tag>, on the root and its subagents alike",
-    "cache_salt": "rid-v3: vLLM's cache_salt field set to sha256(seed:run:session:play)[:12]; the prompt as recorded",
+    "text": "rid-v2: [rid:<sha256(seed:run:session:play)[:12]>] and a blank line before the first user message",
+    "cache_salt": "rid-v2: vLLM's cache_salt field set to sha256(seed:run:session:play)[:12]; the prompt as recorded",
 }
 
 
-def play(turns: list, seed: int, number: int, salt: str = "text", run: str = "", root=None) -> list:
+def play(turns: list, seed: int, number: int, salt: str = "text", run: str = "") -> list:
     """Make one salted copy of a session so a recycled play misses the cache earlier plays left.
-    salt "text" tags the first user message so the first turn's prefix differs per play, or, on a hash-block prompt,
-    re-seeds every block; "cache_salt" sets vLLM's cache_salt field instead. A subagent's chain names its root, whose
-    tag it takes, so one play of a tree shares its prefixes within itself and with no other play."""
-    root = turns[0].session_id if root is None else root
-    key = f"{seed}:{run}:{root}:{number}" if run else f"{seed}:{root}:{number}"
+    salt "text" tags the first user message so the first turn's prefix differs per play; "cache_salt" sets vLLM's
+    cache_salt field instead."""
+    key = f"{seed}:{run}:{turns[0].session_id}:{number}" if run else f"{seed}:{turns[0].session_id}:{number}"
     tag = hashlib.sha256(key.encode()).hexdigest()[:12]
     sid = f"{turns[0].session_id}#{number}"
     out = []
@@ -170,7 +133,6 @@ def play(turns: list, seed: int, number: int, salt: str = "text", run: str = "",
             if m.get("role") == "user":
                 messages[i] = {**m, "content": f"[rid:{tag}]\n\n{m.get('content') or ''}"}
                 break
-        scope = f"{r.block_scope}:{tag}" if salt == "text" and r.block_ids is not None else r.block_scope
         out.append(
             replace(
                 r,
@@ -178,7 +140,6 @@ def play(turns: list, seed: int, number: int, salt: str = "text", run: str = "",
                 messages=messages,
                 metadata=dict(r.metadata or {}, play=number),
                 cache_salt=tag if salt == "cache_salt" else None,
-                block_scope=scope,
             )
         )
     return out
@@ -227,26 +188,15 @@ class LoadedSessionTrace(SessionTrace):
             for s in sessions
         ]
         self.live_replies = any(s.assistant_messages for s in sessions)
-        chains = [s.turns for s in sessions] + [sub.turns for s in sessions for sub in s.subagents]
-        self.max_turns = max(len(turns) for turns in chains)
+        self.max_turns = max(len(s.turns) for s in sessions)
         print(f"Loaded {len(sessions)} sessions, max {self.max_turns} turns per session")
         reqs: list[Request] = []
-        self.subagents = {}
         for s in sessions:
             for t, req in enumerate(s.turns):
                 if max_turn_index is not None and t > max_turn_index:
                     break
                 arrival = s.arrival_time_ms / 1000.0 if t == 0 else None
                 reqs.append(replace(req, order=len(reqs), session_id=s.session_id, turn=t, arrival_ts=arrival))
-            subagents = s.subagents if max_turn_index is None else cut_subagents(s.subagents, max_turn_index)
-            for k, sub in enumerate(subagents):
-                child = f"{s.session_id}:sa{k}"
-                kept = sub.turns if max_turn_index is None else sub.turns[: max_turn_index + 1]
-                if not kept:
-                    continue
-                turns = tuple(replace(r, order=len(reqs) + t, session_id=child, turn=t) for t, r in enumerate(kept))
-                reqs.extend(turns)
-                self.subagents.setdefault(s.session_id, []).append(replace(sub, turns=turns))
         if profile is not None:
             path, reader = profile.file_path or profile.name, f"profile:{profile.dataset}"
         super().__init__(reqs, path, reader)

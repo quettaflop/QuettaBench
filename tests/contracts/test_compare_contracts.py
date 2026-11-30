@@ -1595,15 +1595,29 @@ class EffectiveSetup(unittest.TestCase):
         self.assertIn("server setup not observed in s", table.withheld["sglang"][0])
 
 
-XVAL_SETS = [
-    "hardware.launcher=attach",
-    "mode.pin_sampling=true",
-    "workload.salt_run=xval",
-    "mode.concurrency+engine.graph_max_batch=[[8, 64]]",
-]
+# A matched run needs a server qbench launches, and none is started here; cpu keeps the GPU checks out of it.
+XVAL_SETS = ["hardware.backend=cpu"]
+
+
+def xval_yaml(root: Path) -> Path:
+    """A copy of the xval run yaml with one matrix point, in a configs/ tree that links the repo's other configs."""
+    runs = root / "configs" / "runs"
+    runs.mkdir(parents=True)
+    for entry in (REPO / "configs").iterdir():
+        if entry.name != "runs":
+            (root / "configs" / entry.name).symlink_to(entry)
+    text = (REPO / "configs" / "runs" / "xval-llama-terminalbench.yaml").read_text()
+    path = runs / "xval.yaml"
+    path.write_text(text + "matrix:\n  mode.concurrency+engine.graph_max_batch:\n  - [8, 64]\n")
+    return path
 
 
 class Xval(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.yaml = xval_yaml(Path(root.name))
+
     def test_an_engine_prefix_scopes_only_engine_owned_paths(self):
         sets = xval.EngineSets.parse(
             ["mode.warmup=1", "sglang:engine.image=s:1", "vllm:engine.port=9"], ["vllm", "sglang"]
@@ -1615,26 +1629,31 @@ class Xval(unittest.TestCase):
                 xval.EngineSets.parse([item], ["vllm", "sglang"])
 
     def test_a_serve_point_without_pinned_sampling_is_refused(self):
-        sets = xval.EngineSets.parse([s for s in XVAL_SETS if "pin_sampling" not in s], ["vllm", "sglang"])
+        sets = xval.EngineSets.parse([*XVAL_SETS, "mode.pin_sampling=false"], ["vllm", "sglang"])
         with self.assertRaisesRegex(ConfigError, "needs mode.pin_sampling=true"):
-            xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
+            xval.plan_points(self.yaml, ["vllm", "sglang"], sets, True)
 
     def test_a_recycled_session_point_without_a_fixed_salt_run_is_refused(self):
-        sets = xval.EngineSets.parse([s for s in XVAL_SETS if "salt_run" not in s], ["vllm", "sglang"])
+        sets = xval.EngineSets.parse([*XVAL_SETS, "workload.salt_run=null"], ["vllm", "sglang"])
         with self.assertRaisesRegex(ConfigError, "needs workload.salt_run set"):
-            xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
+            xval.plan_points(self.yaml, ["vllm", "sglang"], sets, True)
 
     def test_each_matrix_point_runs_once_per_engine_under_one_point_name(self):
         sets = xval.EngineSets.parse(XVAL_SETS, ["vllm", "sglang"])
-        (point,) = xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
-        self.assertEqual(point.name, "agentx-concurrency8-graph_max_batch64")
+        (point,) = xval.plan_points(self.yaml, ["vllm", "sglang"], sets, True)
+        self.assertEqual(point.name, "xval-concurrency8-graph_max_batch64")
         self.assertEqual(
             [c.run_name for c in point.configs],
-            [f"agentx-{e}-concurrency8-graph_max_batch64" for e in ("vllm", "sglang")],
+            [f"xval-{e}-concurrency8-graph_max_batch64" for e in ("vllm", "sglang")],
         )
 
     def test_a_launch_one_engine_refuses_stops_xval_before_any_run(self):
-        argv = [REPO / "configs" / "runs" / "agentx.yaml", "--engines", "vllm,sglang", "--allow-unverified"]
+        argv = [
+            self.yaml,
+            "--engines",
+            "vllm,sglang",
+            "--allow-unverified",
+        ]
         argv += [a for s in XVAL_SETS for a in ("--set", s)] + ["--set", "engine.instrumentation=torch"]
         with mock.patch.object(xval.runner, "run_configs") as runs, self.assertRaises(SystemExit) as stop:
             xval.main([str(a) for a in argv])
@@ -1645,10 +1664,10 @@ class Xval(unittest.TestCase):
         # The runner goes on past a failed run and prints it as it fails (tests/contracts/test_runner.py KeepGoing),
         # so one engine failing still leaves the next one its run.
         sets = xval.EngineSets.parse(XVAL_SETS, ["vllm", "sglang"])
-        points = xval.plan_points(REPO / "configs" / "runs" / "agentx.yaml", ["vllm", "sglang"], sets, True)
+        points = xval.plan_points(self.yaml, ["vllm", "sglang"], sets, True)
         vllm = points[0].configs[0].run_name
         stopped = [xval.runner.Failed(vllm, "failed", "TimeoutError: server never healthy", 1)]
-        argv = [str(REPO / "configs" / "runs" / "agentx.yaml"), "--engines", "vllm,sglang", "--allow-unverified"]
+        argv = [str(self.yaml), "--engines", "vllm,sglang", "--allow-unverified"]
         argv += [a for s in XVAL_SETS for a in ("--set", s)]
         with (
             tempfile.TemporaryDirectory() as td,
@@ -1660,22 +1679,21 @@ class Xval(unittest.TestCase):
         self.assertEqual(code, 1)
 
     def test_a_dry_run_exits_0(self):
-        argv = [
-            str(REPO / "configs" / "runs" / "agentx.yaml"),
-            "--engines",
-            "vllm,sglang",
-            "--allow-unverified",
-            "--dry-run",
-        ]
+        argv = [str(self.yaml), "--engines", "vllm,sglang", "--allow-unverified", "--dry-run"]
         argv += [a for s in XVAL_SETS for a in ("--set", s)]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(xval.main(argv), 0)
-        self.assertIn("== agentx-sglang-concurrency8-graph_max_batch64", out.getvalue())
+        self.assertIn("== xval-sglang-concurrency8-graph_max_batch64", out.getvalue())
 
     def test_a_dir_that_already_holds_a_run_stops_xval_before_any_run(self):
         with tempfile.TemporaryDirectory() as td:
-            serving_run(td, "agentx-sglang-concurrency8-graph_max_batch64", "sglang")
-            argv = [REPO / "configs" / "runs" / "agentx.yaml", "--engines", "vllm,sglang", "--allow-unverified"]
+            serving_run(td, "xval-sglang-concurrency8-graph_max_batch64", "sglang")
+            argv = [
+                self.yaml,
+                "--engines",
+                "vllm,sglang",
+                "--allow-unverified",
+            ]
             argv += [a for s in XVAL_SETS for a in ("--set", s)] + ["--results-dir", td]
             with mock.patch.object(xval.runner, "run_one") as runs, self.assertRaises(SystemExit) as stop:
                 xval.main([str(a) for a in argv])
@@ -1685,15 +1703,20 @@ class Xval(unittest.TestCase):
     def test_report_only_writes_one_serving_report_per_point(self):
         with tempfile.TemporaryDirectory() as td:
             for engine in ("vllm", "sglang"):
-                serving_run(td, f"agentx-{engine}-concurrency8-graph_max_batch64", engine)
-            argv = [REPO / "configs" / "runs" / "agentx.yaml", "--engines", "vllm,sglang", "--allow-unverified"]
+                serving_run(td, f"xval-{engine}-concurrency8-graph_max_batch64", engine)
+            argv = [
+                self.yaml,
+                "--engines",
+                "vllm,sglang",
+                "--allow-unverified",
+            ]
             argv += [a for s in XVAL_SETS for a in ("--set", s)] + ["--report-only", "--results-dir", td]
             with (
                 contextlib.redirect_stdout(io.StringIO()) as out,
                 mock.patch.object(xval.runner, "run_configs") as runs,
             ):
                 code = xval.main([str(a) for a in argv])
-            report = json.loads((Path(td) / "compare" / "xval-agentx-concurrency8-graph_max_batch64.json").read_text())
+            report = json.loads((Path(td) / "compare" / "xval-xval-concurrency8-graph_max_batch64.json").read_text())
         runs.assert_not_called()
         self.assertEqual(code, 0)
         self.assertIn("SERVING window steady", out.getvalue())
