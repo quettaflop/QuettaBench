@@ -5,6 +5,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,11 +21,8 @@ from tests.contracts.test_workloads import write_fixtures
 from tools.confirm import confirm, fake_server
 
 ROOT = Path(__file__).resolve().parents[2]
-# Replies stream at 20 microseconds a token so a session of the fixture's longest turns takes well under a second.
+# The fake server sends real streamed chunks. The test child's virtual clock sets their measured timing.
 FAST_TIMING = ("--ttft-a", "0.001", "--ttft-b", "0", "--tpot", "0.00002", "--workers", "1", "--no-hash")
-# The smoke's stand-in server: serve's 1% latency bounds would fail a 1 ms TTFT or 0 ms TPOT on any machine load;
-# 500 ms and 5 ms put them at 5 ms of lag and 1% of a reply, still a fast server.
-STAND_IN_TIMING = ("--ttft-a", "0.5", "--ttft-b", "0", "--tpot", "0.005", "--workers", "1", "--no-hash")
 RUN_YAML = """\
 model: qwen38_flash_next
 engine:
@@ -244,6 +243,25 @@ class ServerPreflight(unittest.TestCase):
         self.assertFalse(confirm.phase_server(port, "other")["passed"])
 
 
+def timed_qbench_child(run):
+    """Launch the real CLI with a controlled benchmark clock in its child interpreter."""
+
+    def launch(cmd, **kwargs):
+        if cmd[1:3] == ["-m", "quettabench.cli"]:
+            cmd = [cmd[0], "-m", "tests.contracts.confirm_clock", *cmd[3:]]
+            kwargs["timeout"] = 30
+        return run(cmd, **kwargs)
+
+    return launch
+
+
+def test_timed_child_propagates_the_cli_exit_code():
+    launch = timed_qbench_child(subprocess.run)
+    for args, expected in (([], 2), (["--help"], 0)):
+        result = launch([sys.executable, "-m", "quettabench.cli", *args], cwd=ROOT, capture_output=True)
+        assert result.returncode == expected
+
+
 class EveryPhase(unittest.TestCase):
     """The whole tool once, qbench as a subprocess on the fixture sessions: the client self-test on a fast fake
     server, then the server, smoke and sizing phases on a second one standing in for the real server."""
@@ -260,12 +278,11 @@ class EveryPhase(unittest.TestCase):
             port = confirm.free_port()
             out = io.StringIO()
             try:
-                # the gates' thresholds are tested on hand-made runs; the machine's load must not fail the plumbing
                 with (
-                    mock.patch.object(confirm, "LOOP_LAG_LIMIT_MS", 1e9),
-                    mock.patch.object(confirm, "STALL_LIMIT_MS", 1e9),
+                    mock.patch.object(subprocess, "run", timed_qbench_child(subprocess.run)),
+                    mock.patch.object(confirm, "window_opens_s", wraps=confirm.window_opens_s) as sizing,
                     mock.patch.object(confirm, "FAKE_TIMING", FAST_TIMING),
-                    confirm.FakeServer(port, "Qwen/Qwen3.8-Flash-Next", Path(td) / "server.jsonl", STAND_IN_TIMING),
+                    confirm.FakeServer(port, "Qwen/Qwen3.8-Flash-Next", Path(td) / "server.jsonl", FAST_TIMING),
                     contextlib.redirect_stdout(out),
                 ):
                     argv = [
@@ -276,15 +293,31 @@ class EveryPhase(unittest.TestCase):
                         "--server",
                         str(port),
                     ]
-                    argv += ["--results-dir", "results/confirm", "--selftest-s", "1", "--workdir", td]
+                    argv += ["--results-dir", "results/confirm", "--selftest-s", "10", "--workdir", td]
                     code = confirm.main(argv)
             finally:
                 os.chdir(cwd)
-            report = json.loads((Path(td) / "results" / "confirm" / "confirm.json").read_text())
-        printed = out.getvalue()
-        self.assertEqual((code, printed.splitlines()[-1]), (0, "CONFIRM PASS"), printed)
+            printed = out.getvalue()
+            self.assertEqual((code, printed.splitlines()[-1]), (0, "CONFIRM PASS"), printed)
+            results = Path(td) / "results" / "confirm"
+            report = json.loads((results / "confirm.json").read_text())
+            runs = {path.parent: confirm.run_files(path.parent) for path in results.glob("confirm-*/run.json")}
+            _, client_rows = runs[confirm.run_dir_of(results, "client")]
         self.assertEqual(list(report), ["config", "data", "client", "server", "smoke", "sizing"])
         self.assertTrue(all(phase["passed"] for phase in report.values()), printed)
+        lengths = {str(session[0].session_id): len(session) for session in sizing.call_args.args[0]}
+        self.assertEqual(sorted(lengths.values()), [2, 5, 9, 12, 15, 22, 25, 35, 70, 90, 160])
+        plays = {}
+        for row in client_rows:
+            plays.setdefault(row["session_id"], []).append(row["turn_index"])
+        self.assertGreater(max(map(len, plays.values())), 3)
+        for session, turns in plays.items():
+            self.assertEqual(turns, list(range(lengths[session.rsplit("#", 1)[0]])), session)
+        self.assertEqual(len(runs), 2)
+        for run, _ in runs.values():
+            client = run["summary"]["client"]
+            self.assertGreater(client["loop_lag_samples"], 0)
+            self.assertGreater(client["loop_lag_ms"]["mean"], 0.0)
         self.assertEqual(report["data"]["warnings"], [])  # a live named trace, comparable
         self.assertEqual(failed_gates(report["client"]["gates"]), [])
         self.assertEqual((failed_gates(report["smoke"]["gates"]), report["smoke"]["warnings"]), ([], []))

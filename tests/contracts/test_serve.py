@@ -12,6 +12,7 @@ import http.server
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -420,6 +421,70 @@ class Sessions(unittest.TestCase):
         self.assertGreaterEqual((c["gc_passes"], c["gc_gen2_passes"]), (1, 1))
         self.assertEqual(c["gc_freezes"], 0)  # a quarter second is under the freeze interval
         self.assertIn("event loop late by", serve.client_line(c))
+
+    def test_timer_ticks_measure_lag_from_the_first_unread_expiration(self):
+        health = serve.ClientHealth()
+        interval = serve.LOOP_LAG_INTERVAL_S
+        health._due = 100.0
+        ticks = (1, 3, 1)
+        times = (100.0001, 100 + 3 * interval + 0.0001, 100 + 4 * interval + 0.0002)
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+            with mock.patch.object(serve.time, "perf_counter", side_effect=times):
+                for count in ticks:
+                    writer.write(count.to_bytes(8, sys.byteorder))
+                    health._read_ticks(reader.fileno())
+        self.assertEqual([when for when, _ in health.samples], list(times))
+        for (_, lag), expected in zip(health.samples, (0.0001, 2 * interval + 0.0001, 0.0002)):
+            self.assertAlmostEqual(lag, expected)
+
+    def test_mocked_timer_records_deadlines_across_stream_wakes(self):
+        # Replay 1.4 ms stream wakes and 0.1 ms timerfd dispatch latency on the same loop.
+        async def go(stream_in, stream_out, read_fd, write_fd):
+            loop = asyncio.get_running_loop()
+            health = serve.ClientHealth()
+            seen = asyncio.Event()
+            record = health._record
+
+            def record_tick(now, lag):
+                record(now, lag)
+                seen.set()
+
+            with (
+                mock.patch.object(serve, "periodic_timerfd", return_value=read_fd) as timer,
+                mock.patch.object(serve, "time") as clock,
+                mock.patch.object(health, "_record", record_tick),
+            ):
+                clock.perf_counter.return_value = 100.0
+                health.start()
+                try:
+                    timer.assert_called_once_with(100.0 + serve.LOOP_LAG_INTERVAL_S, serve.LOOP_LAG_INTERVAL_S)
+                    due, interval = timer.call_args.args
+                    next_stream = 100.0014
+                    for i in range(200):
+                        tick = due + i * interval + 0.0001
+                        while next_stream < tick:
+                            clock.perf_counter.return_value = next_stream
+                            loop.call_soon(stream_out.send, b"x")
+                            await loop.sock_recv(stream_in, 1)
+                            next_stream += 0.0014
+                        clock.perf_counter.return_value = tick
+                        os.write(write_fd, (1).to_bytes(8, sys.byteorder))
+                        await seen.wait()
+                        seen.clear()
+                finally:
+                    await health.stop()
+            return health.section()
+
+        with contextlib.ExitStack() as stack:
+            stream_in, stream_out = (stack.enter_context(sock) for sock in socket.socketpair())
+            stream_in.setblocking(False)
+            read_fd, write_fd = os.pipe()
+            stack.callback(os.close, write_fd)
+            # ClientHealth owns and closes the readable timer fd.
+            c = asyncio.run(asyncio.wait_for(go(stream_in, stream_out, read_fd, write_fd), timeout=10))
+        self.assertEqual(c["loop_lag_samples"], 200)
+        self.assertAlmostEqual(c["loop_lag_ms"]["mean"], 0.1)
 
     def test_a_loop_woken_by_cheap_stream_events_reads_no_lag(self):
         # Another process writes a byte about every 1.4 ms, as a server streams chunks at about 700 per second, and

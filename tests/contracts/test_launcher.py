@@ -655,6 +655,7 @@ class GpuRelease(unittest.TestCase):
         with (
             mock.patch.object(launcher.Handle, "_signal_group", return_value=False),
             mock.patch.object(launcher, "wait_for_report"),
+            mock.patch.object(launcher, "LEFT_HELD", set()),
             mock.patch.object(launcher, "unreleased_gpus", return_value=["0 (50000 MiB used)"]) as check,
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
