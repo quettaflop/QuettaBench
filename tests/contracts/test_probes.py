@@ -624,6 +624,21 @@ def test_vllm_allreduce_records_each_point_as_it_is_timed_so_a_crash_keeps_them(
     assert rows[1].value == {"vllm_us": 3.0, "nccl_us": 4.0}
 
 
+def test_reparallel_records_each_row_as_it_is_measured_so_a_crash_keeps_them():
+    probe, _ = import_torchrun_probe("reparallel")
+    with (
+        recorded_rows(probe) as rows,
+        mock.patch.object(probe, "_time_ms", side_effect=[1.0, 2.0, KeyboardInterrupt]),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        probe.main(["--gpu-label", "H100", "--switches", "2:1", "--weights-gb", "1", "2", "3"])
+    assert [(r.table, r.key["total_weight_gb"], r.value["comm_ms"]) for r in rows] == [
+        ("reparallel/H100_reshard.csv", "1.0", "1.0"),
+        ("reparallel/H100_reshard.csv", "2.0", "2.0"),
+    ]
+    assert rows[0].value["bytes_inter_per_gpu"] == "0"
+
+
 def test_moe_records_each_point_as_it_is_timed_so_a_crash_keeps_them():
     moe = import_without_torch("moe")
     argv = ["--gpu-label", "H100", "--geometries", "qwen3-30b-a3b", "--tp", "1", "--tokens", "1,2,4"]

@@ -547,7 +547,9 @@ def _write(rel: Path, by_probe: dict[str, list[Source]], out: Path, old: Source 
         newer = {_key(r, key) for s in sources if key for r in _read_csv(rel, s[1], s[2], key)[1]}
         _lost(rel, old, out, key, newer)
         return runs
-    if len(sources) == 1 and rel.suffix == ".csv":
+    # A sorted table's probe records rows as it measures them, so even one run's rows go through the union, which
+    # sorts them and keeps the last row on a key.
+    if len(sources) == 1 and rel.suffix == ".csv" and (probe, rel.parts[-2]) not in SORTED:
         _, table, run, _ = sources[0]
         _write_csv(out, *_read_csv(rel, table, run, key), table)
         return [run]

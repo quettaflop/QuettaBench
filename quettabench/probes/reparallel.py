@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from collections.abc import Iterator
 
 import numpy as np
 import torch
@@ -37,20 +38,18 @@ def _fit(rows: list[dict]) -> tuple[float, float]:
     return b0, bw
 
 
-def _emit(table: str, rows: list[dict]) -> None:
-    """The last row on a KEY wins."""
-    cells = {tuple(str(r[k]) for k in KEY): {k: str(r.get(k, 0)) for k in COLS} for r in rows}
-    for k in sorted(cells, key=lambda t: (t[0], int(t[1]), int(t[2]), int(t[3]), float(t[4]))):
-        row = cells[k]
-        emit(
-            ProbeRow(
-                "reparallel",
-                table,
-                {c: row[c] for c in KEY},
-                {c: row[c] for c in COLS if c not in KEY},
-                "host_wallclock",
-            )
+def _emit(table: str, row: dict) -> None:
+    """Every column as text, 0 where the mode has none; export sorts the rows and keeps the last on a KEY."""
+    cells = {k: str(row.get(k, 0)) for k in COLS}
+    emit(
+        ProbeRow(
+            "reparallel",
+            table,
+            {c: cells[c] for c in KEY},
+            {c: cells[c] for c in COLS if c not in KEY},
+            "host_wallclock",
         )
+    )
 
 
 def _time_ms(fn, iters: int) -> float:
@@ -138,34 +137,38 @@ def main(argv=None) -> bool:
             group_cache[k] = [dist.new_group(g) for g in _groups_of(k, world)]
         return group_cache[k]
 
-    out_rows: list[dict] = []
     if a.mode == "dp":
-        out_rows = _measure_dp(a, rank, world)
+        measured = _measure_dp(a, rank, world)
     elif a.mode == "ep":
-        out_rows = _measure_ep(a, rank, world)
+        measured = _measure_ep(a, rank, world)
     elif a.mode == "pp":
-        out_rows = _measure_pp(a, rank, world, _get_groups)
+        measured = _measure_pp(a, rank, world, _get_groups)
     elif a.mode == "kv":
-        out_rows = _measure_kv(a, rank, world, _get_groups)
+        measured = _measure_kv(a, rank, world, _get_groups)
     elif a.mode == "plan":
-        out_rows = _measure_plan(a, rank, world)
+        measured = _measure_plan(a, rank, world)
     elif a.mode == "cross_node":
-        out_rows = _measure_cross_node(a, rank, world)
+        measured = _measure_cross_node(a, rank, world)
     else:
-        out_rows = _measure_tp(a, rank, world, _get_groups)
+        measured = _measure_tp(a, rank, world, _get_groups)
+    default_stem = {
+        "tp": "reshard",
+        "dp": "reshard_dp",
+        "ep": "reshard_ep",
+        "pp": "reshard_pp",
+        "kv": "reshard_kv",
+        "plan": "reshard_plan",
+        "cross_node": "reshard_xnode",
+    }[a.mode]
+    stem = a.out_name or f"{a.gpu_label}_{default_stem}"
+    # Every rank steps the measurement together; rank 0 records each row before the next is measured.
+    out_rows: list[dict] = []
+    for row in measured:
+        if rank == 0:
+            _emit(f"reparallel/{stem}.csv", row)
+        out_rows.append(row)
 
     if rank == 0:
-        default_stem = {
-            "tp": "reshard",
-            "dp": "reshard_dp",
-            "ep": "reshard_ep",
-            "pp": "reshard_pp",
-            "kv": "reshard_kv",
-            "plan": "reshard_plan",
-            "cross_node": "reshard_xnode",
-        }[a.mode]
-        stem = a.out_name or f"{a.gpu_label}_{default_stem}"
-        _emit(f"reparallel/{stem}.csv", out_rows)
         print(f"\n{len(out_rows)} rows of reparallel/{stem}.csv")
         print(f"\nfit comm_ms = floor + bytes/bw   (mode={a.mode}, per GPU)")
         seen = []
@@ -182,9 +185,8 @@ def main(argv=None) -> bool:
     return rank == 0
 
 
-def _measure_tp(a, rank: int, world: int, _get_groups) -> list[dict]:
+def _measure_tp(a, rank: int, world: int, _get_groups) -> Iterator[dict]:
     """All-gather on tp down, discard on tp up."""
-    out_rows: list[dict] = []
     for sw in a.switches:
         p, q = (int(x) for x in sw.split(":"))
         if world % p or world % q:
@@ -235,7 +237,7 @@ def _measure_tp(a, rank: int, world: int, _get_groups) -> list[dict]:
                 "eff_gbps": round(eff, 2),
                 "pattern": pattern,
             }
-            out_rows.append(row)
+            yield row
             if rank == 0:
                 print(
                     f"tp{p}->tp{q} {pattern:9s} W={wgb:5.0f}GB  "
@@ -247,14 +249,12 @@ def _measure_tp(a, rank: int, world: int, _get_groups) -> list[dict]:
             if q < p:
                 del dst
             _timing.empty_cache()
-    return out_rows
 
 
-def _measure_dp(a, rank: int, world: int) -> list[dict]:
+def _measure_dp(a, rank: int, world: int) -> Iterator[dict]:
     """A fresh replica pulls its whole W/tp shard by P2P send, even->odd pairs at once."""
-    out_rows: list[dict] = []
     if world < 2:
-        return out_rows
+        return
     peer = rank ^ 1
     for tp in (1, 2, 4, 8):
         for wgb in a.weights_gb:
@@ -283,7 +283,7 @@ def _measure_dp(a, rank: int, world: int) -> list[dict]:
                 "eff_gbps": round(eff, 2),
                 "pattern": "p2p_bcast",
             }
-            out_rows.append(row)
+            yield row
             if rank == 0:
                 print(
                     f"dp replicate tp{tp} W={wgb:5.0f}GB  move {moved / 1e9:7.3f} GB/gpu"
@@ -292,15 +292,13 @@ def _measure_dp(a, rank: int, world: int) -> list[dict]:
                 )
             del buf
             _timing.empty_cache()
-    return out_rows
 
 
-def _measure_ep(a, rank: int, world: int) -> list[dict]:
+def _measure_ep(a, rank: int, world: int) -> Iterator[dict]:
     """all_to_all_single at GB scale; each GPU moves (ep-1)/ep of its expert bytes."""
-    out_rows: list[dict] = []
     ep = world
     if ep < 2:
-        return out_rows
+        return
     for wgb in a.weights_gb:
         chunk = int(wgb * 1e9 / ep) // ep
         chunk -= chunk % 4
@@ -326,7 +324,7 @@ def _measure_ep(a, rank: int, world: int) -> list[dict]:
             "eff_gbps": round(eff, 2),
             "pattern": "all_to_all",
         }
-        out_rows.append(row)
+        yield row
         if rank == 0:
             print(
                 f"ep restage ep{ep} W={wgb:5.0f}GB  move {moved / 1e9:7.3f} GB/gpu"
@@ -335,12 +333,10 @@ def _measure_ep(a, rank: int, world: int) -> list[dict]:
             )
         del src, dst
         _timing.empty_cache()
-    return out_rows
 
 
-def _measure_pp(a, rank: int, world: int, _get_groups) -> list[dict]:
+def _measure_pp(a, rank: int, world: int, _get_groups) -> Iterator[dict]:
     """Same all-gather as tp but over whole layers, to confirm the tp grid prices it."""
-    out_rows: list[dict] = []
     for sw in a.switches:
         p, q = (int(x) for x in sw.split(":"))
         if world % p or world % q or q >= p:
@@ -359,20 +355,18 @@ def _measure_pp(a, rank: int, world: int, _get_groups) -> list[dict]:
             comm_ms = _time_ms(_do, a.iters)
             moved = (k - 1) * in_bytes
             eff = moved / (comm_ms / 1e3) / 1e9 if comm_ms > 0 else 0.0
-            out_rows.append(
-                {
-                    "gpu": a.gpu_label,
-                    "world": world,
-                    "tp_from": p,
-                    "tp_to": q,
-                    "total_weight_gb": wgb,
-                    "k": k,
-                    "bytes_moved_per_gpu": moved,
-                    "comm_ms": round(comm_ms, 4),
-                    "eff_gbps": round(eff, 2),
-                    "pattern": "pp_allgather",
-                }
-            )
+            yield {
+                "gpu": a.gpu_label,
+                "world": world,
+                "tp_from": p,
+                "tp_to": q,
+                "total_weight_gb": wgb,
+                "k": k,
+                "bytes_moved_per_gpu": moved,
+                "comm_ms": round(comm_ms, 4),
+                "eff_gbps": round(eff, 2),
+                "pattern": "pp_allgather",
+            }
             if rank == 0:
                 print(
                     f"pp{p}->pp{q} W={wgb:5.0f}GB  move {moved / 1e9:7.3f} GB/gpu"
@@ -381,12 +375,10 @@ def _measure_pp(a, rank: int, world: int, _get_groups) -> list[dict]:
                 )
             del src, dst
             _timing.empty_cache()
-    return out_rows
 
 
-def _measure_kv(a, rank: int, world: int, _get_groups) -> list[dict]:
+def _measure_kv(a, rank: int, world: int, _get_groups) -> Iterator[dict]:
     """All-gather of a contiguous per-rank KV buffer."""
-    out_rows: list[dict] = []
     k = 2
     my_group = _get_groups(k)[rank // k]
     heads_per_rank = 1
@@ -403,20 +395,18 @@ def _measure_kv(a, rank: int, world: int, _get_groups) -> list[dict]:
         comm_ms = _time_ms(_do, a.iters)
         moved = (k - 1) * nbytes
         eff = moved / (comm_ms / 1e3) / 1e9 if comm_ms > 0 else 0.0
-        out_rows.append(
-            {
-                "gpu": a.gpu_label,
-                "world": world,
-                "tp_from": 4,
-                "tp_to": 2,
-                "total_weight_gb": round(tokens / 1e3, 3),
-                "k": tokens,
-                "bytes_moved_per_gpu": moved,
-                "comm_ms": round(comm_ms, 4),
-                "eff_gbps": round(eff, 2),
-                "pattern": "kv_allgather",
-            }
-        )
+        yield {
+            "gpu": a.gpu_label,
+            "world": world,
+            "tp_from": 4,
+            "tp_to": 2,
+            "total_weight_gb": round(tokens / 1e3, 3),
+            "k": tokens,
+            "bytes_moved_per_gpu": moved,
+            "comm_ms": round(comm_ms, 4),
+            "eff_gbps": round(eff, 2),
+            "pattern": "kv_allgather",
+        }
         if rank == 0:
             print(
                 f"kv reshard tok={tokens:>7}  move {moved / 1e9:7.3f} GB/gpu  {comm_ms:8.3f} ms  -> {eff:7.1f} GB/s",
@@ -424,18 +414,16 @@ def _measure_kv(a, rank: int, world: int, _get_groups) -> list[dict]:
             )
         del src, dst
         _timing.empty_cache()
-    return out_rows
 
 
-def _measure_cross_node(a, rank: int, world: int) -> list[dict]:
+def _measure_cross_node(a, rank: int, world: int) -> Iterator[dict]:
     """Launch with torchrun --nnodes=2."""
     gpn = int(os.environ.get("LOCAL_WORLD_SIZE", world))
     n_nodes = world // gpn
-    out_rows: list[dict] = []
     if n_nodes < 2:
         if rank == 0:
             print("cross_node mode needs --nnodes >= 2; nothing to measure", flush=True)
-        return out_rows
+        return
     node, local = rank // gpn, rank % gpn
 
     npairs_axis = [n for n in (1, 2, 4, 8) if n <= gpn]
@@ -463,21 +451,19 @@ def _measure_cross_node(a, rank: int, world: int) -> list[dict]:
                     f"-> {eff:6.1f} GB/s per pair ({eff * npairs:6.1f} aggregate)",
                     flush=True,
                 )
-            out_rows.append(
-                {
-                    "gpu": a.gpu_label,
-                    "world": world,
-                    "tp_from": npairs,
-                    "tp_to": npairs,
-                    "total_weight_gb": wgb,
-                    "k": npairs,
-                    "bytes_moved_per_gpu": nbytes,
-                    "comm_ms": round(comm_ms, 4),
-                    "eff_gbps": round(eff, 2),
-                    "pattern": f"xpair{npairs}",
-                    "bytes_inter_per_gpu": nbytes,
-                }
-            )
+            yield {
+                "gpu": a.gpu_label,
+                "world": world,
+                "tp_from": npairs,
+                "tp_to": npairs,
+                "total_weight_gb": wgb,
+                "k": npairs,
+                "bytes_moved_per_gpu": nbytes,
+                "comm_ms": round(comm_ms, 4),
+                "eff_gbps": round(eff, 2),
+                "pattern": f"xpair{npairs}",
+                "bytes_inter_per_gpu": nbytes,
+            }
             if buf is not None:
                 del buf
             _timing.empty_cache()
@@ -501,24 +487,21 @@ def _measure_cross_node(a, rank: int, world: int) -> list[dict]:
                 f"xallgather k=2 x{gpn}  {wgb:5.1f} GB moved/gpu  {comm_ms:8.3f} ms  -> {eff:6.1f} GB/s per gpu",
                 flush=True,
             )
-        out_rows.append(
-            {
-                "gpu": a.gpu_label,
-                "world": world,
-                "tp_from": 2,
-                "tp_to": 1,
-                "total_weight_gb": wgb,
-                "k": 2,
-                "bytes_moved_per_gpu": nbytes,
-                "comm_ms": round(comm_ms, 4),
-                "eff_gbps": round(eff, 2),
-                "pattern": "xallgather",
-                "bytes_inter_per_gpu": nbytes,
-            }
-        )
+        yield {
+            "gpu": a.gpu_label,
+            "world": world,
+            "tp_from": 2,
+            "tp_to": 1,
+            "total_weight_gb": wgb,
+            "k": 2,
+            "bytes_moved_per_gpu": nbytes,
+            "comm_ms": round(comm_ms, 4),
+            "eff_gbps": round(eff, 2),
+            "pattern": "xallgather",
+            "bytes_inter_per_gpu": nbytes,
+        }
         del src, dst
         _timing.empty_cache()
-    return out_rows
 
 
 _UNITS = 24
@@ -583,9 +566,8 @@ def _coalesce_runs(unit_peer: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return runs
 
 
-def _measure_plan(a, rank: int, world: int) -> list[dict]:
+def _measure_plan(a, rank: int, world: int) -> Iterator[dict]:
     """Relabel GPUs, then time P2P moves of the byte ranges each GPU lacks."""
-    out_rows: list[dict] = []
     gpn = int(os.environ.get("LOCAL_WORLD_SIZE", world))
     n_cells = _UNITS * _UNITS
     for pid, spec in enumerate(a.plans):
@@ -640,21 +622,19 @@ def _measure_plan(a, rank: int, world: int) -> list[dict]:
             moved = float(local[0].item())
             inter = float(local[1].item())
             eff = moved / (comm_ms / 1e3) / 1e9 if (moved and comm_ms > 0) else 0.0
-            out_rows.append(
-                {
-                    "gpu": a.gpu_label,
-                    "world": world,
-                    "tp_from": pid,
-                    "tp_to": pid,
-                    "total_weight_gb": wgb,
-                    "k": pid,
-                    "bytes_moved_per_gpu": moved,
-                    "comm_ms": round(comm_ms, 4),
-                    "eff_gbps": round(eff, 2),
-                    "pattern": f"plan:{spec}",
-                    "bytes_inter_per_gpu": inter,
-                }
-            )
+            yield {
+                "gpu": a.gpu_label,
+                "world": world,
+                "tp_from": pid,
+                "tp_to": pid,
+                "total_weight_gb": wgb,
+                "k": pid,
+                "bytes_moved_per_gpu": moved,
+                "comm_ms": round(comm_ms, 4),
+                "eff_gbps": round(eff, 2),
+                "pattern": f"plan:{spec}",
+                "bytes_inter_per_gpu": inter,
+            }
             if rank == 0:
                 print(
                     f"plan {spec:22s} W={wgb:5.0f}GB  move {moved / 1e9:7.3f} GB/gpu"
@@ -663,7 +643,6 @@ def _measure_plan(a, rank: int, world: int) -> list[dict]:
                 )
             del recv_bufs, send_bufs
             _timing.empty_cache()
-    return out_rows
 
 
 if __name__ == "__main__":
