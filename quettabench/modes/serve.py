@@ -30,6 +30,7 @@ from ..metrics.summary import (
     PERCENTILE_METHOD,
     SPEC_NOT_TOTALLED,
     BenchmarkSummary,
+    RequestResult,
     acceptance,
     aggregate,
     aggregate_per_turn,
@@ -177,6 +178,25 @@ def enforce_output_length(mode, request, result):
         result.error_kind = "short_output"
 
 
+async def gather_cancel_on_error(*aws):
+    """asyncio.gather, except that the first error cancels the others: a run that stops sends nothing more."""
+    tasks = [asyncio.ensure_future(a) for a in aws]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+def abort_on_client_error(result):
+    """A client_error is qbench failing its own request, which no server causes: the run stops at the first one
+    rather than measure on with a broken client."""
+    if result.error_kind == "client_error":
+        raise RunAborted(f"ABORT: the client failed a request: {result.error}")
+
+
 async def warmup(trace, driver, mode, count, multi_turn):
     """So connections exist before timing; abort when none succeeds."""
     if multi_turn and not mode.reset_prefix_cache:
@@ -192,6 +212,9 @@ async def warmup(trace, driver, mode, count, multi_turn):
             return await driver.send(request, **sampling(mode, request))
 
     results = await asyncio.gather(*(one(r) for r in trace.warmup_requests(count)), return_exceptions=True)
+    for r in results:
+        if isinstance(r, RequestResult):
+            abort_on_client_error(r)
     ok = sum(1 for r in results if not isinstance(r, BaseException) and r is not None and r.success)
     print(f"Warmup done: {ok}/{len(results)} succeeded.")
     if ok == 0:
@@ -250,8 +273,9 @@ async def replay(trace, driver, mode, emit, offsets, request_id, executed, plan=
             result.excluded_from_summary = True
         emit(request, result)
         rows[i] = (request, result)
+        abort_on_client_error(result)
 
-    await asyncio.gather(*(dispatch(i, r, t) for i, (r, t) in enumerate(zip(reqs, offsets))))
+    await gather_cancel_on_error(*(dispatch(i, r, t) for i, (r, t) in enumerate(zip(reqs, offsets))))
     fail = sum(1 for _, r in rows if not r.success)
     if fail > 0 and fail >= len(reqs) * 0.9:
         raise RunAborted(
@@ -1456,6 +1480,7 @@ class SessionDispatcher:
         self.served.append((request, result))
         self.last_done[sid] = result.completed_at_s
         self.emit(request, result)
+        abort_on_client_error(result)
         return result
 
     def _record(self, request, result):
@@ -1540,7 +1565,7 @@ class SessionDispatcher:
             await sleep_until_elapsed(self.start, arrive_at_s)
             await self._turns(turns, lambda r: next(counter), arrive_at_s)
 
-        await asyncio.gather(*[session(s, t) for s, t in zip(self.sessions, arrivals)])
+        await gather_cancel_on_error(*[session(s, t) for s, t in zip(self.sessions, arrivals)])
         done = [r for v in self.by_turn.values() for r in v if r is not None]
         if done and not any(r.success for r in done):
             raise RunAborted(f"ABORT: all {len(done)} requests failed. First error: {first_error(done)}")
@@ -1579,7 +1604,7 @@ class SessionDispatcher:
                 self.agent_of[sid] = agent
                 self.free_agents.append(agent)
 
-        await asyncio.gather(*[session(s, k) for k, s in enumerate(self.sessions)])
+        await gather_cancel_on_error(*[session(s, k) for k, s in enumerate(self.sessions)])
         results = [r for v in self.by_turn.values() for r in v]
         if results and not any(r is not None and r.success for r in results):
             raise RunAborted(f"ABORT: All {len(results)} requests failed. First error: {first_error(results)}")
@@ -1636,7 +1661,7 @@ class SessionDispatcher:
                 continue
             print(f"  Turn {turn + 1}/{self.max_turns}: dispatching {len(batch)} requests...")
             offset = sum(len(v) for v in self.by_turn.values())
-            completed = await asyncio.gather(*[self._dispatch(r, offset + i) for i, r in enumerate(batch)])
+            completed = await gather_cancel_on_error(*[self._dispatch(r, offset + i) for i, r in enumerate(batch)])
             if not any(r is not None and r.success for r in completed):
                 raise RunAborted(
                     f"ABORT: All {len(completed)} requests in turn {turn + 1} "

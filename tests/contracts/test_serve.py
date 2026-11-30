@@ -1511,6 +1511,41 @@ class ModelConfig(unittest.TestCase):
             self.assertEqual(serve.resolve_kv_bytes_per_token(EngineCfg(model=model)), 131072)
 
 
+class ClientErrors(unittest.TestCase):
+    """No server causes a client_error, so the first one stops the run instead of finishing it partial."""
+
+    class Buggy(TimedDriver):
+        def __init__(self, bad_send):
+            super().__init__()
+            self.bad_send = bad_send
+
+        async def send(self, request, **kw):
+            if len(self.sent) == self.bad_send:
+                self.sent.append(request)
+                return RequestResult(success=False, e2el=0.0, error="KeyError: 'choices'", error_kind="client_error")
+            return await super().send(request, **kw)
+
+    def test_the_first_client_error_aborts_the_run(self):
+        for name, trace in (("single turn", single_trace(6)), ("sessions", recorded_trace(3, 2))):
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                driver = self.Buggy(bad_send=1)
+                code, out = run(trace, driver, ModeCfg(concurrency=1, warmup=0), results_dir=td)
+                status = json.loads((Path(td) / "run.json").read_text())["run_status"]
+                rows = (Path(td) / "requests.jsonl").read_text().splitlines()
+                self.assertEqual(code, 1)
+                self.assertEqual(
+                    status, {"status": "aborted", "reason": "ABORT: the client failed a request: KeyError: 'choices'"}
+                )
+                self.assertEqual((len(driver.sent), len(rows)), (2, 2))  # nothing sent after it; its row is kept
+
+    def test_a_client_error_in_warmup_aborts_before_the_measured_pass(self):
+        driver = self.Buggy(bad_send=0)
+        code, out = run(single_trace(6), driver, ModeCfg(concurrency=1, warmup=2))
+        self.assertEqual(code, 1)
+        self.assertIn("ABORT: the client failed a request: KeyError: 'choices'", out)
+        self.assertEqual(len(driver.sent), 2)
+
+
 class GridRunOverHttp(unittest.TestCase):
     def test_smoke_grid_end_to_end(self):
         with tempfile.TemporaryDirectory() as td, helpers.serve() as (endpoint, posts):
