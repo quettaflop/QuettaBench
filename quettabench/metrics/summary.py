@@ -127,7 +127,7 @@ TPOT_RULE = "(e2el - ttft) / (n - 1)"
 
 def tpot_ms(result) -> float | None:
     """The one TPOT every summary, bound and window reads, in ms; None under 2 output tokens. vllm bench serve's
-    rule (serve.py:624-628 in v0.31.0): (latency - ttft) / (output tokens - 1)."""
+    rule (benchmarks/serve.py:654-658 in v0.34.0): (latency - ttft) / (output tokens - 1)."""
     return None if result.tpot is None else result.tpot * 1000
 
 
@@ -726,9 +726,9 @@ def steady_section(
     )
     series = {
         "ttft_ms": [r.ttft * 1000 for r in inside if r.ttft is not None],
-        # (E2E - TTFT) / (output tokens - 1) per request: AIPerf's and AgentX's inter-token latency.
+        # (E2E - TTFT) / (output tokens - 1) per request, vllm bench serve's TPOT.
         "tpot_ms": [tpot for r in inside if (tpot := tpot_ms(r)) is not None],
-        # Gaps between streamed chunks, pooled: AIPerf's inter-chunk latency, not its ITL.
+        # Chunk gaps, every request's pooled: AIPerf's inter-chunk latency.
         "chunk_gap_ms": [t * 1000 for r in inside for t in (r.itl or [])],
     }
     for name, values in series.items():

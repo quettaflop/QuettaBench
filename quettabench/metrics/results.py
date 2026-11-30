@@ -245,10 +245,10 @@ NEW_FIELDS = (
 def jsonl_row(r, **extra):
     row = {
         "success": r.success,
-        "ttft_ms": _ms(r.ttft) if r.ttft else None,
-        "tpot_ms": _ms(r.tpot) if r.tpot else None,
+        "ttft_ms": _ms(r.ttft) if r.ttft is not None else None,
+        "tpot_ms": _ms(r.tpot) if r.tpot is not None else None,
         "itl_ms": [_ms(t) for t in r.itl] if r.itl else [],
-        "e2el_ms": _ms(r.e2el) if r.e2el else None,
+        "e2el_ms": _ms(r.e2el) if r.e2el is not None else None,
         "input_tokens": r.input_tokens,
         "output_tokens": r.output_tokens,
         "error": r.error,

@@ -83,6 +83,12 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(rows[0]["ttft_basis"], "slot")
         self.assertEqual(rows[0], results.jsonl_row(result(0, ttft_basis="slot")))
 
+    def test_a_tpot_of_zero_is_written_as_zero_not_missing(self):
+        # A tool call the server's parser held and released whole: one output chunk, so e2el ends at the first token.
+        held = RequestResult(success=True, ttft=2.0, e2el=2.0, output_tokens=40, usage_reported=True)
+        row = results.jsonl_row(held)
+        self.assertEqual((row["ttft_ms"], row["tpot_ms"], row["e2el_ms"]), (2000.0, 0.0, 2000.0))
+
     def test_set_fields_and_extra_are_written(self):
         r = result(0, ttft_basis="arrival", accepted_tokens=3)
         self.assertNotIn("cell", results.jsonl_row(r))
