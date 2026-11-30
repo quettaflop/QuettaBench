@@ -278,7 +278,7 @@ def run_probe(cfg, out):
     argv = [*shlex.split(cfg.mode.probe_args), "--out", str(out)]
     writer = RunWriter(out, cfg)
     try:
-        gpus = cfg.hardware.visible_devices or launcher.idle_gpus(device_count(cfg.engine), cfg.hardware.backend)
+        gpus = launcher.idle_gpus(device_count(cfg.engine), cfg.hardware.backend, pinned=cfg.hardware.visible_devices)
         env_map.export({"CUDA_VISIBLE_DEVICES": gpus})
         writer.provenance["launch_env"] = {"CUDA_VISIBLE_DEVICES": gpus}
         probe = importlib.import_module(f"quettabench.probes.{cfg.mode.probe}")
@@ -359,8 +359,9 @@ def run_one(cfg, out, exported=None, server=None, keep=False, allow_unverified=F
     exported = set() if exported is None else exported
     if cfg.mode.mode == "probe":
         return run_probe(cfg, out)
-    # Opened first so a run that raises still leaves run.json.
+    # Opened first so a run that raises still leaves run.json, with the GPU it was to run on when one can be read.
     writer = RunWriter(out, cfg)
+    writer.provenance["gpu"] = launcher.accelerator(cfg.hardware.backend)[0]
     try:
         return serve_one(cfg, out, exported, writer, server, keep, allow_unverified)
     except BaseException as e:
@@ -418,14 +419,18 @@ def end_window(window, writer, out):
 def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverified=False):
     """keep leaves the server up and returns its Handle; the caller stops it."""
     adapter = base.get(cfg.engine.name)
-    if cfg.engine.nsys_start_s is not None and isinstance(server, launcher.Handle):
+    shared = isinstance(server, launcher.Handle)
+    if cfg.engine.nsys_start_s is not None and shared:
         raise ConfigError(f"{cfg.run_name}: engine.nsys_start_s needs a server of its own; this one is shared")
     spec = adapter.translate(cfg, out)
     attached = adapter.needs_server(cfg) and cfg.hardware.launcher == "attach"
-    # An attached server already holds its GPUs, so none are picked for it.
-    gpus = cfg.hardware.visible_devices or (
-        "" if attached else launcher.idle_gpus(device_count(cfg.engine), cfg.hardware.backend)
-    )
+    # A shared or attached server already holds its GPUs, so none are picked for it.
+    if shared:
+        gpus = server.devices
+    elif attached:
+        gpus = cfg.hardware.visible_devices or ""
+    else:
+        gpus = launcher.idle_gpus(device_count(cfg.engine), cfg.hardware.backend, pinned=cfg.hardware.visible_devices)
     backend = "docker" if in_docker(cfg, adapter) else "local"
     pins = {k: v for k, v in cfg.hardware.collective.items() if v}
     visible, unset = launcher.visible_env(cfg.hardware.backend, gpus)
@@ -451,7 +456,6 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
         writer.provenance.update(weights_revision=weights, weights_revision_why=why)
     # Build the trace first so a bad workload fails before a long load.
     trace = build_trace(cfg, allow_unverified=allow_unverified) if adapter.needs_server(cfg) else None
-    shared = isinstance(server, launcher.Handle)
     if shared:
         handle = server
         out.mkdir(parents=True, exist_ok=True)
@@ -535,6 +539,22 @@ def clear_run_dir(out, overwrite, results_dir):
     shutil.rmtree(aside)
 
 
+def refuse_held_pins(cfgs):
+    """Refuse pinned cuda GPUs (hardware.visible_devices) another process holds, once, before the first point: a later
+    point would find this process's own CUDA context on them (an in-process engine, a probe). An attached server's
+    GPUs are its own."""
+    pinned = {
+        c.hardware.visible_devices
+        for c in cfgs
+        if c.hardware.visible_devices
+        and c.hardware.backend == "cuda"
+        and (c.mode.mode == "probe" or c.hardware.launcher != "attach")
+    }
+    held = [f"{p}: GPU {', '.join(busy)}" for p in sorted(pinned) if (busy := launcher.busy_gpus(p))]
+    if held:
+        raise ConfigError(f"hardware.visible_devices={'; '.join(held)}; free them or pin GPUs nothing else holds")
+
+
 def failure(cfg, e) -> Failed:
     """The Failed entry of a point that raised e, as its run.json records it; a crash prints its traceback too."""
     if isinstance(e, RunStopped):
@@ -568,6 +588,7 @@ def prepare_runs(cfgs, results_dir="results", overwrite=False):
         if cfg.mode.mode == "probe":
             check_probe(cfg)
     refuse_mixed_in_process(cfgs)
+    refuse_held_pins(cfgs)
     for cfg in cfgs:
         clear_run_dir(Path(results_dir) / cfg.run_name, overwrite, results_dir)
 

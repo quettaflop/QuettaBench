@@ -264,6 +264,16 @@ class LoaderRules(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "engine.prefix_caching=True contradicts"):
             self.load({"mode": {"serve_profile": "stress-test"}, "engine": {"prefix_caching": True}})
 
+    def test_pinned_gpus_too_few_for_the_engine_are_refused_at_load(self):
+        with self.assertRaisesRegex(ConfigError, r"visible_devices=3 names 1 GPUs; the engine runs on 2"):
+            self.load({"engine": {"tp": 2}, "hardware": {"visible_devices": "3"}})
+        with self.assertRaisesRegex(ConfigError, "names 2 GPUs; the engine runs on 4"):
+            self.load({"engine": {"tp": 2, "pp": 2}, "hardware": {"visible_devices": "4,5"}})
+        self.assertEqual(self.one({"engine": {"tp": 2}, "hardware": {"visible_devices": "1,0"}}).engine.tp, 2)
+        # An attached server holds its own GPUs.
+        attached = {"engine": {"tp": 2}, "hardware": {"visible_devices": "3", "launcher": "attach"}}
+        self.assertEqual(self.one(attached).hardware.visible_devices, "3")
+
     def test_workload_profile_turns_on_prefix_caching(self):
         cfg = self.one({"workload": {"source": "chat-singleturn"}})
         self.assertEqual((cfg.engine.prefix_caching, cfg.origins["engine.prefix_caching"]), (True, "profile"))

@@ -607,17 +607,41 @@ class NoProxy(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
 
 
+SMI = "0, GPU-a0, 70000\n1, GPU-b1, 3\n2, GPU-c2, 999\n3, GPU-d3, 1000\n"
+
+
 class IdleGpus(unittest.TestCase):
-    def test_non_cuda_takes_the_first_n(self):
+    def test_non_cuda_takes_the_pinned_devices_else_the_first_n(self):
         self.assertEqual(launcher.idle_gpus(3, "rocm"), "0,1,2")
         self.assertEqual(launcher.idle_gpus(2, "cpu"), "0,1")
+        self.assertEqual(launcher.idle_gpus(2, "rocm", pinned="4,5"), "4,5")
 
     def test_cuda_picks_gpus_under_1000_mib(self):
-        smi = "0, 70000 MiB\n1, 3 MiB\n2, 999 MiB\n3, 1000 MiB\n"
-        with mock.patch.object(launcher.subprocess, "run", return_value=mock.Mock(stdout=smi)):
+        with mock.patch.object(launcher.subprocess, "run", return_value=mock.Mock(stdout=SMI)) as smi:
             self.assertEqual(launcher.idle_gpus(2, "cuda"), "1,2")
             with self.assertRaisesRegex(RuntimeError, "NEED 3 FREE GPUS, have: 1 2"):
                 launcher.idle_gpus(3, "cuda")
+        self.assertIn("--query-gpu=index,uuid,memory.used", smi.call_args.args[0])
+
+    def test_pinned_gpus_are_taken_as_named(self):
+        # Whether another process holds them is checked once before a matrix (runner.refuse_held_pins): checked here,
+        # a later point would find this process's own CUDA context on them. The loader refuses too few.
+        with mock.patch.object(launcher.subprocess, "run") as smi:
+            self.assertEqual(launcher.idle_gpus(2, "cuda", pinned="1,0"), "1,0")
+            self.assertEqual(launcher.idle_gpus(1, "cuda", pinned="GPU-b1"), "GPU-b1")
+        smi.assert_not_called()
+
+    def test_a_launch_records_the_gpus_it_started_on(self):
+        spec = LaunchSpec(adapter="x", server_argv=("x",), port=free_port())
+        proc = mock.Mock(pid=4242, **{"poll.return_value": None})
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(launcher.subprocess, "Popen", return_value=proc),
+            mock.patch.object(launcher, "wait_healthy"),
+            mock.patch.object(launcher, "accelerator", return_value=("H200", None)),
+        ):
+            handle = launcher.start(spec, td, gpus="2,3")
+        self.assertEqual(handle.devices, "2,3")
 
 
 def tools_on_path(td, **outputs):
@@ -667,8 +691,10 @@ class Backends(unittest.TestCase):
             ],
             env={},
         )
+        idle = [(str(i), f"GPU-{i}", 0.0) for i in range(2)]
         with (
             mock.patch.object(runner.launcher, "start") as start,
+            mock.patch.object(runner.launcher, "gpu_memory", return_value=idle),
             mock.patch.object(runner, "build_trace"),
             mock.patch.object(runner.serve, "run"),
             tempfile.TemporaryDirectory() as td,

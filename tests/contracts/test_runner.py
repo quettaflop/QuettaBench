@@ -18,7 +18,7 @@ import yaml
 
 from quettabench import cli, profiler, runner
 from quettabench.config import loader
-from quettabench.config.schema import ConfigError
+from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.engines import launcher
 from quettabench.engines.base import LaunchSpec
 from quettabench.workloads.sessions import TrajectorySessionTrace
@@ -103,7 +103,9 @@ class GpuPick(unittest.TestCase):
         )
         with (
             mock.patch.object(runner.base, "get", return_value=adapter),
-            mock.patch.object(runner.launcher, "idle_gpus", return_value="3,5") as idle,
+            mock.patch.object(
+                runner.launcher, "idle_gpus", side_effect=lambda n, b, pinned=None: pinned or "3,5"
+            ) as idle,
             mock.patch.object(runner.env_map, "export") as export,
             mock.patch.object(runner, "build_trace"),
             mock.patch.object(runner, "RunWriter"),
@@ -118,9 +120,9 @@ class GpuPick(unittest.TestCase):
         gpus, idle = self.child_env("engine.pp=2")
         self.assertEqual((gpus, idle.args), ("3,5", (4, "cuda")))
 
-    def test_caller_devices_win(self):
+    def test_caller_devices_win_once_they_are_seen_idle(self):
         gpus, idle = self.child_env("hardware.visible_devices=6,7")
-        self.assertEqual((gpus, idle), ("6,7", None))
+        self.assertEqual((gpus, idle.kwargs["pinned"]), ("6,7", "6,7"))
 
 
 class ReuseServer(unittest.TestCase):
@@ -216,7 +218,7 @@ class MatrixEnv(unittest.TestCase):
         idle = {1: "4", 2: "6,7"}
         with (
             scratch_configs("sweep", run) as (path, td),
-            mock.patch.object(runner.launcher, "idle_gpus", side_effect=lambda n, backend: idle[n]),
+            mock.patch.object(runner.launcher, "idle_gpus", side_effect=lambda n, backend, pinned=None: idle[n]),
             mock.patch.object(runner.launcher, "start") as start,
             mock.patch.object(runner.env_map, "export") as export,
             mock.patch.object(runner, "build_trace"),
@@ -731,13 +733,13 @@ class ProbeMode(unittest.TestCase):
                 mock.patch.dict(os.environ, {}, clear=True),
                 mock.patch.dict(sys.modules, {"quettabench.probes.fake": mock.Mock()}),
                 mock.patch.object(runner.importlib, "import_module", side_effect=import_probe),
-                mock.patch.object(launcher, "idle_gpus", return_value=idle) as idle_gpus,
+                mock.patch.object(launcher, "idle_gpus", side_effect=lambda n, b, pinned=None: pinned or idle) as pick,
             ):
                 runner.main(path, results_dir=td / "results", allow_unverified=True)
                 doc = json.loads((td / "results" / "p" / "run.json").read_text())
             self.assertEqual(seen.pop(), gpus)
             self.assertEqual(doc["provenance"]["launch_env"], {"CUDA_VISIBLE_DEVICES": gpus})
-            self.assertEqual(idle_gpus.called, idle is not None)
+            self.assertEqual(pick.call_args.kwargs["pinned"], hardware.get("visible_devices"))
 
     def test_a_run_dir_with_a_run_is_refused_without_overwrite(self):
         run = {"mode": {"mode": "probe", "probe": "fake"}}
@@ -928,6 +930,24 @@ SWEEP = {
 }
 
 
+class PinnedGpus(unittest.TestCase):
+    def test_pinned_gpus_another_process_holds_are_refused_once_before_the_first_point(self):
+        def cfg(devices, launch="local", name="p"):
+            hardware = HardwareCfg(backend="cuda", visible_devices=devices, launcher=launch)
+            return Config(EngineCfg(), WorkloadCfg(), ModeCfg(), hardware, run_name=name)
+
+        smi = mock.Mock(stdout="0, GPU-a0, 70000\n1, GPU-b1, 3\n")
+        with mock.patch.object(launcher.subprocess, "run", return_value=smi) as run:
+            runner.refuse_held_pins([cfg("1"), cfg("1", name="q"), cfg("0", "attach")])
+            looks = run.call_count  # one look per pinned list; an attached server's GPU is its own
+            with self.assertRaisesRegex(
+                ConfigError,
+                r"visible_devices=1,0: GPU 0 \(70000 MiB used\); 7: GPU 7 \(nvidia-smi lists no such GPU\); free",
+            ):
+                runner.refuse_held_pins([cfg("1,0"), cfg("7")])
+        self.assertEqual(looks, 1)
+
+
 class KeepGoing(unittest.TestCase):
     """A matrix runs every point: one that stops is recorded in its run.json, listed at the end and makes the exit
     non-zero. Ctrl-C, SIGTERM and SIGHUP still stop the whole matrix."""
@@ -1007,6 +1027,34 @@ class KeepGoing(unittest.TestCase):
         got = self.sweep(lambda writer: writer.stop(None, "aborted", "ABORT: x", 1), reuse=True)
         self.assertEqual(got["ran"], [1, 4, 16])
         self.assertEqual((got["started"], got["stopped"]), (2, 2))
+
+
+class ServerChecks(unittest.TestCase):
+    """How a run observes the server it starts or reuses."""
+
+    def test_a_point_on_a_shared_server_takes_that_servers_gpus(self):
+        # A pick would see them held by the shared server itself and refuse them, or record others.
+        for pinned in ("", "3"):
+            (cfg,) = loader.load(
+                RUNS[0].with_name("llama.yaml"),
+                ["engine.model=/w", f"hardware.visible_devices={pinned or 'null'}", "hardware.backend=cuda"]
+                + ["mode.grid=null"],
+                env={},
+            )
+            writer = mock.Mock(provenance={})
+            with (
+                self.subTest(pinned=pinned),
+                tempfile.TemporaryDirectory() as td,
+                mock.patch.object(runner.launcher, "idle_gpus") as pick,
+                mock.patch.object(runner.observe, "observe_server", return_value={"log_failures": None}),
+                mock.patch.object(runner, "build_trace"),
+                mock.patch.object(runner.serve, "run"),
+            ):
+                shared = handle_at(None, td)
+                shared.devices = "3"
+                runner.serve_one(cfg, Path(td, "run"), set(), writer, server=shared)
+            pick.assert_not_called()
+            self.assertEqual(writer.provenance["launch_env"]["CUDA_VISIBLE_DEVICES"], "3")
 
 
 class SignalUnwind(unittest.TestCase):

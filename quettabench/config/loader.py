@@ -21,6 +21,7 @@ from quettabench.config.schema import (
     GridCfg,
     check_ep_legal,
     default_values,
+    device_count,
     dict_field,
     parse_serving_style,
 )
@@ -505,7 +506,14 @@ def _resolve(upper, configs, grids, step_points, detect, allow_unverified, where
         _apply(values, origins, layer, origin)
     values["hardware.backend"], values["hardware.link_profile"] = backend, profile
     _validate(values, origins, allow_unverified, where)
-    return _build(values, origins, _grid(values, grids, step_points, where))
+    cfg = _build(values, origins, _grid(values, grids, step_points, where))
+    pinned, need = cfg.hardware.visible_devices, device_count(cfg.engine)
+    # An attached server already holds its GPUs; every other point launches on the pinned ones.
+    if pinned and (cfg.mode.mode == "probe" or cfg.hardware.launcher != "attach") and len(pinned.split(",")) < need:
+        raise ConfigError(
+            f"{where}: hardware.visible_devices={pinned} names {len(pinned.split(','))} GPUs; the engine runs on {need}"
+        )
+    return cfg
 
 
 def check_run_name(name, where):

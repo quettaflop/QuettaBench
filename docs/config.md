@@ -9,6 +9,7 @@ An axis is a dotted path with a list of choices, as in `mode.concurrency: [8, 32
 Paths joined by `+` are one axis that moves together: each choice lists one value per path, as in `mode.concurrency+engine.max_running: [[8, 64], [32, 256]]`.
 Each point gets its own `results/<run>/`, named by the run name and the point's values.
 A point that fails is recorded in its `run.json`, a `FAILED <run> (<status>): <reason>` line is printed at once, and the next point runs; the run exits with the first failed point's code. A probe that exits on its own (bad `probe_args`, a device it refuses) fails its point. Ctrl-C, SIGTERM and SIGHUP stop every point.
+Pinned GPUs (`hardware.visible_devices`) that another process holds are refused once, before the first point; a list shorter than the engine's GPU count is refused.
 
 ## Overrides
 

@@ -26,6 +26,10 @@ FOREIGN_GRACE_S = 10
 # nsys hands a capture to an importer that writes the report after the server's process group is gone; a capture of a
 # long serve run takes minutes.
 NSYS_REPORT_WAIT_S = 1800
+# memory.used under which a GPU counts as free.
+IDLE_MIB = 1000
+# Chosen, not measured: nvidia-smi answers within a second on a working host, and a hung driver must not hang a run.
+NVIDIA_SMI_TIMEOUT_S = 60
 
 # http_proxy would route local or cluster-private endpoints through a proxy that answers 403.
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -47,6 +51,7 @@ class Handle:
     container_id: str = ""
     backend: str = "cuda"
     nsys_report: str = ""  # the -o path of an nsys capture armed at launch
+    devices: str = ""  # the GPUs it was started on, as CUDA_VISIBLE_DEVICES names them
 
     def stop(self, grace_s=30):
         """SIGKILL what is left after grace_s; a container gets `docker stop` and removal. An nsys capture is waited
@@ -321,17 +326,37 @@ def device_flags(backend, gpus):
     return ["--gpus", f'"device={gpus}"']
 
 
-def idle_gpus(n, backend):
-    """Other backends have no busy check and take 0..n-1."""
-    if backend != "cuda":
-        return ",".join(str(i) for i in range(n))
+def gpu_memory():
+    """(index, uuid, MiB used) per cuda GPU, from nvidia-smi."""
     rows = subprocess.run(
-        ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader"],
+        ["nvidia-smi", "--query-gpu=index,uuid,memory.used", "--format=csv,noheader,nounits"],
         capture_output=True,
         text=True,
         check=True,
+        timeout=NVIDIA_SMI_TIMEOUT_S,
     ).stdout.splitlines()
-    ids = [index for index, used in (row.split(", ") for row in rows if row) if float(used.split()[0]) < 1000]
+    return [(index, uuid, float(mib)) for index, uuid, mib in (map(str.strip, row.split(",")) for row in rows if row)]
+
+
+def busy_gpus(devices) -> list[str]:
+    """The GPUs of a CUDA_VISIBLE_DEVICES list (indices or UUIDs) that are in use or that nvidia-smi does not list."""
+    used = {name: mib for index, uuid, mib in gpu_memory() for name in (index, uuid)}
+    busy = []
+    for device in (d.strip() for d in devices.split(",")):
+        if device not in used:
+            busy.append(f"{device} (nvidia-smi lists no such GPU)")
+        elif used[device] >= IDLE_MIB:
+            busy.append(f"{device} ({used[device]:.0f} MiB used)")
+    return busy
+
+
+def idle_gpus(n, backend, pinned=None):
+    """The pinned device list or the first n idle devices. The runner checks pinned GPUs before starting its matrix."""
+    if pinned:
+        return pinned
+    if backend != "cuda":
+        return ",".join(str(i) for i in range(n))
+    ids = [index for index, _, mib in gpu_memory() if mib < IDLE_MIB]
     if len(ids) < n:
         raise RuntimeError(f"NEED {n} FREE GPUS, have: {' '.join(ids) or 'none'}")
     return ",".join(ids[:n])
@@ -523,7 +548,16 @@ def start(spec, results_dir, *, backend="local", cfg=None, gpus="", timeout_s=18
     endpoint = f"http://127.0.0.1:{spec.port}"
     accel = cfg.hardware.backend if cfg else "cuda"
     handle = Handle(
-        spec.adapter, endpoint, proc.pid, results_dir, proc, accelerator(accel)[0], container, container_id, accel
+        spec.adapter,
+        endpoint,
+        proc.pid,
+        results_dir,
+        proc,
+        accelerator(accel)[0],
+        container,
+        container_id,
+        accel,
+        devices=gpus,
     )
     if spec.instrumentation == "nsys" and not container:
         # The container's nsys writes inside it, and docker stop returns once it has exited.
