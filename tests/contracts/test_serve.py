@@ -4,6 +4,7 @@ import asyncio
 import collections
 import contextlib
 import copy
+import dataclasses
 import gc
 import hashlib
 import http.client
@@ -1761,6 +1762,58 @@ class GridRunFiles(unittest.TestCase):
         self.assertEqual(text[0]["token_ids"], list(range(64)))
 
 
+class GridKvPlan(unittest.TestCase):
+    def test_a_grid_plans_its_kv_skips_within_the_pool_kv_cache_tokens_sets(self):
+        # A matched grid's server holds kv_cache_tokens, whatever gpu_util of its memory would: a cell planned past
+        # that pool preempts inside the timed step.
+        engine = EngineCfg(tp=1, gpu_util=0.9, weights_gib=15, kv_cache_tokens=100_000)
+        h200 = 143771 * 2**20
+        free_gib, tokens = serve.capacity(engine, h200, 131072)
+        self.assertEqual(tokens, 100_000)
+        self.assertGreater(serve.capacity(dataclasses.replace(engine, kv_cache_tokens=None), h200, 131072)[1], 800_000)
+        self.assertEqual(free_gib, serve.capacity(dataclasses.replace(engine, kv_cache_tokens=None), h200, 131072)[0])
+
+    def test_an_fp8_kv_cache_plans_twice_the_tokens_of_a_16_bit_one(self):
+        # Llama 3.1 8B holds 128 KiB a token at its 16-bit dtype and 64 KiB in fp8: on an H200 at gpu_util 0.9 beside
+        # 15 GiB of weights, 871,311 tokens against 1,742,622, the cells a grid keeps moving with them.
+        h200 = 143771 * 2**20
+        engine = EngineCfg(tp=1, gpu_util=0.9, weights_gib=15)
+        self.assertEqual(
+            (serve.capacity(engine, h200, 131072)[1], serve.capacity(engine, h200, 65536)[1]), (871311, 1742622)
+        )
+        auto = grid_run()[1]["summary"]["grid"]["capacity"]
+        fp8 = grid_run("--set", "engine.kv_cache_dtype=fp8")[1]["summary"]["grid"]["capacity"]
+        self.assertEqual((auto["kv_bytes_per_token"], fp8["kv_bytes_per_token"]), (131072, 65536))
+        self.assertEqual(fp8["free_gib"], auto["free_gib"])
+        self.assertEqual(fp8["kv_tokens"], int(fp8["free_gib"] * 2**30 / 65536))
+        self.assertIn(fp8["kv_tokens"] - 2 * auto["kv_tokens"], (0, 1))
+
+    def test_an_auto_kv_cache_on_an_fp8_kv_checkpoint_is_reported_and_planned_as_fp8(self):
+        # vLLM's auto takes a modelopt checkpoint's FP8 KV (utils/torch_utils.py:463-536), so the grid reports and
+        # plans it as an explicit fp8 run does, at 64 KiB a token, not as 16-bit at twice that.
+        quant = {"quant_method": "modelopt", "quantization": {"kv_cache_quant_algo": "FP8"}}
+        grids = {}
+        with tempfile.TemporaryDirectory() as td:
+            for kv in ("auto", "fp8"):
+                argv = grid_argv("llama", "--set", f"engine.kv_cache_dtype={kv}", "--set", f"run_name=kv-{kv}")
+                run_grid_cli(
+                    [*argv, "--results-dir", td], {}, model_config={**DENSE_CONFIG, "quantization_config": quant}
+                )
+                grids[kv] = json.loads(Path(td, f"kv-{kv}", "run.json").read_text())["summary"]["grid"]
+        self.assertEqual((grids["auto"]["kv"], grids["fp8"]["kv"]), ("fp8", "fp8"))
+        self.assertEqual(grids["auto"]["capacity"], grids["fp8"]["capacity"])
+        self.assertEqual(grids["auto"]["capacity"]["kv_bytes_per_token"], 65536)
+
+    def test_the_grid_plan_and_the_matched_pool_check_read_one_room_rule(self):
+        # The grid plans within its tp GPUs, a reserve held back on each; the pool check is a lower bound, with none.
+        h200 = 143771 * 2**20
+        engine = EngineCfg(tp=2, gpu_util=0.9, weights_gib=15)
+        per_gpu = h200 / 2**30 * 0.9
+        self.assertEqual(serve.capacity(engine, h200, 131072)[0], serve.kv_room_gib(engine, h200, 2))
+        self.assertAlmostEqual(serve.kv_room_gib(engine, h200, 2), 2 * (per_gpu - serve.RESERVE_GIB) - 15)
+        self.assertAlmostEqual(serve.kv_room_gib(engine, h200, 2, reserve_gib=0), 2 * per_gpu - 15)
+
+
 class ModelConfig(unittest.TestCase):
     def test_a_repo_id_reads_its_cached_snapshot(self):
         with tempfile.TemporaryDirectory() as cache:
@@ -1779,6 +1832,8 @@ class ModelConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as model:
             Path(model, "config.json").write_text(json.dumps(DENSE_CONFIG))
             self.assertEqual(serve.resolve_kv_bytes_per_token(EngineCfg(model=model)), 131072)
+            # An fp8 cache holds a byte an element.
+            self.assertEqual(serve.resolve_kv_bytes_per_token(EngineCfg(model=model, kv_cache_dtype="fp8")), 65536)
 
 
 class ServerStall(unittest.TestCase):

@@ -1306,12 +1306,13 @@ def weights_revision(model, revision=None, hf_home=None) -> tuple[str | None, st
         return None, f"{model}{at} is not in the Hugging Face cache {cache_dir or '(the default)'}"
 
 
-def model_dir(model):
-    """Never downloads."""
+def model_dir(model, revision=None, hf_home=None):
+    """The checkpoint dir a server loading model reads: a local dir, or a Hugging Face id's snapshot for revision
+    (engine.revision, refs/main without one) in hardware.hf_home's hub cache. Never downloads."""
     if os.path.isdir(model):
         return model
     try:
-        return snapshot_download(model, local_files_only=True)
+        return snapshot_download(model, revision=revision, cache_dir=hub_cache_dir(hf_home), local_files_only=True)
     except (HFValidationError, LocalEntryNotFoundError):
         raise ConfigError(
             f"engine.model={model!r} is no local dir and not in the Hugging Face cache; "
@@ -1320,16 +1321,57 @@ def model_dir(model):
         ) from None
 
 
-def resolve_kv_bytes_per_token(engine):
-    """Hybrid and MLA stacks must set kv_bytes_per_token."""
+# Bytes per element of each KV cache dtype the dense KV formula sizes exactly (allocated_kv_dtype). The formula takes any
+# other as 16-bit, more than an fp4 or scaled 8-bit cache holds.
+KV_ELEMENT_BYTES = {"auto": 2, "float16": 2, "bfloat16": 2, "bf16": 2, "fp8": 1, "fp8_e4m3": 1, "fp8_e5m2": 1}
+
+
+def allocated_kv_dtype(engine, hf_home=None) -> str:
+    """The KV cache dtype the server allocates: engine.kv_cache_dtype, or under auto what vLLM 0.34 takes from a
+    modelopt checkpoint (utils/torch_utils.py:463-536), fp8 or nvfp4, else the model's engine.dtype. A checkpoint that
+    is not on this host is taken to name none, as engine.kv_bytes_per_token then sizes its KV."""
+    if engine.kv_cache_dtype != "auto":
+        return engine.kv_cache_dtype
+    try:
+        root = Path(model_dir(engine.model, engine.revision, hf_home))
+        # config.json's quantization_config, else hf_quant_config.json, as vLLM reads them
+        # (transformers_utils/config.py:996-1008).
+        quant = json.loads((root / "config.json").read_text()).get("quantization_config")
+        if quant is None and (root / "hf_quant_config.json").is_file():
+            quant = json.loads((root / "hf_quant_config.json").read_text())
+    except (OSError, ValueError):
+        quant = {}
+    if not isinstance(quant, dict):
+        quant = {}
+    if not str(quant.get("quant_method", "")).startswith("modelopt"):
+        return engine.dtype
+    nested = quant.get("quantization")
+    inner = nested if isinstance(nested, dict) else quant
+    named = (
+        inner.get("kv_cache_scheme")
+        or quant.get("kv_cache_scheme")
+        or inner.get("kv_cache_quant_algo")
+        or quant.get("kv_cache_quant_algo")
+    )
+    if isinstance(named, dict):
+        bits = named.get("num_bits") if named.get("type") == "float" else None
+        if bits == 8 and named.get("dynamic") is False:
+            return "fp8"
+        return "nvfp4" if bits == 4 else engine.dtype
+    return str(named).lower() if str(named).lower() in ("fp8", "nvfp4") else engine.dtype
+
+
+def resolve_kv_bytes_per_token(engine, hf_home=None):
+    """Hybrid and MLA stacks must set kv_bytes_per_token; a dense one is sized at the KV dtype the server allocates."""
     if engine.kv_bytes_per_token:
         return int(engine.kv_bytes_per_token)
-    with open(os.path.join(model_dir(engine.model), "config.json")) as f:
+    with open(os.path.join(model_dir(engine.model, engine.revision, hf_home), "config.json")) as f:
         cfg = json.load(f)
     cfg = cfg.get("text_config", cfg)
     hd = cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
     hd += cfg.get("qk_rope_head_dim") or 0
-    return 2 * cfg["num_hidden_layers"] * cfg["num_key_value_heads"] * hd * 2
+    element = KV_ELEMENT_BYTES.get(allocated_kv_dtype(engine, hf_home), 2)
+    return 2 * cfg["num_hidden_layers"] * cfg["num_key_value_heads"] * hd * element
 
 
 def graph_mode(engine):
@@ -1361,10 +1403,18 @@ def meta(cfg, gpu, version, eval_pos, steps):
     return out
 
 
+def kv_room_gib(engine, gpu_bytes, gpus, reserve_gib=RESERVE_GIB):
+    """The GiB gpu_util of gpus GPUs (all of their memory when unset) leaves for KV beside the weights and reserve_gib
+    per GPU."""
+    return gpus * (gpu_bytes / GIB * (engine.gpu_util or 1.0)) - engine.weights_gib - gpus * reserve_gib
+
+
 def capacity(engine, gpu_bytes, kv_bytes_per_token):
-    gpu_gib = gpu_bytes / GIB
-    free_gib = engine.tp * (gpu_gib * engine.gpu_util) - engine.weights_gib - engine.tp * RESERVE_GIB
-    return free_gib, int(free_gib * GIB / kv_bytes_per_token) if free_gib > 0 else 0
+    """The KV memory left over gpu_util of the engine.tp GPUs, in GiB, and the tokens it holds, at most the pool
+    engine.kv_cache_tokens sets."""
+    free_gib = kv_room_gib(engine, gpu_bytes, engine.tp)
+    tokens = int(free_gib * GIB / kv_bytes_per_token) if free_gib > 0 else 0
+    return free_gib, tokens if engine.kv_cache_tokens is None else min(tokens, engine.kv_cache_tokens)
 
 
 def measure_cell(driver, writer, mode, steps, prompts, cell):
@@ -1460,7 +1510,7 @@ def run_grid(trace, driver, cfg, writer):
     mode, engine = cfg.mode, cfg.engine
     eval_pos = mode.eval_decode_pos if mode.eval_decode_pos is not None else cfg.hardware.timing_steps // 2
     steps = trace.step_points
-    kv_label = engine.kv_cache_dtype if engine.kv_cache_dtype != "auto" else engine.dtype
+    kv_label = allocated_kv_dtype(engine, cfg.hardware.hf_home)
     gpu, gpu_bytes = driver.device()
     run = {"meta": meta(cfg, gpu, driver.version, eval_pos, steps), "kv": kv_label, "events": []}
     if trace.trace is not None:
@@ -1472,7 +1522,7 @@ def run_grid(trace, driver, cfg, writer):
         }
     shown = print_grid_tag_lines(run)
 
-    kv_bytes_per_token = resolve_kv_bytes_per_token(engine)
+    kv_bytes_per_token = resolve_kv_bytes_per_token(engine, cfg.hardware.hf_home)
     # amd-smi, neuron-ls and tpu report no memory size, so those grids skip the KV SKIP.
     free_gib, cap = capacity(engine, gpu_bytes, kv_bytes_per_token) if gpu_bytes else (None, 0)
     run["capacity"] = {

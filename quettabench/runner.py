@@ -27,6 +27,7 @@ from quettabench.metrics.results import (
     redact_argv,
     stamp_provenance,
 )
+from quettabench.metrics.step_fit import GIB
 from quettabench.modes import serve
 from quettabench.probes import base as probes_base
 from quettabench.workloads import traces
@@ -213,6 +214,39 @@ def check_requests(cfg, trace):
                 f"{cfg.run_name}: engine.max_model_len={limit} cannot hold the trace's longest request, {prompt} "
                 f"prompt tokens as recorded and {output} output tokens; raise it or replay shorter requests"
             )
+
+
+def refuse_unfit_pool(cfg):
+    """Refuse before launch a matched KV pool its GPUs cannot hold beside the weights within engine.gpu_util of their
+    memory (all of it when unset): a lower bound, with nothing set aside for activations or CUDA graphs. A pool this
+    cannot size is left to the server's startup log, which observe.unmatched holds to what the server measured."""
+    engine = cfg.engine
+    if engine.settings != "matched" or engine.weights_gib is None:
+        return
+    if not engine.kv_bytes_per_token and engine.kv_cache_dtype not in serve.KV_ELEMENT_BYTES:
+        return  # the dense formula would size it as 16-bit, over what it holds
+    gpu_bytes = launcher.accelerator(cfg.hardware.backend)[1]
+    if not gpu_bytes:
+        return
+    hf_home = cfg.hardware.hf_home
+    try:
+        if (
+            not engine.kv_bytes_per_token
+            and engine.kv_cache_dtype == "auto"
+            and serve.allocated_kv_dtype(engine, hf_home) != engine.dtype
+        ):
+            return  # vLLM's auto takes a modelopt checkpoint's KV dtype, which the startup log's check then holds
+        per_token = serve.resolve_kv_bytes_per_token(engine, hf_home)
+    except (ValueError, OSError, KeyError):
+        return
+    need_gib = engine.kv_cache_tokens * per_token / GIB
+    room_gib = serve.kv_room_gib(engine, gpu_bytes, device_count(engine), reserve_gib=0)
+    if need_gib > room_gib:
+        raise ConfigError(
+            f"{cfg.run_name}: engine.kv_cache_tokens={engine.kv_cache_tokens} needs {need_gib:.1f} GiB; beside "
+            f"{engine.weights_gib} GiB of weights, {device_count(engine)} GPU(s) at gpu_util {engine.gpu_util or 1.0} "
+            f"hold {room_gib:.1f} GiB"
+        )
 
 
 def profile_trace(cfg, profile):
@@ -541,6 +575,8 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False):
         writer.provenance.update(weights_revision=weights, weights_revision_why=why)
     # Build the trace first so a bad workload fails before a long load.
     trace = build_trace(cfg) if adapter.needs_server(cfg) else None
+    if not shared:
+        refuse_unfit_pool(cfg)
     if shared:
         handle = server
         out.mkdir(parents=True, exist_ok=True)

@@ -1265,6 +1265,129 @@ class PreLaunchRefusals(unittest.TestCase):
             with mock.patch.object(runner, "trace_file", return_value=None):
                 self.assertIsNone(runner.build_trace(cfg).file_sha256)
 
+    def test_a_matched_kv_pool_its_gpus_cannot_hold_beside_the_weights_is_refused_before_launch(self):
+        # 819,200 tokens of Llama 8B's 128 KiB each are 100 GiB; with 15 GiB of weights they need 115 GiB.
+        h200 = 143771 * 2**20
+        matched = [
+            "engine.model=/w",
+            "mode.grid=null",
+            "engine.settings=matched",
+            "engine.kv_cache_tokens=819200",
+            "engine.max_running=64",
+            "engine.prefill_chunk_tokens=8192",
+            "engine.prefix_caching=true",
+            "engine.kv_bytes_per_token=131072",
+            "engine.weights_gib=15",
+        ]
+
+        def check(*sets, gpu_bytes=h200):
+            (cfg,) = loader.load(RUNS[0].with_name("llama.yaml"), [*matched, *sets], env={})
+            with mock.patch.object(runner.launcher, "accelerator", return_value=("H200", gpu_bytes)):
+                runner.refuse_unfit_pool(cfg)
+
+        check("engine.gpu_util=0.85")  # 104.3 GiB beside the weights: the 27 Nov H200 run's setting
+        with self.assertRaisesRegex(
+            ConfigError,
+            r"kv_cache_tokens=819200 needs 100.0 GiB; beside 15 GiB of weights, 1 GPU\(s\) at gpu_util 0.8 hold 97.3",
+        ):
+            check("engine.gpu_util=0.8")
+        with self.assertRaisesRegex(ConfigError, "at gpu_util 1.0 hold"):
+            check(gpu_bytes=80 * 2**30)
+        check("engine.gpu_util=0.8", gpu_bytes=None)  # no GPU memory to tell: the startup log's check stands
+        check("engine.gpu_util=0.8", "engine.weights_gib=null")
+
+    def test_a_matched_pool_is_sized_at_its_kv_dtypes_bytes_per_element(self):
+        # Llama 3.1 8B keeps 32 layers of 8 KV heads of 128: 64 KiB a token in fp8, 128 KiB in bf16. So 1,638,400 fp8
+        # tokens are 100 GiB, which 0.85 of an H200 holds beside 15 GiB of weights.
+        shape = {"hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 8, "num_hidden_layers": 32}
+        h200 = 143771 * 2**20
+        with tempfile.TemporaryDirectory() as model:
+            Path(model, "config.json").write_text(json.dumps({**shape, "head_dim": 128}))
+
+            def check(kv_dtype):
+                sets = [f"engine.model={model}", "mode.grid=null", "engine.settings=matched", "engine.max_running=64"]
+                sets += ["engine.prefill_chunk_tokens=8192", "engine.prefix_caching=true", "engine.weights_gib=15"]
+                sets += ["engine.gpu_util=0.85", "engine.kv_cache_tokens=1638400", f"engine.kv_cache_dtype={kv_dtype}"]
+                (cfg,) = loader.load(RUNS[0].with_name("llama.yaml"), sets, env={})
+                with mock.patch.object(runner.launcher, "accelerator", return_value=("H200", h200)):
+                    runner.refuse_unfit_pool(cfg)
+
+            check("fp8")
+            with self.assertRaisesRegex(ConfigError, "kv_cache_tokens=1638400 needs 200.0 GiB"):
+                check("auto")
+            check("nvfp4")  # scales beside its values: left to the startup log's check
+
+    def test_an_auto_kv_pool_on_a_checkpoint_naming_its_kv_dtype_is_left_to_the_startup_log(self):
+        # vLLM's auto takes a modelopt checkpoint's kv_cache_quant_algo, so 2 bytes an element would refuse a pool that
+        # fits; from config.json's quantization_config or, from older exports, hf_quant_config.json.
+        shape = {"hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 8, "num_hidden_layers": 32}
+        fp8_kv = {"quant_method": "modelopt", "quantization": {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"}}
+        h200 = 143771 * 2**20
+        for where in ("config.json", "hf_quant_config.json", None):
+            with self.subTest(where), tempfile.TemporaryDirectory() as model:
+                config = {**shape, "head_dim": 128}
+                if where == "config.json":
+                    config["quantization_config"] = fp8_kv
+                elif where:
+                    Path(model, where).write_text(json.dumps({"producer": {"name": "modelopt"}, **fp8_kv}))
+                Path(model, "config.json").write_text(json.dumps(config))
+                sets = [f"engine.model={model}", "mode.grid=null", "engine.settings=matched", "engine.max_running=64"]
+                sets += ["engine.prefill_chunk_tokens=8192", "engine.prefix_caching=true", "engine.weights_gib=15"]
+                sets += ["engine.gpu_util=0.85", "engine.kv_cache_tokens=1638400"]
+                (cfg,) = loader.load(RUNS[0].with_name("llama.yaml"), sets, env={})
+                with mock.patch.object(runner.launcher, "accelerator", return_value=("H200", h200)):
+                    if where:
+                        runner.refuse_unfit_pool(cfg)
+                    else:
+                        with self.assertRaisesRegex(ConfigError, "kv_cache_tokens=1638400 needs 200.0 GiB"):
+                            runner.refuse_unfit_pool(cfg)
+
+    def test_an_auto_kv_pool_on_a_checkpoint_vllm_takes_no_kv_dtype_from_is_sized_at_the_models_dtype(self):
+        # vLLM 0.34 takes a KV dtype only from a modelopt config (utils/torch_utils.py:463-536); a compressed-tensors
+        # kv_cache_scheme under auto leaves the cache at the model's 2 bytes, as the grid sizes it (allocated_kv_dtype).
+        shape = {"hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 8, "num_hidden_layers": 32}
+        scheme = {"type": "float", "num_bits": 8, "dynamic": False}
+        quant = {"quant_method": "compressed-tensors", "kv_cache_scheme": scheme}
+        with tempfile.TemporaryDirectory() as model:
+            Path(model, "config.json").write_text(json.dumps({**shape, "head_dim": 128, "quantization_config": quant}))
+            sets = [f"engine.model={model}", "mode.grid=null", "engine.settings=matched", "engine.max_running=64"]
+            sets += ["engine.prefill_chunk_tokens=8192", "engine.prefix_caching=true", "engine.weights_gib=15"]
+            sets += ["engine.gpu_util=0.85", "engine.kv_cache_tokens=1638400"]
+            (cfg,) = loader.load(RUNS[0].with_name("llama.yaml"), sets, env={})
+            self.assertEqual(runner.serve.allocated_kv_dtype(cfg.engine), cfg.engine.dtype)
+            with (
+                mock.patch.object(runner.launcher, "accelerator", return_value=("H200", 143771 * 2**20)),
+                self.assertRaisesRegex(ConfigError, "kv_cache_tokens=1638400 needs 200.0 GiB"),
+            ):
+                runner.refuse_unfit_pool(cfg)
+
+    def test_the_pool_check_reads_the_pinned_revision_from_the_runs_own_hub_cache(self):
+        # refs/main holds the 16-bit checkpoint and refs/fp8-kv one that names an FP8 KV, which vLLM's auto takes: the
+        # pool of a run pinned to fp8-kv is left to the startup log, as for any checkpoint naming its KV dtype.
+        shape = {"hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 8, "num_hidden_layers": 32}
+        fp8_kv = {"quant_method": "modelopt", "quantization": {"kv_cache_quant_algo": "FP8"}}
+        h200 = 143771 * 2**20
+        with tempfile.TemporaryDirectory() as hf_home:
+            repo = Path(hf_home, "hub", "models--demo--tiny")
+            for ref, config in (("main", shape), ("fp8-kv", {**shape, "quantization_config": fp8_kv})):
+                commit = f"{ref.replace('-', '')}0000"
+                Path(repo, "refs").mkdir(parents=True, exist_ok=True)
+                Path(repo, "refs", ref).write_text(commit)
+                Path(repo, "snapshots", commit).mkdir(parents=True)
+                Path(repo, "snapshots", commit, "config.json").write_text(json.dumps({**config, "head_dim": 128}))
+
+            def check(revision):
+                sets = ["engine.model=demo/tiny", f"engine.revision={revision}", f"hardware.hf_home={hf_home}"]
+                sets += ["mode.grid=null", "engine.settings=matched", "engine.max_running=64", "engine.weights_gib=15"]
+                sets += ["engine.prefill_chunk_tokens=8192", "engine.prefix_caching=true", "engine.gpu_util=0.85"]
+                (cfg,) = loader.load(RUNS[0].with_name("llama.yaml"), [*sets, "engine.kv_cache_tokens=1638400"], env={})
+                with mock.patch.object(runner.launcher, "accelerator", return_value=("H200", h200)):
+                    runner.refuse_unfit_pool(cfg)
+
+            check("fp8-kv")
+            with self.assertRaisesRegex(ConfigError, "kv_cache_tokens=1638400 needs 200.0 GiB"):
+                check("main")
+
     def named(self, root, *sets):
         (cfg,) = loader.load(
             RUNS[0].with_name("llama.yaml"),
