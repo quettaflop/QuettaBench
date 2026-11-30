@@ -117,7 +117,7 @@ class Point:
                 text += f"XVAL {self.name}: {cfg.engine.name} cells against {self.configs[0].engine.name}\n"
                 text += compare.render(pairing)
                 doc["pairs"].append(compare.report_json(pairing))
-                complete = complete and bool(pairing.rows) and pairing.comparable
+                complete = complete and bool(pairing.rows) and all(r["ratio"] is not None for r in pairing.rows)
             return text, doc, complete
         serving = compare.serving_of(dirs, allow)
         if serving is None:

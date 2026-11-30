@@ -968,6 +968,14 @@ def pair_row(a, b, report):
     ms_b = b["ms_at_eval"] or b["ms_per_step"]
     r2 = b["r2"] if b["r2"] is not None else float("nan")
     flags, withheld = [], []
+    # Two fits read at different decode positions are two different quantities.
+    if (
+        a["ms_at_eval"] is not None
+        and b["ms_at_eval"] is not None
+        and (a["eval_pos"] is None or a["eval_pos"] != b["eval_pos"])
+    ):
+        flags.append(f"EVAL POS {a['eval_pos']}/{b['eval_pos']}")
+        withheld.append("eval_pos")
     if r2 < LOW_R2:
         flags.append("LOW R2")
     # Older baselines: ms is the raw slope at the fit centroid, not eval_pos.

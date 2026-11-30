@@ -1184,6 +1184,13 @@ def by_cell(report):
 
 
 class GoldenRows(unittest.TestCase):
+    def test_fits_read_at_different_positions_are_withheld(self):
+        a = compare.row(128, 1, 1, 10, group="slope", kv="fp16", measured=False, ms_at_eval=10, eval_pos=32)
+        b = {**a, "ms_at_eval": 12, "eval_pos": 96}
+        row = compare.pair_row(a, b, golden_pair())
+        self.assertEqual((row["ratio"], row["withheld"]), (None, ["eval_pos"]))
+        self.assertNotIn("eval_pos", compare.pair_row(a, {**b, "eval_pos": 32}, golden_pair())["withheld"])
+
     def test_loop_log_reasons(self):
         report = golden_pair()
         rows = by_cell(report)
