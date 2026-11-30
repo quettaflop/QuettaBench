@@ -167,9 +167,10 @@ qbench run configs/runs/llama.yaml --set mode.grid=smoke --set engine.name=refer
 qbench compare results/llama-logits results/llama-reference
 ```
 
-FIDELITY passes only with zero hard disagreements. A flip is a near tie only when the reference scored the engine's token within 0.125 of its winner. The first two checks establish eligibility. If any fails, FIDELITY is WITHHELD (exit 1 without a floor).
+FIDELITY passes only with zero hard disagreements. A flip is a near tie only when the reference scored the engine's token within 0.125 of its winner. The first three checks establish eligibility. If any fails, FIDELITY is WITHHELD (exit 1 without a floor).
 
 - Both runs finished ok, recorded an engine version or commit, and scored the same prompts in their own planned order at every position. Every true-token log probability must be nonpositive.
+- Each run has its own resolved path and a distinct pair of start and finish timestamps, both with time zones. A renamed copy still counts as the same run.
 - Both runs scored the same verified checkpoint, identified by a local directory's SHA-256 or a pinned Hugging Face commit. Explicit vLLM `load_format=pt` withholds FIDELITY even for an older record claiming a verified checkpoint.
 - For eligible runs, an argmax flip with a reference top-two gap of 0.125 or less requires a usable set of near-tie tokens from the reference. A missing or unusable set leaves the flip unresolved. FIDELITY is WITHHELD if there are unresolved flips and no hard disagreements. A hard disagreement makes FIDELITY FAIL.
 
@@ -183,7 +184,7 @@ deepseek has no transformers reference. Its correctness comes from the engine's 
 
 A model cut to its first N layers cannot be checked on a free-running greedy chain: bf16 rounding flips its router within a few steps. The check is teacher-forced logits against a float32 reference anchor, passing when the engine's argmax flips are no more than the reference's own at the engine's dtype (the noise floor). `engine.layers=N` cuts the reference (and sets the QuettaServe batch_bench's `<P>_LAYERS`); vLLM loads a checkpoint dir cut the same way as `engine.model`, built by `data/truncate_checkpoint.py`, whose `qbench-lineage.json` records the parent and the cut. Kimi-K3 cuts made by that tool retain `auto_map`, so FIDELITY and BAND always return WITHHELD for them. The commands below apply to canonical cuts with built-in model code. `qbench compare <ours> <anchor> --floor <run>` prints the BAND line, and BAND alone sets the exit code. It passes when the engine flips no more argmaxes than the worst floor run over the whole grid and in every cell. BAND is WITHHELD if any of these checks fails.
 
-- The candidate, anchor and every floor satisfy the two FIDELITY eligibility checks above, including nonpositive true-token log probabilities and the vLLM `load_format=pt` rule.
+- The candidate, anchor and every floor satisfy the three FIDELITY eligibility checks above, including independent runs, nonpositive true-token log probabilities, and the vLLM `load_format=pt` rule.
 - The anchor is a float32 reference. Each floor runs the same reference version, checkpoint and layer cut at the candidate's dtype.
 
 ```
@@ -193,7 +194,7 @@ qbench run <run>.yaml --set engine.name=reference --set engine.layers=N --set en
 qbench compare results/truncated-vllm results/truncated-f32 --floor results/truncated-bf16
 ```
 
-A floor run is trusted once it is deterministic: the same run compared twice gives argmax_agree equal to positions and delta max 0. `qbench profile --source kernels` gives per-kernel GPU time per decode step from an nsys-armed run, and `just moe-routing <model>` (`probes/moe.py --routing`) dumps one MoE block for an engine-side diff.
+To check floor determinism, score twice in separate runs and verify argmax agreement at every position and a maximum log-probability delta of zero. `qbench profile --source kernels` gives per-kernel GPU time per decode step from an nsys-armed run, and `just moe-routing <model>` (`probes/moe.py --routing`) dumps one MoE block for an engine-side diff.
 
 `qbench profile --source timeline [--kernel-window <nvtx range or START:END seconds>]` draws the same capture as a timeline: it writes `kernels.trace.json`, which https://ui.perfetto.dev opens (Open trace file). Each GPU is a process and each CUDA stream a track; each kernel is a bar named by its kernel, with its family (the `kernels` table's) as the category and its grid, block, registers and shared memory in its args, so gaps between kernels (launch overhead, host stalls) and the order of GEMM, attention and collective kernels within a step are visible. A capture over 1,000,000 events is refused rather than cut, since a timeline missing events reads as idle GPU time; name an NVTX range, or a span of seconds from the capture's first kernel (`--kernel-window 60:61`, also read by the kernels source), since a server's own capture has no NVTX range around the part worth drawing. qbench arms nsys with `--cuda-graph-trace=node`, so each kernel inside a CUDA graph (a vLLM or SGLang decode step) is listed; both sources refuse a capture with graphs traced whole, nsys's default, whose kernels it does not hold. A torch-armed run's `torch_trace.json` opens in the same viewer as it is.
 

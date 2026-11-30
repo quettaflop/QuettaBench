@@ -1174,6 +1174,41 @@ class FidelityCoverage(unittest.TestCase):
                     all("load_format=pt" in row["reason"] for row in report["agreement"] if "verdict" in row)
                 )
 
+    def test_archiving_or_renaming_does_not_make_an_independent_measurement(self):
+        candidate, anchor = self.run_dir("ours", engine="reference"), self.anchor()
+        self.edit_rows(candidate, lambda rows: rows[0]["logits"].update(argmax=[2, 2]))
+        alias, copied = self.root / "link", self.root / "archive"
+        alias.symlink_to(candidate, target_is_directory=True)
+        shutil.copytree(candidate, copied)
+        record = copied / "run.json"
+        run = json.loads(record.read_text())
+        run["config"]["run_name"] = "renamed"
+        run["provenance"]["pulled"] = "after the run"
+        record.write_text(json.dumps(run))
+        for floor in (candidate, alias, copied):
+            with self.subTest(floor=floor):
+                self.assertEqual(self.verdicts([candidate, anchor, "--floor", str(floor)], 1), ["FAIL", "WITHHELD"])
+        for key in ("started", "finished"):
+            incomplete = {**run, "provenance": {k: v for k, v in run["provenance"].items() if k != key}}
+            record.write_text(json.dumps(incomplete))
+            for pair in ((candidate, str(copied)), (str(copied), candidate)):
+                with self.subTest(key=key, pair=pair):
+                    self.assertEqual(self.verdicts([pair[0], anchor, "--floor", pair[1]], 1)[-1], "WITHHELD")
+
+    def test_anchor_cannot_also_be_the_candidate(self):
+        anchor = self.anchor()
+        archived = self.root / "archive"
+        shutil.copytree(anchor, archived)
+        record = archived / "run.json"
+        run = json.loads(record.read_text())
+        for key in ("started", "finished"):
+            run["provenance"][key] = run["provenance"][key].replace("+00:00", "Z")
+        record.write_text(json.dumps(run))
+        floor = self.run_dir("floor", engine="reference", dtype="float32")
+        for candidate in (anchor, str(archived)):
+            with self.subTest(candidate=candidate):
+                self.assertEqual(self.verdicts([candidate, anchor, "--floor", floor], 1), ["WITHHELD", "WITHHELD"])
+
     def test_band_report_names_the_floor_for_each_flip_count(self):
         ours, anchor = self.run_dir("ours"), self.anchor()
         floor1, floor2 = (self.run_dir(k, engine="reference") for k in ("first", "second"))

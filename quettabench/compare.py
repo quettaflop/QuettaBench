@@ -698,6 +698,19 @@ class ScoredRun:
             "finished": self.provenance.get("finished"),
         }
 
+    def measurement_identity(self):
+        """Resolved directory and aware start/finish instants used to recognize another copy of the same run."""
+        try:
+            stamps = tuple(
+                datetime.fromisoformat(str(self.provenance.get(key)).replace("Z", "+00:00"))
+                for key in ("started", "finished")
+            )
+        except ValueError:
+            return None
+        if any(stamp.tzinfo is None for stamp in stamps):
+            return None
+        return Path(self.path).resolve(), stamps
+
     @property
     def grid(self) -> dict:
         return (self.run.get("summary") or {}).get("grid") or {}
@@ -775,11 +788,20 @@ def fidelity_blocker(runs) -> str | None:
     """Why the runs' scores cannot be compared: each must be complete and score its own plan, all must score the same
     prompts, and all must have scored one verified checkpoint. None when they can."""
     first, coverage, shared = runs[0], None, None
+    paths, timestamps = set(), set()
     for r in runs:
         try:
             mine = r.coverage()
         except ValueError as err:
             return f"{r.path}: {err}"
+        identity = r.measurement_identity()
+        if identity is None:
+            return f"{r.path}: independent scoring runs require started and finished timestamps with time zones"
+        path, stamps = identity
+        if path in paths or stamps in timestamps:
+            return f"{r.path}: comparison requires independent runs (repeated path or start and finish times)"
+        paths.add(path)
+        timestamps.add(stamps)
         if coverage is not None and mine != coverage:
             return f"{r.path}: scored other cells or prompts than {first.path}"
         coverage = mine
