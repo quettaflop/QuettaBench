@@ -446,8 +446,8 @@ def pd_proxy_overhead_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def pd_proxy_overhead_probe(a) -> list[dict]:
-    """One COLS row per scored request."""
+def pd_proxy_overhead_probe(a, emit=None) -> list[dict]:
+    """One COLS row per scored request; emit, when given, gets each row as it is scored."""
     bw, lat, pdu = (float(x) for x in a.link.split(","))
     sim = SimSide(a.device_yaml, a.model_yaml, a.tp, Link(bw, lat, pdu))
     pr = Prompter(a.tokenizer)
@@ -489,6 +489,8 @@ def pd_proxy_overhead_probe(a) -> list[dict]:
             f"(step {sd:5.1f} + pull {spull:5.1f}, resid {r['d_resid_ms']:8.1f})",
             flush=True,
         )
+        if emit is not None:
+            emit(r)
         return r
 
     # Unscored warmup: NIXL handshake and cudagraph paths.
@@ -565,13 +567,17 @@ def pd_proxy_overhead_main(argv=None) -> None:
     a = ap.parse_args(argv)
     if not a.out:
         ap.error("--out is required")
-    rows = pd_proxy_overhead_probe(a)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(COLS))
         w.writeheader()
-        w.writerows(rows)
+
+        def write(row):
+            w.writerow(row)
+            fh.flush()
+
+        rows = pd_proxy_overhead_probe(a, emit=write)
     print(f"\nwrote {out} ({len(rows)} rows)")
 
     print("\nresidual fits (ms = floor + slope * tokens), c1:")

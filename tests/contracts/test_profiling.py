@@ -4,10 +4,12 @@ import argparse
 import ast
 import asyncio
 import contextlib
+import csv
 import importlib
 import io
 import itertools
 import json
+import random
 import sqlite3
 import sys
 import tempfile
@@ -623,6 +625,66 @@ class FrontendTpot(unittest.TestCase):
     def test_a_sweep_with_no_tpot_fails(self):
         with self.assertRaisesRegex(RuntimeError, "no sweep reply had a TPOT"):
             self.sweep([None])
+
+
+class PdProxyRows(unittest.TestCase):
+    """pd_proxy_overhead writes each scored request's row to its CSV as it is scored."""
+
+    PROXY = {"prefill_usage": {"prompt_tokens": 10}, "prefill_s": 0.002, "first_token_at": 2.0, "decode_start": 1.99}
+
+    def run_probe(self, out, chat, *flags, main=True):
+        argv = ["--device-yaml", "d.yaml", "--gpu-label", "stub", "--proxy-log", str(out.parent / "proxy.jsonl")]
+        argv += ["--repeats", "1", "--turn-new", "3", "--out", str(out), *flags]
+        prompts = types.SimpleNamespace(make=lambda n, tag: f"text {tag}", rng=random.Random(0), words=["w"])
+        sim = types.SimpleNamespace(prefill_ms=lambda *a: 1.0, d_step_ms=lambda *a: 1.0, pull_ms=lambda *a: 1.0)
+        herd = [dict(self.PROXY, request_id=f"probe-herd-{i}") for i in range(2)]
+        with (
+            client_side_without_quettasim() as client,
+            mock.patch.multiple(
+                client,
+                Prompter=lambda tokenizer: prompts,
+                SimSide=lambda *a: sim,
+                chat_stream=chat,
+                proxy_rows=lambda log, since: [dict(r) for r in herd],
+            ),
+            mock.patch.object(client.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            if main:
+                return client.pd_proxy_overhead_main(argv), list(client.COLS)
+            return client.pd_proxy_overhead_probe(client.pd_proxy_overhead_parser().parse_args(argv)), None
+
+    def test_a_warm_request_finds_the_cold_row_already_written(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "pd.csv"
+
+            def chat(url, model, text, rid):
+                if rid.startswith("probe-warm-"):
+                    seen.append(out.read_bytes().decode().splitlines())
+                    raise RuntimeError("cut short")
+                return {"rid": rid, "client_ttft_ms": 15.0}
+
+            with self.assertRaisesRegex(RuntimeError, "cut short"):
+                self.run_probe(out, chat, "--lengths", "10", "--herd", "0")
+        ((header, cold),) = seen
+        self.assertTrue(header.startswith("gpu,phase,conc,") and cold.startswith("stub,cold,1,10,"))
+
+    def test_the_csv_holds_every_scored_row_once_in_order(self):
+        def chat(url, model, text, rid):
+            return {"rid": rid, "client_ttft_ms": 15.0}
+
+        flags = ("--lengths", "10", "20", "--turns", "2", "--herd", "2")
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "pd.csv"
+            _, cols = self.run_probe(out, chat, *flags)
+            with out.open(newline="") as fh:
+                reader = csv.DictReader(fh)
+                header, written = reader.fieldnames, list(reader)
+            rows, _ = self.run_probe(out, chat, *flags, main=False)
+        self.assertEqual(header, cols)
+        self.assertEqual([r["phase"] for r in rows], ["cold", "warm"] * 2 + ["turn"] * 2 + ["herd"] * 2)
+        self.assertEqual(written, [{k: str(v) for k, v in r.items()} for r in rows])
 
 
 FAKE_SMI = str(Path(__file__).with_name("fake_nvidia_smi.py"))
