@@ -28,8 +28,13 @@ FOREIGN_GRACE_S = 10
 NSYS_REPORT_WAIT_S = 1800
 # memory.used under which a GPU counts as free.
 IDLE_MIB = 1000
+# A killed server's GPU memory comes back within seconds; one still held after this belongs to a server that lives on.
+GPU_RELEASE_WAIT_S = 60
 # Chosen, not measured: nvidia-smi answers within a second on a working host, and a hung driver must not hang a run.
 NVIDIA_SMI_TIMEOUT_S = 60
+# The GPUs this process's nsys servers did not give back when stopped (Handle.stop): a later point pinned to one is
+# checked again before it launches, as the matrix's opening check (runner.refuse_held_pins) came before them.
+LEFT_HELD: set[str] = set()
 
 # http_proxy would route local or cluster-private endpoints through a proxy that answers 403.
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -52,10 +57,13 @@ class Handle:
     backend: str = "cuda"
     nsys_report: str = ""  # the -o path of an nsys capture armed at launch
     devices: str = ""  # the GPUs it was started on, as CUDA_VISIBLE_DEVICES names them
+    held_gpus: list = field(default_factory=list)  # GPUs an nsys server still held after stop()
 
     def stop(self, grace_s=30):
         """SIGKILL what is left after grace_s; a container gets `docker stop` and removal. An nsys capture is waited
-        for until its report is written, so the profiler never reads half of one."""
+        for until its report is written, so the profiler never reads half of one, and its GPUs until they come free
+        (unreleased_gpus): one still held is printed and kept in held_gpus, on every path that stops the server, and
+        raises nothing, so a run's own failure stays the one reported."""
         if self.container:
             subprocess.run(["docker", "stop", "-t", str(grace_s), self.container], capture_output=True, check=False)
             try:
@@ -77,6 +85,10 @@ class Handle:
         self.proc.wait()
         if self.nsys_report:
             wait_for_report(self.nsys_report, self.results_dir / "server.log")
+            self.held_gpus = unreleased_gpus(self)
+            if self.held_gpus:
+                LEFT_HELD.update(d.strip() for d in self.devices.split(","))
+                print(f"WARNING: GPU {', '.join(self.held_gpus)} not free after its nsys server stopped", flush=True)
 
     def _signal_group(self, sig):
         try:
@@ -351,8 +363,18 @@ def busy_gpus(devices) -> list[str]:
 
 
 def idle_gpus(n, backend, pinned=None):
-    """The pinned device list or the first n idle devices. The runner checks pinned GPUs before starting its matrix."""
+    """The pinned GPUs (hardware.visible_devices), else the first n idle ones; only cuda can tell a GPU in use, so other
+    backends take 0..n-1. A pinned list is checked for use once before a matrix's first point (runner.refuse_held_pins),
+    since here a later point would find this process's own CUDA context on it; only a GPU an earlier point's nsys
+    server left held (LEFT_HELD) is checked again."""
     if pinned:
+        left = [d for d in (d.strip() for d in pinned.split(",")) if d in LEFT_HELD]
+        if left and (busy := busy_gpus(",".join(left))):
+            raise ConfigError(
+                f"hardware.visible_devices={pinned}: GPU {', '.join(busy)} still held after an earlier point's nsys "
+                "server stopped; stop what holds it"
+            )
+        LEFT_HELD.difference_update(left)
         return pinned
     if backend != "cuda":
         return ",".join(str(i) for i in range(n))
@@ -360,6 +382,21 @@ def idle_gpus(n, backend, pinned=None):
     if len(ids) < n:
         raise RuntimeError(f"NEED {n} FREE GPUS, have: {' '.join(ids) or 'none'}")
     return ",".join(ids[:n])
+
+
+def unreleased_gpus(handle, wait_s=GPU_RELEASE_WAIT_S, poll_s=1.0) -> list[str]:
+    """The GPUs a stopped nsys server ran on that are still in use after wait_s: under nsys the server can sit outside
+    the process group stop() kills, and keep its GPUs. GPUs nvidia-smi cannot report on count as held, and its error
+    is not raised, so stop() on a failing run leaves that run's own error the one reported."""
+    if not isinstance(handle, Handle) or not handle.nsys_report or handle.backend != "cuda" or not handle.devices:
+        return []
+    deadline = time.monotonic() + wait_s
+    try:
+        while (held := busy_gpus(handle.devices)) and time.monotonic() < deadline:
+            time.sleep(poll_s)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return [f"{handle.devices} (nvidia-smi failed: {e})"]
+    return held
 
 
 NVIDIA_SMI = ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]

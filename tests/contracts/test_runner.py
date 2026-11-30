@@ -21,6 +21,7 @@ from quettabench.config import loader
 from quettabench.config.schema import Config, ConfigError, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
 from quettabench.engines import launcher
 from quettabench.engines.base import LaunchSpec
+from quettabench.metrics.results import RunStopped
 from quettabench.workloads.sessions import TrajectorySessionTrace
 from tests.contracts import helpers
 from tests.golden._harness import REPO
@@ -1030,7 +1031,56 @@ class KeepGoing(unittest.TestCase):
 
 
 class ServerChecks(unittest.TestCase):
-    """How a run observes the server it starts or reuses."""
+    """How a run observes the server it starts, stops or reuses."""
+
+    def serve(self, startup="", during="", held=(), sets=(), observed=None):
+        """Run llama on a never-contacted server whose log holds startup before the measured pass and gains during
+        in it, whose observed settings are observed, and whose stop() finds the GPUs held still in use. Returns
+        (exception, run_status, measured, stops)."""
+        (cfg,) = loader.load(
+            RUNS[0].with_name("llama.yaml"),
+            ["engine.model=/w", "hardware.visible_devices=0", "hardware.backend=cpu", "mode.grid=null", *sets],
+            env={},
+        )
+
+        def launched(spec, out, **kw):
+            handle = handle_at(spec, out)
+            (Path(out) / "server.log").write_text(startup)
+            return handle
+
+        def measure(trace, driver, mode, writer, workload):
+            with (writer.dir / "server.log").open("a") as log:
+                log.write(during)
+            writer.finish({})
+
+        def stop(handle, *args, **kwargs):
+            handle.held_gpus = list(held)
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(runner.launcher, "start", side_effect=launched),
+            mock.patch.object(launcher.Handle, "stop", autospec=True, side_effect=stop) as stopped,
+            mock.patch.object(runner.observe, "observe_server", return_value=observed or {}),
+            mock.patch.object(runner, "build_trace", return_value=mock.MagicMock(file_sha256=None)),
+            mock.patch.object(runner.serve, "run", side_effect=measure) as measured_pass,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            raised = None
+            try:
+                runner.run_one(cfg, Path(td, "run"))
+            except Exception as e:
+                raised = e
+            run_json = Path(td, "run", "run.json")
+            status = json.loads(run_json.read_text())["run_status"] if run_json.exists() else None
+        return raised, status, measured_pass.called, stopped.call_count
+
+    def test_an_nsys_server_that_keeps_its_gpus_fails_the_point_in_its_run_json(self):
+        raised, status, ran, stops = self.serve(held=["0 (40000 MiB used)"])
+        why = "GPU 0 (40000 MiB used) not free after its nsys server stopped; stop what holds it"
+        self.assertTrue(ran)
+        self.assertIsInstance(raised, RunStopped)
+        self.assertEqual(status, {"status": "failed", "reason": why})
+        self.assertEqual(stops, 1)
 
     def test_a_point_on_a_shared_server_takes_that_servers_gpus(self):
         # A pick would see them held by the shared server itself and refuse them, or record others.

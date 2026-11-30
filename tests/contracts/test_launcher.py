@@ -1,6 +1,8 @@
 """start/health/engine.json/stop on a fake server; no child survives stop."""
 
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import socket
@@ -630,6 +632,92 @@ class IdleGpus(unittest.TestCase):
             self.assertEqual(launcher.idle_gpus(2, "cuda", pinned="1,0"), "1,0")
             self.assertEqual(launcher.idle_gpus(1, "cuda", pinned="GPU-b1"), "GPU-b1")
         smi.assert_not_called()
+
+
+class GpuRelease(unittest.TestCase):
+    def handle(self, **kw):
+        return launcher.Handle("vllm", "http://127.0.0.1:1", 1, Path("r"), mock.Mock(), **kw)
+
+    def test_an_nsys_server_that_keeps_its_gpus_after_stop_is_named(self):
+        nsys = self.handle(nsys_report="/r/nsys", devices="0,1")
+        memory = [[("0", "GPU-a0", 50000.0), ("1", "GPU-b1", 2.0)], [("0", "GPU-a0", 3.0), ("1", "GPU-b1", 2.0)]]
+        with (
+            mock.patch.object(launcher, "gpu_memory", side_effect=[memory[0], memory[0], memory[1]]),
+            mock.patch.object(launcher.time, "sleep"),
+        ):
+            self.assertEqual(launcher.unreleased_gpus(nsys, wait_s=0), ["0 (50000 MiB used)"])
+            self.assertEqual(launcher.unreleased_gpus(nsys, wait_s=60), [])  # freed on the second look
+
+    def test_stop_names_the_gpus_an_nsys_server_kept_and_raises_nothing(self):
+        # Every path that stops a server checks, a failed point's and a shared server's too; a run's own failure stays
+        # the one reported.
+        nsys = self.handle(nsys_report="/r/nsys", devices="0")
+        with (
+            mock.patch.object(launcher.Handle, "_signal_group", return_value=False),
+            mock.patch.object(launcher, "wait_for_report"),
+            mock.patch.object(launcher, "unreleased_gpus", return_value=["0 (50000 MiB used)"]) as check,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            nsys.stop()
+            self.handle(devices="0").stop()
+        self.assertEqual(nsys.held_gpus, ["0 (50000 MiB used)"])
+        self.assertIn("GPU 0 (50000 MiB used) not free after its nsys server stopped", out.getvalue())
+        check.assert_called_once_with(nsys)  # a server without an nsys capture is not waited on
+
+    def test_gpus_nvidia_smi_cannot_report_on_count_as_held_and_stop_raises_nothing(self):
+        nsys = self.handle(nsys_report="/r/nsys", devices="0,1")
+        for error in (
+            subprocess.CalledProcessError(9, "nvidia-smi"),
+            subprocess.TimeoutExpired("nvidia-smi", launcher.NVIDIA_SMI_TIMEOUT_S),
+            FileNotFoundError("nvidia-smi"),
+        ):
+            with (
+                self.subTest(type(error).__name__),
+                mock.patch.object(launcher.subprocess, "run", side_effect=error),
+                mock.patch.object(launcher.Handle, "_signal_group", return_value=False),
+                mock.patch.object(launcher, "wait_for_report"),
+                mock.patch.object(launcher, "LEFT_HELD", set()),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                nsys.stop()
+                self.assertEqual(len(nsys.held_gpus), 1)
+                self.assertTrue(nsys.held_gpus[0].startswith("0,1 (nvidia-smi failed: "))
+        with mock.patch.object(launcher.subprocess, "run", return_value=mock.Mock(stdout="0, GPU-a0, 3\n")) as smi:
+            launcher.gpu_memory()
+        self.assertEqual(smi.call_args.kwargs["timeout"], launcher.NVIDIA_SMI_TIMEOUT_S)
+
+    def test_a_later_point_pinned_to_gpus_an_nsys_server_kept_is_checked_again(self):
+        # The matrix's opening check (runner.refuse_held_pins) came before the nsys point left them held.
+        held = [("0", "GPU-a0", 50000.0), ("1", "GPU-b1", 2.0)]
+        freed = [("0", "GPU-a0", 3.0), ("1", "GPU-b1", 2.0)]
+        nsys = self.handle(nsys_report="/r/nsys", devices="0")
+        with (
+            mock.patch.object(launcher, "LEFT_HELD", set()),
+            mock.patch.object(launcher, "unreleased_gpus", return_value=["0 (50000 MiB used)"]),
+            mock.patch.object(launcher, "gpu_memory", side_effect=[held, freed]) as memory,
+            mock.patch.object(launcher.Handle, "_signal_group", return_value=False),
+            mock.patch.object(launcher, "wait_for_report"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            nsys.stop()
+            self.assertEqual(launcher.LEFT_HELD, {"0"})
+            self.assertEqual(launcher.idle_gpus(1, "cuda", pinned="1"), "1")  # not one it kept: no look
+            memory.assert_not_called()
+            with self.assertRaisesRegex(ConfigError, r"visible_devices=0: GPU 0 \(50000 MiB used\) still held"):
+                launcher.idle_gpus(1, "cuda", pinned="0")
+            self.assertEqual(launcher.idle_gpus(1, "cuda", pinned="0"), "0")  # freed since
+            self.assertEqual(launcher.LEFT_HELD, set())
+
+    def test_only_a_local_cuda_nsys_server_is_checked(self):
+        with mock.patch.object(launcher, "gpu_memory") as memory:
+            for handle in (
+                self.handle(devices="0"),
+                self.handle(nsys_report="/r/nsys"),
+                self.handle(nsys_report="/r/nsys", devices="0", backend="rocm"),
+                launcher.NoServer(Path("r")),
+            ):
+                self.assertEqual(launcher.unreleased_gpus(handle), [])
+        memory.assert_not_called()
 
     def test_a_launch_records_the_gpus_it_started_on(self):
         spec = LaunchSpec(adapter="x", server_argv=("x",), port=free_port())

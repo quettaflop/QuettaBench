@@ -502,6 +502,10 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False, allow_unverif
     end_window(window, writer, out)
     if not shared and not keep:
         handle.stop()
+        if isinstance(handle, launcher.Handle) and handle.held_gpus:
+            writer.fail_finished(
+                f"GPU {', '.join(handle.held_gpus)} not free after its nsys server stopped; stop what holds it"
+            )
     return handle
 
 
