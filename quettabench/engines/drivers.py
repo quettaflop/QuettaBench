@@ -131,6 +131,24 @@ def _delta_chars(delta: dict) -> int:
     return n
 
 
+def has_streamed_output(choice: dict) -> bool:
+    """vLLM v0.34.0's chat token rule (benchmarks/lib/endpoint_request_func.py:398-413): a delta with content,
+    reasoning, reasoning_content, tool_calls or function_call is output, and so is content "" without a role (a token
+    that decodes to no text); the opening role chunk and an empty finish delta are not."""
+    delta = choice.get("delta")
+    if not isinstance(delta, dict):
+        return False
+    if (
+        delta.get("content")
+        or delta.get("reasoning")
+        or delta.get("reasoning_content")
+        or delta.get("tool_calls")
+        or delta.get("function_call")
+    ):
+        return True
+    return delta.get("content") == "" and "role" not in delta
+
+
 async def sse_lines(content):
     """The stream's lines, however long. aiohttp's own line iterator fails a line over twice its read buffer
     (512 KB by default), and vLLM 0.33 sent single events longer than that for prompts over 100k tokens."""
@@ -231,8 +249,9 @@ async def _stream_chat(
     chunk_usage: bool = False,
     pin_sampling: bool = False,
 ) -> RequestResult:
-    """Every chunk with choices is a token event; each records its delta characters and, under chunk_usage, the
-    server's cumulative completion_tokens."""
+    """A chunk whose delta carries output (has_streamed_output) is a token event; each records its delta characters
+    and, under chunk_usage, the server's cumulative completion_tokens. heard gets the arrival time of every parsed
+    line, and a request with no parsed line for read_timeout_s fails as a timeout."""
     headers = _headers(api_key, extra_headers, request_id)
     payload = _payload(
         model,
@@ -315,10 +334,13 @@ async def _stream_chat(
                 choices = chunk.get("choices", [])
                 if not choices:
                     continue
+                if not has_streamed_output(choices[0]):
+                    # A count on a chunk without output (the finish after a held tool call) belongs to the last token.
+                    if chunk_tokens and (count := _chunk_count(chunk)) != NO_COUNT:
+                        chunk_tokens[-1] = count
+                    continue
 
-                # vllm bench serve's rule: every chunk with choices is a token event, the finish chunk included,
-                # so decode the server buffered (a tool call its parser emits whole) is in the request's time.
-                delta = choices[0].get("delta") or {}
+                delta = choices[0]["delta"]
                 if capture_text and delta.get("content"):
                     text_parts.append(delta["content"])
                 chunk_chars.append(_delta_chars(delta))
@@ -331,7 +353,8 @@ async def _stream_chat(
                     itl.append(now - last_token_time)
                     last_token_time = now
 
-        # The request ends at its last chunk with choices; the usage chunk, [DONE] and the close come after.
+        # The request ends at its last output chunk (endpoint_request_func.py:494-496); a finish chunk without output,
+        # the usage chunk, [DONE] and the close come after.
         stream_closed = time.perf_counter() - start_time
         e2el = last_token_time - start_time if ttft is not None else stream_closed
         failure = _stream_failure(done, bad_line)
@@ -509,17 +532,17 @@ async def _stream_completions(
                 if not choices:
                     continue
 
+                # Every chunk with choices is a token event, as vllm bench serve counts it: a token can decode to no
+                # text (a special token, half a UTF-8 character).
+                chunk_chars.append(len(choices[0].get("text") or ""))
+                chunk_tokens.append(_chunk_count(chunk))
+
                 last_choices_time = now
-                # A chunk with empty text is not a token event (QuettaServe sends one before its first token).
-                if choices[0].get("text"):
-                    chunk_chars.append(len(choices[0]["text"]))
-                    chunk_tokens.append(_chunk_count(chunk))
-                    if ttft is None:
-                        ttft = now - start_time
-                        last_token_time = now
-                    else:
-                        itl.append(now - last_token_time)
-                        last_token_time = now
+                if ttft is None:
+                    ttft = now - start_time
+                else:
+                    itl.append(now - last_token_time)
+                last_token_time = now
 
         # The request ends at its last chunk with choices, as vllm bench serve counts it; the usage chunk, [DONE]
         # and the close come after.
@@ -576,8 +599,8 @@ async def _stream_completions(
 
 # endpoint -> (stream body, first-token rule)
 ENDPOINTS: dict[str, tuple[Callable[..., Awaitable[RequestResult]], str]] = {
-    "chat": (_stream_chat, "first_choices_chunk"),
-    "completions": (_stream_completions, "first_nonempty_text"),
+    "chat": (_stream_chat, "first_output_chunk"),
+    "completions": (_stream_completions, "first_choices_chunk"),
 }
 
 # vLLM mounts the reset router only with VLLM_SERVER_DEV_MODE=1; otherwise 404. SGLang's flush is always mounted

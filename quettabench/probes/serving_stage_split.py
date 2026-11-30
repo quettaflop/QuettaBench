@@ -16,7 +16,7 @@ from pathlib import Path
 
 import aiohttp
 
-from quettabench.engines.drivers import sse_lines
+from quettabench.engines.drivers import has_streamed_output, sse_lines
 from quettabench.metrics.summary import counter_total
 from quettabench.probes.base import launch_vllm, run_recorded
 from quettabench.profiling.engine_side import scrape_metrics
@@ -95,8 +95,8 @@ async def ttft_once(session, url, model, content, request_id=None):
             if ds == "[DONE]":
                 break
             ch = json.loads(ds)
-            cc = ch.get("choices", [])
-            if ttft_ms is None and cc and cc[0].get("delta", {}).get("content") is not None:
+            cc = ch.get("choices") or []
+            if ttft_ms is None and cc and has_streamed_output(cc[0]):
                 ttft_ms = (time.perf_counter() - t_send) * 1000.0
             if ch.get("usage"):
                 usage = ch["usage"]

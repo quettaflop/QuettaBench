@@ -406,13 +406,14 @@ def mix_diff(a, b, fields=MIX_FIELDS) -> list[str]:
 
 def latency_rules(run) -> dict:
     """How a serve run read its latencies, keyed by the run.json field that states it, for compare's rule gate:
-    each section's percentile_method, serve's tpot_rule and the schema version."""
+    each section's percentile_method, serve's ttft_rule and tpot_rule and the schema version."""
     summary = run.get("summary") or {}
     rules = {"schema_version": run.get("schema_version"), "percentile_method": summary.get("percentile_method")}
     for name, section in summary.items():
         if isinstance(section, dict) and "percentile_method" in section:
             rules[f"{name}.percentile_method"] = section["percentile_method"]
-    rules["serve.tpot_rule"] = (summary.get("serve") or {}).get("tpot_rule")
+    for rule in ("ttft_rule", "tpot_rule"):
+        rules[f"serve.{rule}"] = (summary.get("serve") or {}).get(rule)
     return rules
 
 
@@ -426,11 +427,16 @@ def settings_of(engine, grid=False) -> str:
 
 
 def rule_diff(a, b) -> list[str]:
-    """Name each latency rule both serve runs state and state differently; a section one run lacks is not a rule
-    difference, and a run that is not a serve run has no rules."""
+    """Name each latency rule two serve runs state differently, a rule one run states and the other does not (a run
+    from before the rule was recorded) included; a section one run lacks is not a rule difference, and a run that is
+    not a serve run has no rules."""
     if a is None or b is None:
         return []
-    return [f"{k}: {a[k]!r} vs {b[k]!r}" for k in sorted(set(a) & set(b)) if None not in (a[k], b[k]) and a[k] != b[k]]
+
+    def said(rule):
+        return "unstated" if rule is None else repr(rule)
+
+    return [f"{k}: {said(a[k])} vs {said(b[k])}" for k in sorted(set(a) & set(b)) if a[k] != b[k]]
 
 
 def served_workload(summary) -> str | None:
@@ -1389,6 +1395,9 @@ class ServeRun:
             f"  {k} {v}" for k, v in own.items()
         )
 
+    def rule_diff_against(self, baseline) -> list[str]:
+        return rule_diff(latency_rules(baseline.run), latency_rules(self.run))
+
     def withheld_against(self, baseline, allow_method_mismatch=False) -> list[str]:
         """Why this run's ratios against the baseline run are withheld: the gates pair() applies to serve runs, plus
         the setup an engine comparison must share. The baseline is checked for comparability as well."""
@@ -1407,7 +1416,7 @@ class ServeRun:
         else:
             why += self.effective_diff(baseline) + prompt_token_diff(baseline.path, self.path)
         if not allow_method_mismatch:
-            why += [f"rule {d}" for d in rule_diff(latency_rules(baseline.run), latency_rules(self.run))]
+            why += [f"rule {d}" for d in self.rule_diff_against(baseline)]
         steady = baseline.summary.get("steady") or {}, self.summary.get("steady") or {}
         fields = MIX_FIELDS if self.engine == baseline.engine else ASKED_FIELDS
         why += [f"mix {d}" for d in mix_diff(steady[0].get("workload_mix"), steady[1].get("workload_mix"), fields)]
@@ -1451,6 +1460,7 @@ class ServingComparison:
     withheld: dict  # label -> reasons its ratios are withheld
     invalid: dict  # label -> why its window has no numbers
     rows: list
+    forced_rules: dict = field(default_factory=dict)
 
     @classmethod
     def of(cls, runs, allow_method_mismatch=False):
@@ -1458,6 +1468,11 @@ class ServingComparison:
         windows = {run.window for run in runs}
         window = windows.pop() if len(windows) == 1 else None
         withheld = {label: run.withheld_against(runs[0], allow_method_mismatch) for label, run in zip(labels, runs)}
+        forced_rules = {}
+        if allow_method_mismatch:
+            for label, run in zip(labels[1:], runs[1:]):
+                if diffs := run.rule_diff_against(runs[0]):
+                    forced_rules[label] = diffs
         if window is None:
             reason = f"window: {', '.join(f'{lb} {r.window}' for lb, r in zip(labels, runs))}"
             withheld = {label: [*why, reason] for label, why in withheld.items()}
@@ -1480,7 +1495,7 @@ class ServingComparison:
                 {"metric": metric.label, "values": values, "vs_first": ratios}
                 | ({"note": CHUNK_GAP_ACROSS_ENGINES} if across else {})
             )
-        return cls(runs, labels, window, withheld, invalid, rows)
+        return cls(runs, labels, window, withheld, invalid, rows, forced_rules)
 
     @property
     def complete(self) -> bool:
@@ -1508,6 +1523,8 @@ class ServingComparison:
         lines.append(f"SETTINGS {self.settings}")
         lines += [f"RUN {label:<12} {run.path.name}  {run.facts()}" for label, run in zip(self.labels, self.runs)]
         lines += [f"WITHHELD {label}: {why}" for label, reasons in self.withheld.items() for why in reasons]
+        for label, diffs in self.forced_rules.items():
+            lines += [f"RULE DIFF {d}; forced by allow_method_mismatch ({self.labels[0]} vs {label})" for d in diffs]
         lines += [f"NO WINDOW {label}: {why}" for label, why in self.invalid.items()]
         if self.rows:
             width = max(12, *(len(lb) + 2 for lb in self.labels))
@@ -1527,6 +1544,7 @@ class ServingComparison:
             "settings": self.settings,
             "runs": [{"label": lb, "dir": str(r.path), "engine": r.engine} for lb, r in zip(self.labels, self.runs)],
             "withheld": self.withheld,
+            **({"forced_rules": self.forced_rules} if self.forced_rules else {}),
             "invalid": self.invalid,
             "rows": self.rows,
         }

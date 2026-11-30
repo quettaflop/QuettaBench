@@ -1414,10 +1414,12 @@ class ServerParity(unittest.TestCase):
             )
 
 
-def serve_run_dir(root, name, schema=RUN_SCHEMA_VERSION, method="nearest", tpot_rule=TPOT_RULE, steady=True):
+def serve_run_dir(
+    root, name, schema=RUN_SCHEMA_VERSION, method="nearest", tpot_rule=TPOT_RULE, steady=True, ttft_rule=None
+):
     summary = {
         "percentile_method": "linear",
-        "serve": {"percentile_method": method, "tpot_rule": tpot_rule},
+        "serve": {"percentile_method": method, "tpot_rule": tpot_rule, "ttft_rule": ttft_rule},
         **({"steady": {"percentile_method": "nearest"}} if steady else {}),
     }
     doc = {**observed_run(), "schema_version": schema, "config": {"engine": {}}, "summary": summary}
@@ -1477,8 +1479,29 @@ class LatencyRuleGate(unittest.TestCase):
             ["serve.tpot_rule: '(e2el - ttft) / (n - 1)' vs 'mean chunk gap'"],
         )
         report = compare.pair(a, older, now=NOW)
-        self.assertEqual(report.rule_diff, ["schema_version: 2 vs 1"])
+        self.assertEqual(
+            report.rule_diff, ["schema_version: 2 vs 1", "serve.tpot_rule: '(e2el - ttft) / (n - 1)' vs unstated"]
+        )
         self.assertFalse(report.comparable)
+
+    def test_runs_whose_first_token_was_found_by_different_rules_are_not_ranked(self):
+        with tempfile.TemporaryDirectory() as td:
+            chat = serve_run_dir(td, "a", ttft_rule="first_output_chunk")
+            older_chat = serve_run_dir(td, "b", ttft_rule="first_choices_chunk")
+        report = compare.pair(chat, older_chat, now=NOW)
+        self.assertEqual(report.rule_diff, ["serve.ttft_rule: 'first_output_chunk' vs 'first_choices_chunk'"])
+        self.assertFalse(report.comparable)
+
+    def test_a_run_that_states_no_first_token_rule_is_not_ranked_beside_one_that_does(self):
+        # A run.json from before ttft_rule was recorded may have read chat TTFT at the role chunk.
+        with tempfile.TemporaryDirectory() as td:
+            chat = serve_run_dir(td, "a", ttft_rule="first_output_chunk")
+            unstated = serve_run_dir(td, "b")
+            also_unstated = serve_run_dir(td, "c")
+        report = compare.pair(chat, unstated, now=NOW)
+        self.assertEqual(report.rule_diff, ["serve.ttft_rule: 'first_output_chunk' vs unstated"])
+        self.assertFalse(report.comparable)
+        self.assertEqual(compare.pair(unstated, also_unstated, now=NOW).rule_diff, [])
 
     def test_grid_runs_and_baselines_carry_no_latency_rules(self):
         ours = compare.read_bench_log(FIXTURES / "bench_loop.log")
@@ -1717,6 +1740,29 @@ class ServingTable(unittest.TestCase):
             pinned = serving(td, old, new).withheld
         self.assertEqual(alike, {"vllm": [], "sglang": []})
         self.assertEqual(pinned["sglang"], ["setup mode.pin_sampling: False vs True"])
+
+    def test_a_forced_serving_ratio_keeps_each_rule_difference_with_its_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            base, changed, other = (compare.ServeRun.read(serving_run(td, n)) for n in ("base", "changed", "other"))
+            changed.summary["serve"].update(percentile_method="linear", ttft_rule="first_output_chunk")
+            other.summary["workload"]["plan_hash"] = "p2"
+            runs = [base, changed, other]
+            strict = compare.ServingComparison.of(runs)
+            forced = compare.ServingComparison.of(runs, allow_method_mismatch=True)
+        diffs = [
+            "serve.percentile_method: 'nearest' vs 'linear'",
+            "serve.ttft_rule: unstated vs 'first_output_chunk'",
+        ]
+        self.assertEqual(strict.withheld["changed"], [f"rule {d}" for d in diffs])
+        self.assertTrue(all(r["vs_first"] == [None, None] for r in strict.rows))
+        self.assertTrue(all(r["vs_first"] == [1.0, None] for r in forced.rows))
+        self.assertEqual(forced.withheld["other"], strict.withheld["other"])
+        self.assertEqual(
+            [line for line in forced.render().splitlines() if line.startswith("RULE DIFF")],
+            [f"RULE DIFF {d}; forced by allow_method_mismatch (base vs changed)" for d in diffs],
+        )
+        self.assertEqual(forced.to_json()["forced_rules"], {"changed": diffs})
+        self.assertNotIn("forced_rules", strict.to_json())
 
     def test_each_ratio_is_how_many_times_better_than_the_first_run(self):
         with tempfile.TemporaryDirectory() as td:

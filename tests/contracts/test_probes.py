@@ -34,6 +34,7 @@ from quettabench.metrics.results import RunWriter
 from quettabench.metrics.summary import parse_prometheus
 from quettabench.probes import base as probes_base, serving_decode_grid as grid
 from quettabench.probes.base import ProbeRow, emit, launch_vllm, out_root, run_id, run_recorded
+from tests.contracts import helpers
 from tests.contracts.helpers import Reply
 
 PROBES = Path(__file__).resolve().parents[2] / "quettabench" / "probes"
@@ -85,6 +86,16 @@ class DecodeGridCells(unittest.TestCase):
         ):
             (row,) = asyncio.run(serving_decode_grid._run_shard([spec], 1, "k", "m", "ignore_eos", None))
         self.assertEqual(row["lag_p99_ms"], 10.0)
+
+    def test_a_token_event_is_a_chunk_with_choices_not_a_usage_only_one(self):
+        from quettabench.probes import serving_decode_grid
+
+        clock = [0.0]
+        stream = helpers.TimedStream(clock, helpers.COMPLETIONS_USAGE_THEN_TEXT)
+        session = types.SimpleNamespace(post=lambda *a, **kw: stream)
+        with mock.patch.object(serving_decode_grid.time, "perf_counter", lambda: clock[0]):
+            times = asyncio.run(serving_decode_grid._stream_once(session, "http://stub", {}, {}))
+        self.assertEqual(times, [0.30, 0.49])
 
 
 def test_grid_counts_long_choice():
@@ -431,6 +442,20 @@ class LaunchVllm(unittest.TestCase):
                 & {"subprocess.Popen", "launcher.start"} - ({"launcher.start"} if path.name == "base.py" else set()),
                 path.name,
             )
+
+
+def stage_split_ttft(frames):
+    from quettabench.probes import serving_stage_split as sss
+
+    clock = [0.0]
+    session = types.SimpleNamespace(post=lambda *a, **kw: helpers.TimedStream(clock, frames))
+    with mock.patch.object(sss.time, "perf_counter", lambda: clock[0]):
+        return asyncio.run(sss.ttft_once(session, "http://stub", "m", "hi"))["ttft_ms"]
+
+
+def test_stage_split_ttft_is_the_first_chunk_with_output_not_the_role_chunk():
+    assert stage_split_ttft(helpers.CHAT_ROLE_THEN_OUTPUT) == pytest.approx(300.0)
+    assert stage_split_ttft(helpers.CHAT_ROLE_THEN_OUTPUT[:1]) is None
 
 
 class StageSplitKey(unittest.TestCase):

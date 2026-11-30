@@ -177,7 +177,7 @@ class SingleTurn(unittest.TestCase):
         bad = [r for r in rows if not r["success"]]
         self.assertEqual(
             [(r["request_index"], r["error_kind"], r["error"]) for r in bad],
-            [(3, "empty_reply", "the reply carried no chunk with choices")],
+            [(3, "empty_reply", "the reply carried no token chunk")],
         )
         self.assertEqual(summary.sections["serve"]["n"], 5)
         self.assertEqual((summary.status, summary.core.failed_requests), ("partial", 1))

@@ -94,9 +94,9 @@ class PercentileTest(unittest.TestCase):
 
 class ServeSummaryTest(unittest.TestCase):
     RECORDS = [
-        {"ttft_ms": 10.0, "tpot_ms": 5.0, "out_tokens": 3},
-        {"ttft_ms": 30.0, "tpot_ms": None, "out_tokens": 1},
-        {"ttft_ms": 20.0, "tpot_ms": 7.0, "out_tokens": 3},
+        {"ttft_ms": 10.0, "tpot_ms": 5.0, "out_tokens": 3, "ttft_rule": "first_output_chunk"},
+        {"ttft_ms": 30.0, "tpot_ms": None, "out_tokens": 1, "ttft_rule": "first_output_chunk"},
+        {"ttft_ms": 20.0, "tpot_ms": 7.0, "out_tokens": 3, "ttft_rule": "first_output_chunk"},
     ]
 
     def test_percentiles_are_linear_and_say_so(self):
@@ -109,6 +109,9 @@ class ServeSummaryTest(unittest.TestCase):
         self.assertEqual(s["tpot_rule"], "(e2el - ttft) / (n - 1)")
         self.assertEqual(s["req_s"], 1.5)
         self.assertEqual(s["tok_s"], 3.5)
+
+    def test_the_rule_that_found_each_first_token_is_stated(self):
+        self.assertEqual(summarize_serve(self.RECORDS, 2.0)["ttft_rule"], "first_output_chunk")
 
     def test_no_tpot_and_zero_wall(self):
         s = summarize_serve([{"ttft_ms": 1.0, "tpot_ms": None, "out_tokens": 1}], 0.0)

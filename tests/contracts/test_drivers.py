@@ -111,17 +111,63 @@ class TtftRules(unittest.TestCase):
         r, payload = send(
             "chat", [{"choices": [{"delta": {"reasoning": "r"}}]}, {"choices": [{"delta": {"content": "a"}}]}]
         )
-        self.assertEqual((r.ttft_rule, len(r.itl)), ("first_choices_chunk", 1))
+        self.assertEqual((r.ttft_rule, len(r.itl)), ("first_output_chunk", 1))
         self.assertEqual(payload["messages"][0]["content"], "hi")
 
-    def test_completions_skips_empty_text(self):
+    def test_a_chat_delta_is_output_exactly_as_vllm_0_34_reads_it(self):
+        # vLLM v0.34.0 benchmarks/lib/endpoint_request_func.py:398-413, case by case.
+        cases = [
+            ({"content": "a"}, True),
+            ({"content": ""}, True),  # a token that decodes to no text
+            ({"role": "assistant", "content": ""}, False),  # the opening role chunk
+            ({"role": "assistant", "content": "a"}, True),
+            ({}, False),  # an empty finish delta
+            ({"content": None}, False),
+            ({"reasoning": "r"}, True),
+            ({"reasoning_content": "r"}, True),
+            ({"tool_calls": [{"index": 0}]}, True),
+            ({"tool_calls": []}, False),
+            ({"function_call": {"name": "f"}}, True),
+        ]
+        for delta, output in cases:
+            with self.subTest(delta=delta):
+                self.assertIs(drivers.has_streamed_output({"delta": delta}), output)
+        self.assertFalse(drivers.has_streamed_output({"text": "a"}))
+        self.assertFalse(drivers.has_streamed_output({"delta": "a"}))
+
+    def test_a_chat_reply_of_a_role_chunk_and_an_empty_finish_has_no_first_token(self):
+        role = {"choices": [{"delta": {"role": "assistant", "content": ""}}]}
+        finish = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+        usage = {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 0}}
+        r = _run(_ChatSession(_chat_sse([role, finish, usage])))
+        # serve fails it as an empty reply, as vllm bench serve does ("Never received a valid chunk").
+        self.assertEqual((r.ttft, list(r.itl), list(r.chunk_chars)), (None, [], []))
+
+    def test_the_chat_role_chunk_is_neither_the_first_token_nor_a_gap(self):
+        # The role chunk leaves 60 ms before the first token, as it does when a parser holds the first output.
+        role = {"choices": [{"delta": {"role": "assistant", "content": ""}}]}
+        usage = {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+        lines = _chat_sse([role, _delta("a"), _delta("b"), usage])
+        r = _run(_ChatSession(lines, pause_before=b'data: {"choices": [{"delta": {"content": "a"', pause_s=0.06))
+        self.assertTrue(r.success, r.error)
+        self.assertGreaterEqual(r.ttft, 0.055)
+        self.assertEqual(len(r.itl), 1)
+        self.assertLess(r.itl[0], 0.03)
+        self.assertEqual(list(r.chunk_chars), [1, 1])
+
+    def test_completions_counts_a_chunk_whose_token_has_no_text(self):
         r, payload = send(
             "completions",
             [{"choices": [{"text": ""}]}, {"choices": [{"text": "a"}]}, {"choices": [{"text": "b"}]}],
             prompt_token_ids=[1, 2],
         )
-        self.assertEqual((r.ttft_rule, len(r.itl)), ("first_nonempty_text", 1))
+        self.assertEqual((r.ttft_rule, len(r.itl)), ("first_choices_chunk", 2))
         self.assertEqual(payload["prompt"], [1, 2])
+
+    def test_a_reply_of_textless_tokens_is_a_success(self):
+        r, _ = send("completions", [{"choices": [{"text": ""}]}, {"choices": [{"text": ""}]}], prompt_token_ids=[1])
+        self.assertTrue(r.success, r.error)
+        self.assertIsNotNone(r.ttft)
 
     def test_completions_rejects_capture_text_as_before(self):
         with self.assertRaises(TypeError):
@@ -131,7 +177,7 @@ class TtftRules(unittest.TestCase):
         r = asyncio.run(
             HttpDriver("completions").send_request(session=None, url="u", model="m", messages=[], max_tokens=1)
         )
-        self.assertEqual((r.success, r.error_kind, r.ttft_rule), (False, "client_error", "first_nonempty_text"))
+        self.assertEqual((r.success, r.error_kind, r.ttft_rule), (False, "client_error", "first_choices_chunk"))
 
 
 class Reset(unittest.TestCase):
@@ -223,7 +269,7 @@ class BoundDriver(unittest.TestCase):
             ),
             ([5, 6], 3, 7, 3, True, "r1"),
         )
-        self.assertEqual(result.ttft_rule, "first_nonempty_text")
+        self.assertEqual(result.ttft_rule, "first_choices_chunk")
 
     def test_chat_send_uses_messages_and_captures_text_when_asked(self):
         drv, session = self.driver("chat", [{"choices": [{"delta": {"content": "hey"}}]}])
@@ -578,16 +624,18 @@ class PinnedOutputTests(unittest.TestCase):
         finish = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
         usage = {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 6}}
         r = _run(_ChatSession(_chat_sse([role, _delta("ab"), _delta("c"), _delta("def"), finish, usage])))
-        self.assertEqual((list(r.chunk_chars), r.chunk_tokens), ([0, 2, 1, 3, 0], None))
-        self.assertEqual(jsonl_row(r)["chunk_chars"], [0, 2, 1, 3, 0])
+        # One entry per token event: the role chunk and the empty finish delta are none.
+        self.assertEqual((list(r.chunk_chars), r.chunk_tokens), ([2, 1, 3], None))
+        self.assertEqual(jsonl_row(r)["chunk_chars"], [2, 1, 3])
         # Reasoning and tool-call arguments count; the tool call's name does not.
         call = {"index": 0, "function": {"name": "bash", "arguments": '{"a": 1}'}}
         r = _run(_ChatSession(_chat_sse([_delta(None, reasoning_content="xyz"), _delta(None, tool_calls=[call])])))
         self.assertEqual(list(r.chunk_chars), [3, 8])
-        # Under continuous usage the server's cumulative count rides on every chunk; a speculative chunk adds 3.
+        # Under continuous usage the server's cumulative count rides on every chunk; a speculative chunk adds 3. A
+        # count on a chunk without output (here a finish after 2 held tokens) goes to the last token event.
         counted = [
             {**c, "usage": {"prompt_tokens": 3, "completion_tokens": k}}
-            for c, k in zip([role, _delta("ab"), _delta("cdefg"), finish], [0, 1, 4, 4])
+            for c, k in zip([role, _delta("ab"), _delta("cdefg"), finish], [0, 1, 4, 6])
         ]
         session = _ChatSession(_chat_sse(counted))
         r = asyncio.run(
@@ -596,11 +644,11 @@ class PinnedOutputTests(unittest.TestCase):
                 url="http://stub",
                 model="m",
                 messages=[{"role": "user", "content": "hi"}],
-                max_tokens=4,
+                max_tokens=6,
                 chunk_usage=True,
             )
         )
-        self.assertEqual((list(r.chunk_tokens), r.output_tokens), ([0, 1, 4, 4], 4))
+        self.assertEqual((list(r.chunk_tokens), r.output_tokens), ([1, 6], 6))
         self.assertEqual(session.payload["stream_options"], {"include_usage": True, "continuous_usage_stats": True})
         plain = _ChatSession(_chat_sse([_delta("a")]))
         _run(plain)
@@ -644,8 +692,9 @@ class PinnedOutputTests(unittest.TestCase):
         self.assertEqual((row["sent_at_ms"], row["stream_closed_ms"], row["completed_at_ms"]), (1500.0, 2250.0, 2300.0))
         self.assertNotIn("sent_perf_s", row)
 
-    def test_a_finish_chunk_with_an_empty_delta_ends_the_request_and_counts_as_a_chunk(self):
-        # A tool-call parser can emit nothing for seconds and then a bare finish chunk: that decode counts.
+    def test_the_request_ends_at_its_last_output_chunk_not_at_an_empty_finish_delta(self):
+        # Only output chunks advance the request's end (endpoint_request_func.py:494-496): a bare finish chunk a
+        # tool-call parser sends 60 ms later is neither a gap nor the end.
         finish = {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
         lines = _chat_sse(
             [_delta("a"), _delta("b"), finish, {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 40}}]
@@ -661,9 +710,9 @@ class PinnedOutputTests(unittest.TestCase):
             )
         )
         self.assertTrue(r.success)
-        self.assertGreaterEqual(r.e2el - r.ttft, 0.055)
-        self.assertEqual(len(r.itl), 2)
-        self.assertGreaterEqual(r.itl[-1], 0.055)
+        self.assertLess(r.e2el - r.ttft, 0.03)
+        self.assertEqual(len(r.itl), 1)
+        self.assertGreaterEqual(r.stream_closed_s - r.e2el, 0.055)
 
     def test_a_stream_that_ends_without_done_is_an_incomplete_failure_with_its_timings(self):
         session = _ChatSession(_chat_sse([_delta("a"), _delta("b")])[:-1])
@@ -925,9 +974,9 @@ class TestReasoningChunksCounted(unittest.TestCase):
         )
         r = asyncio.run(_serve_and_request(chunks))
         self.assertTrue(r.success)
-        # 9 chunks with choices (role, 3 reasoning, 4 content, finish): ttft + 8 gaps.
+        # 7 output chunks (3 reasoning, 4 content; not the role chunk or the empty finish): ttft + 6 gaps.
         self.assertIsNotNone(r.ttft)
-        self.assertEqual(len(r.itl), 8)
+        self.assertEqual(len(r.itl), 6)
         self.assertEqual(r.output_tokens, 8)
 
     def test_newer_reasoning_field_and_tool_calls_count(self):
@@ -939,7 +988,7 @@ class TestReasoningChunksCounted(unittest.TestCase):
         )
         r = asyncio.run(_serve_and_request(chunks))
         self.assertTrue(r.success)
-        self.assertEqual(len(r.itl), 5)  # role, 2 reasoning, 2 tool-call, 1 content: no finish chunk here
+        self.assertEqual(len(r.itl), 4)  # 2 reasoning, 2 tool-call, 1 content; the role chunk is no token
 
     def test_plain_content_stream_unchanged(self):
         chunks = (
@@ -949,8 +998,8 @@ class TestReasoningChunksCounted(unittest.TestCase):
         )
         r = asyncio.run(_serve_and_request(chunks))
         self.assertTrue(r.success)
-        # 7 chunks with choices (role, 5 content, finish): ttft + 6 gaps, vllm bench serve's count.
-        self.assertEqual(len(r.itl), 6)
+        # 5 content chunks: ttft + 4 gaps, vllm bench serve 0.34's count.
+        self.assertEqual(len(r.itl), 4)
 
     def test_an_event_over_aiohttps_line_limit_is_read(self):
         # vLLM 0.33 sent single events over 512 KB for prompts over 100k tokens; aiohttp's line reader refused them.
@@ -959,7 +1008,7 @@ class TestReasoningChunksCounted(unittest.TestCase):
         chunks = [big] + [_chunk({"content": "t"}) for _ in range(3)]
         r = asyncio.run(_serve_and_request(chunks))
         self.assertTrue(r.success, r.error)
-        self.assertEqual(len(r.itl), 3)
+        self.assertEqual(len(r.itl), 2)
 
 
 FAKE = Path(__file__).with_name("fake_bench.py")

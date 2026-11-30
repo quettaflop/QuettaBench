@@ -65,11 +65,12 @@ The README has the short version. This file is the reference: what each field me
 
 ## Timing rules
 
-- TTFT ends at the first chunk with choices; E2EL ends at the last chunk, the finish chunk included (vllm bench serve's rule). AIPerf starts at the first chunk with content, so it skips an empty role chunk.
+- Chat (rows' `ttft_rule: first_output_chunk`) follows vLLM v0.34.0's `vllm bench serve` (`benchmarks/lib/endpoint_request_func.py:398-413, 480-496`): a chunk is a token event only when its delta carries content, reasoning, reasoning_content, tool_calls or function_call, or `content: ""` without a role (a token that decodes to no text). TTFT is the first such chunk, the chunk gaps (rows' `itl_ms`) the gaps between them, and E2EL ends at the last; the opening role chunk and an empty finish delta are neither, so a parser that holds output does not move TTFT early. AIPerf likewise starts at the first content response.
+- Completions (`first_choices_chunk`): every chunk with choices is a token event, its text empty or not (`endpoint_request_func.py:281-296`); E2EL ends at the last such chunk.
 - The usage chunk, `[DONE]` and the close come after, in `stream_closed_s`.
 - `server_cache_hit_rate` is the engine's reported cached-token share (vLLM: `--enable-prompt-tokens-details`). The per-turn `cache_hit_rate` is the ceiling an ideal cache could reach, not a hit.
 - Percentiles interpolate linearly between the two nearest ranks, numpy's default, as `vllm bench serve` computes them (`np.percentile`, `benchmarks/serve.py:786-806` at v0.34.0), and each request and latency section states `percentile_method: linear`; the client loop-lag distribution keeps its own method (Validity, above). A run.json written before 29 Nov states `nearest` in its serve, steady, sla and burst sections; compare does not rank it against a linear run, and its per-request rows give either method.
-- TPOT is (e2el - ttft) / (output tokens - 1), none under 2 tokens (vllm bench serve's rule); the serve section states it as `tpot_rule` beside its `percentile_method` (run.json schema 2).
+- TPOT is (e2el - ttft) / (output tokens - 1), none under 2 tokens (vllm bench serve's rule), and 0 for a reply whose whole output came in one chunk (a tool call the server's parser held and released whole), in its row as in the summaries; the serve section states it as `tpot_rule` beside its `percentile_method` (run.json schema 2), and its rows' first-token rule as `ttft_rule`. Compare ranks only runs that state the same rules.
 - Every row of `requests.jsonl` carries its raw events on the run clock (`sent_at_ms`, `ttft_ms`, `itl_ms`, `stream_closed_ms`, `completed_at_ms`), so any timeline can be rebuilt.
 
 ## Terms other tools define differently

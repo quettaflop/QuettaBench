@@ -2,6 +2,8 @@
 
 import argparse
 import ast
+import contextlib
+import importlib
 import json
 import sqlite3
 import sys
@@ -501,6 +503,46 @@ class LiveProbes(unittest.TestCase):
         self.assertLessEqual({"engine.sim.closed_loop", "kernel_composed.types"}, top)
         justfile = (here.parents[1] / "justfile").read_text()
         self.assertIn("--device-yaml {{quettasim_root}}/device_spec/{{lowercase(gpu)}}.yaml", justfile)
+
+
+QUETTASIM_MODULES = (
+    "engine.backends.kernel_composed_cost",
+    "engine.core.cost",
+    "engine.factory",
+    "engine.loaders.config_loader",
+    "engine.loaders.workload",
+    "engine.sim.closed_loop",
+    "engine.sim.disagg",
+    "kernel_composed.types",
+)
+
+
+@contextlib.contextmanager
+def client_side_without_quettasim():
+    """profiling/client_side.py over stand-ins for the QuettaSim modules it imports at its top."""
+    with mock.patch.dict(sys.modules, {name: mock.MagicMock() for name in QUETTASIM_MODULES}):
+        sys.modules.pop("quettabench.profiling.client_side", None)
+        yield importlib.import_module("quettabench.profiling.client_side")
+
+
+def client_read(read, frames):
+    clock = [0.0]
+    with (
+        client_side_without_quettasim() as client,
+        mock.patch.object(client.time, "perf_counter", lambda: clock[0]),
+        mock.patch.object(client.launcher, "urlopen", lambda *a, **kw: helpers.TimedStream(clock, frames)),
+    ):
+        return read(client)
+
+
+class ClientSideFirstToken(unittest.TestCase):
+    def test_pd_proxy_ttft_is_the_first_chunk_with_output_not_the_role_chunk(self):
+        got = client_read(lambda c: c.chat_stream("http://stub", "m", "hi", "r"), helpers.CHAT_ROLE_THEN_OUTPUT)
+        self.assertAlmostEqual(got["client_ttft_ms"], 300.0)
+
+    def test_a_pd_proxy_reply_with_no_output_has_no_ttft(self):
+        got = client_read(lambda c: c.chat_stream("http://stub", "m", "hi", "r"), helpers.CHAT_ROLE_THEN_OUTPUT[:1])
+        self.assertIsNone(got["client_ttft_ms"])
 
 
 FAKE_SMI = str(Path(__file__).with_name("fake_nvidia_smi.py"))

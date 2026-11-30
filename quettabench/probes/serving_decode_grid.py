@@ -115,7 +115,8 @@ def upper_rank_p99(lags: list[float]) -> float:
 
 
 async def _stream_once(session, url: str, headers: dict, payload: dict) -> list[float]:
-    """Every completions chunk is a text delta, so none is parsed."""
+    """When each chunk with choices arrived, its text empty or not, as the completions driver counts token events; a
+    usage-only chunk is not one."""
     ts: list[float] = []
     async with session.post(url, json=payload, headers=headers) as resp:
         if resp.status != 200:
@@ -123,9 +124,12 @@ async def _stream_once(session, url: str, headers: dict, payload: dict) -> list[
         async for raw in sse_lines(resp.content):
             if not raw.startswith(b"data:"):
                 continue
-            if raw[5:12].strip().startswith(b"[DONE]"):
+            data = raw[5:].strip()
+            if data == b"[DONE]":
                 break
-            ts.append(time.perf_counter())
+            now = time.perf_counter()
+            if json.loads(data).get("choices"):
+                ts.append(now)
     return ts
 
 

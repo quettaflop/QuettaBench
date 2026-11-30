@@ -66,7 +66,8 @@ class RequestResult:
 
     # Captured only on request, to splice the reply into later turns; not written to run.json.
     generated_text: str | None = None
-    # "first_payload_chunk" (chat) or "first_nonempty_text" (completions).
+    # Which chunk is the first token: "first_output_chunk" on chat, the first whose delta carries output (vLLM
+    # v0.34.0's rule); "first_choices_chunk" on completions, the first chunk with choices.
     ttft_rule: str | None = None
     # "slot" (closed loop, concurrency slot grant) or "arrival" (open loop, scheduled arrival).
     ttft_basis: str | None = None
@@ -759,7 +760,8 @@ def steady_ttfts(indexed_ttfts, concurrency: int) -> list | None:
 
 
 def summarize_serve(records, wall_s: float, closed_concurrency: int = 0) -> dict:
-    """closed_concurrency > 0 adds steady-state TTFT percentiles; records then carry their dispatch index."""
+    """closed_concurrency > 0 adds steady-state TTFT percentiles; records then carry their dispatch index. ttft_rule
+    names the chunk each record's driver took as its first token (RequestResult.ttft_rule)."""
     if not records:
         raise ValueError("no completed requests")
     ttft = [r["ttft_ms"] for r in records]
@@ -770,6 +772,7 @@ def summarize_serve(records, wall_s: float, closed_concurrency: int = 0) -> dict
         "percentile_method": PERCENTILE_METHOD,
         "ttft_ms": pcts(ttft),
         "tpot_ms": pcts(tpot) if tpot else None,
+        "ttft_rule": "+".join(sorted({r["ttft_rule"] for r in records if r.get("ttft_rule")})) or None,
         "tpot_rule": TPOT_RULE,
         "req_s": len(records) / wall_s if wall_s > 0 else 0.0,
         "tok_s": toks / wall_s if wall_s > 0 else 0.0,

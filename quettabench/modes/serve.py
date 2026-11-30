@@ -156,11 +156,11 @@ def note_client_stall(result, stall):
 
 
 def enforce_first_chunk(result):
-    """A reply with no chunk carrying choices has no TTFT and no token timing: a failed request, not one timed by
-    its e2el."""
+    """A reply with no token chunk (none its endpoint's ttft_rule counts) has no TTFT and no token timing: a failed
+    request, not one timed by its e2el, as vllm bench serve fails it."""
     if result.success and result.ttft is None:
         result.success = False
-        result.error = "the reply carried no chunk with choices"
+        result.error = "the reply carried no token chunk"
         result.error_kind = "empty_reply"
 
 
@@ -783,6 +783,7 @@ def serve_records(pairs, open_loop):
                 "out_tokens": n,
                 "arrival_s": arrival,
                 "tpot_ms": tpot_ms(r),
+                "ttft_rule": r.ttft_rule,
             }
         )
     return out

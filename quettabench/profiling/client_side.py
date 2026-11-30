@@ -25,6 +25,7 @@ from engine.sim.disagg import Link
 from kernel_composed.types import FrontendParams
 
 from quettabench.engines import launcher
+from quettabench.engines.drivers import has_streamed_output
 
 _SWEEP_PROMPTS = [128, 256, 512, 1024, 2048]
 _CONC_SWEEP = [1, 2, 5, 10, 20, 40]
@@ -337,10 +338,15 @@ def chat_stream(proxy_url: str, model: str, text: str, rid: str, max_tokens: int
     first = None
     with launcher.urlopen(req, timeout=3600) as r:
         for line in r:
-            if line.startswith(b"data:") and first is None and b'"content"' in line:
-                first = time.perf_counter()
+            data = line[5:].strip() if line.startswith(b"data:") else b""
+            if first is None and data not in (b"", b"[DONE]"):
+                choices = json.loads(data).get("choices") or []
+                if choices and has_streamed_output(choices[0]):
+                    first = time.perf_counter()
     t1 = time.perf_counter()
-    return {"rid": rid, "client_ttft_ms": ((first or t1) - t0) * 1e3, "wall_ms": (t1 - t0) * 1e3}
+    # A reply with no output has no first token, not one at the stream's close.
+    ttft_ms = None if first is None else (first - t0) * 1e3
+    return {"rid": rid, "client_ttft_ms": ttft_ms, "wall_ms": (t1 - t0) * 1e3}
 
 
 def _loglines(path: Path) -> list[str]:
@@ -464,7 +470,7 @@ def pd_proxy_overhead_probe(a) -> list[dict]:
             "sim_d_step_ms": round(sd, 1),
             "sim_pull_ms": round(spull, 1),
             "d_resid_ms": round(d_first - sd - spull, 1),
-            "client_ttft_ms": round(client["client_ttft_ms"], 1),
+            "client_ttft_ms": None if client["client_ttft_ms"] is None else round(client["client_ttft_ms"], 1),
         }
         print(
             f"  {phase:5s} c{concurrency:<3} total={total:>7} new_p={new_p:>7} | P {prefill_ms:8.1f} ms "

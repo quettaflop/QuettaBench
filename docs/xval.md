@@ -38,7 +38,7 @@ table names why (law 4: a number that is not comparable is withheld, not footnot
 | Largest decode CUDA graph, in requests | A batch past the graph sizes decodes without graphs | xval refuses a serve point without `engine.graph_max_batch` (graphs on); each adapter refuses a size its engine would capture otherwise; the startup log. Each engine keeps its own prefill graphs |
 | Runtime env (`NCCL_*`, `TORCH_*`, `PYTORCH_*`, `CUDA_DEVICE_MAX_CONNECTIONS` ...) | They change kernels and collectives | `engine.env`; install paths and cache dirs may differ |
 | GPU and weights revision | Different hardware or weights rank nothing | run.json provenance: the Hub snapshot, or for a local dir a sha256 over its config.json, shard index and the path and size of each weight file, at its top level or named by the index (nested ones too), as one JSON list, not the weights' bytes, so two checkpoints of one shape and layout read as one revision |
-| Latency rules (percentile method, TPOT rule, schema) | A metric must mean the same on both sides | each section states its rules |
+| Latency rules (percentile method, TTFT and TPOT rule, schema) | A metric must mean the same on both sides | each section states its rules |
 | The window's workload mix within 5% | A different realized mix is different work | the steady section's `workload_mix`; across engines without uncached prefill, which is each engine's cache's answer |
 
 The matched pool is allocated two ways. SGLang's `--max-total-tokens` caps a pool it sizes from memory as it does
