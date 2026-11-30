@@ -149,32 +149,43 @@ def client_gates(run) -> list[tuple[str, bool, str]]:
     ]
 
 
+def run_verdict(run) -> tuple[bool, bool, bool, str]:
+    """The smoke's completion, latency and throughput verdicts, with any latency reason for the client note.
+    A short closed session has no steady window. Judge its whole-pass measurements when every request succeeded."""
+    summary = run.get("summary") or {}
+    status = (run.get("run_status") or {}).get("status")
+    steady = summary.get("steady") or {}
+    measured = steady if steady.get("valid") is True else summary
+    has_rate = measured.get("request_throughput") is not None
+    if steady.get("valid") is False and not summary.get("failed_requests"):
+        whole = (summary.get("withheld") or {}).get("latency_percentiles")
+        return status in ("ok", "partial"), whole is None, has_rate, whole or ""
+    validity = summary.get("validity") or {}
+    latency = validity.get("latency_valid") is True
+    throughput = has_rate and validity.get("throughput_valid") is not False
+    return status == "ok", latency, throughput, "; ".join(validity.get("reasons") or [])
+
+
 def client_notes(run) -> list[str]:
     """What the self-test says about latency validity, for the record: withheld on the fake server does not mean
     withheld on a real one, whose first token takes far longer than any client stall."""
-    summary = run.get("summary") or {}
     status = run.get("run_status") or {}
-    validity = summary.get("validity") or {}
-    valid = validity.get("latency_valid") is True
+    _, valid, _, reasons = run_verdict(run)
     note = f"run status {status.get('status')}; latency {'valid' if valid else 'withheld'} on the fake server"
-    reasons = "; ".join(validity.get("reasons") or [])
     return [note + (f": {reasons}" if reasons and not valid else "")]
 
 
 def run_gates(run) -> list[tuple[str, bool, str]]:
-    """The run-level gates the real run applies: it finished ok, nothing failed, and latency stands."""
+    """The run-level gates the real run applies: it finished ok, nothing failed, and latency and throughput stand."""
     summary = run.get("summary") or {}
     status = run.get("run_status") or {}
-    validity = summary.get("validity") or {}
     failed, total = summary.get("failed_requests", 0), summary.get("num_requests", 0)
+    finished, latency, throughput, reasons = run_verdict(run)
     return [
-        ("run finished ok", status.get("status") == "ok", f"{status.get('status')}: {status.get('reason')}"),
+        ("run finished ok", finished, f"{status.get('status')}: {status.get('reason')}"),
         ("no failed request", total > 0 and not failed, f"{failed} of {total} failed"),
-        (
-            "latency valid",
-            validity.get("latency_valid") is True,
-            "; ".join(validity.get("reasons") or []) or "client stalls under the bias bound",
-        ),
+        ("latency valid", latency, reasons or "client stalls under the bias bound"),
+        ("throughput valid", throughput, "request rate measured" if throughput else "request rate withheld or invalid"),
     ]
 
 

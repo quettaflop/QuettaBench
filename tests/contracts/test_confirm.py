@@ -62,6 +62,7 @@ def run_json(status="ok", failed=0, total=24, latency_valid=True, lag99=1.2, lag
         "run_status": {"status": status, "reason": None if status == "ok" else "latency withheld"},
         "summary": {
             "num_requests": total,
+            "request_throughput": 12.0,
             "failed_requests": failed,
             "validity": {"latency_valid": latency_valid, "throughput_valid": not failed, "reasons": reasons},
             "client": {"loop_lag_ms": {"50": 0.3, "99": lag99, "max": lagmax}},
@@ -137,8 +138,57 @@ class SmokeGates(unittest.TestCase):
 
     def test_the_run_level_gates_are_the_real_runs(self):
         self.assertEqual(failed_gates(confirm.smoke_gates(run_json(status="partial"), rows())[0]), ["run finished ok"])
-        self.assertEqual(failed_gates(confirm.smoke_gates(run_json(failed=1), rows())[0]), ["no failed request"])
+        self.assertEqual(
+            failed_gates(confirm.smoke_gates(run_json(failed=1), rows())[0]), ["no failed request", "throughput valid"]
+        )
         self.assertEqual(failed_gates(confirm.smoke_gates(run_json(latency_valid=False), rows())[0]), ["latency valid"])
+
+    def test_a_smoke_too_short_for_a_steady_window_is_judged_on_its_whole_pass(self):
+        def windowless(failed=0, whole_pass=None):
+            # As serve writes a closed session run with no window: partial, both validity flags false.
+            run = run_json(status="partial", failed=failed, latency_valid=False)
+            why = "no steady window: 2 sessions for 2 agents; a steady window needs more than 4"
+            run["run_status"]["reason"] = why
+            run["summary"]["steady"] = {"valid": False, "reason": why.removeprefix("no steady window: ")}
+            run["summary"]["validity"].update(throughput_valid=False, reasons=[why])
+            if whole_pass:
+                run["summary"]["withheld"] = {"latency_percentiles": whole_pass}
+            return run
+
+        self.assertEqual(failed_gates(confirm.smoke_gates(windowless(), rows())[0]), [])
+        self.assertEqual(confirm.client_notes(windowless()), ["run status partial; latency valid on the fake server"])
+        stalled = windowless(whole_pass="client stalls could have moved ttft p99 by 3.0%, over 1%")
+        self.assertEqual(failed_gates(confirm.smoke_gates(stalled, rows())[0]), ["latency valid"])
+        self.assertEqual(
+            confirm.smoke_gates(stalled, rows())[0][2][2], "client stalls could have moved ttft p99 by 3.0%, over 1%"
+        )
+        self.assertEqual(
+            failed_gates(confirm.smoke_gates(windowless(failed=1), rows())[0]),
+            ["run finished ok", "no failed request", "latency valid", "throughput valid"],
+        )
+
+    def test_a_short_smoke_with_only_its_rates_withheld_fails_the_throughput_gate(self):
+        run = run_json(status="partial", total=3)
+        summary = run["summary"]
+        summary["steady"] = {"valid": False, "reason": "1 sessions for 1 agents; a steady window needs more than 2"}
+        summary["validity"].update(latency_valid=False, throughput_valid=False)
+        self.assertEqual(failed_gates(confirm.smoke_gates(run, rows(3))[0]), [])
+        # A 7 ms stall in the shortest decode covered 5.4% of request time. Only the whole-pass rates were withheld.
+        summary["request_throughput"] = None
+        self.assertEqual(failed_gates(confirm.smoke_gates(run, rows(3))[0]), ["throughput valid"])
+        self.assertEqual(confirm.client_notes(run), ["run status partial; latency valid on the fake server"])
+
+    def test_a_valid_window_uses_its_own_rate_and_throughput_flag(self):
+        run = run_json()
+        summary = run["summary"]
+        summary["request_throughput"] = None
+        summary["steady"] = {"valid": True, "request_throughput": 12.0}
+        self.assertEqual(failed_gates(confirm.smoke_gates(run, rows())[0]), [])
+        summary["validity"]["throughput_valid"] = False
+        self.assertEqual(failed_gates(confirm.smoke_gates(run, rows())[0]), ["throughput valid"])
+        summary["validity"]["throughput_valid"] = True
+        summary["steady"]["request_throughput"] = None
+        self.assertEqual(failed_gates(confirm.smoke_gates(run, rows())[0]), ["throughput valid"])
 
     def test_each_cause_fails_its_own_gate(self):
         self.assertEqual(
