@@ -189,6 +189,7 @@ class ModeCfg:
     # A serve run whose requests in flight all get nothing from the server for this long ends failed; one request
     # alone quiet for twice this fails as a timeout. How the default was chosen: docs/session-replay.md.
     stall_abort_s: float = 900.0
+    ttft_idle_s: float = 30.0  # Observed idle interval for the additional TTFT breakdown.
     min_success_rate: float = 0.75
     reset_prefix_cache: bool = False  # POST the engine's prefix-cache reset after warmup
     allow_missing_usage: bool = False

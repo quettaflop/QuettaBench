@@ -41,6 +41,13 @@ class LoaderRules(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "names 1 GPUs"):
             load(config, [*point, "hardware.backend=cuda"], env=env)
 
+    def test_ttft_activity_idle_label_takes_a_positive_finite_cutoff(self):
+        self.assertEqual(self.one({}, []).mode.ttft_idle_s, 30)
+        self.assertEqual(self.one({}, ["mode.ttft_idle_s=8.25"]).mode.ttft_idle_s, 8.25)
+        for value in ("0", "-1", "false", ".nan", ".inf", "bad"):
+            with self.subTest(value), self.assertRaisesRegex(ConfigError, "mode.ttft_idle_s"):
+                self.one({}, [f"mode.ttft_idle_s={value}"])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

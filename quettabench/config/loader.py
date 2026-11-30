@@ -96,6 +96,7 @@ RANGES = {
     "workload.osl_tokens": (1, None),
     # 0 would end every run at its first request.
     "mode.stall_abort_s": (0, None, True),
+    "mode.ttft_idle_s": (0, None, True),
 }
 
 
@@ -394,6 +395,8 @@ def _validate(values, origins, allow_unverified, sidecar, where):
             raise ConfigError(
                 f"{where}: {path} must be in {'(' if open_low else '['}{low}, {high or 'inf'}], got {value!r}"
             )
+    if not values["mode.ttft_idle_s"] < float("inf"):
+        raise ConfigError(f"{where}: mode.ttft_idle_s must be finite")
     # Schema rules raise ValueError; ConfigError makes the CLI print one line.
     try:
         parse_serving_style(values["engine.serving_style"])

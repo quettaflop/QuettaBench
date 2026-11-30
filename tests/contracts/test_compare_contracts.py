@@ -25,6 +25,7 @@ from quettabench.config.schema import ConfigError, check_ep_legal
 from quettabench.engines import observe
 from quettabench.engines.checkpoint import CHECKPOINT_RULE
 from quettabench.engines.drivers import BenchDriver
+from quettabench.metrics import summary as metrics
 from quettabench.metrics.results import RUN_SCHEMA_VERSION, RunWriter
 from quettabench.metrics.step_fit import fit_run
 from quettabench.metrics.summary import TPOT_RULE
@@ -1881,6 +1882,26 @@ def serving(root, *dirs):
 
 
 class ServingTable(unittest.TestCase):
+    def test_ttft_activity_is_only_a_label_on_historical_and_current_serve_metrics(self):
+        for other in (None, 90):
+            with self.subTest(other), tempfile.TemporaryDirectory() as td:
+                left, right = serving_run(td, "v"), serving_run(td, "s", "sglang")
+                orders = [(left, right), (right, left)]
+                expected = [serving(td, *paths) for paths in orders]
+                old_rules = [compare.read_run(path).header["latency_rules"] for path in (left, right)]
+                for path, cutoff in ((left, 12), (right, other)):
+                    if cutoff is not None:
+                        document = path / "run.json"
+                        data = json.loads(document.read_text())
+                        data["config"]["mode"]["ttft_idle_s"] = cutoff
+                        data["summary"]["ttft_activity"] = metrics.ttft_activity([], cutoff)
+                        document.write_text(json.dumps(data))
+                self.assertEqual([compare.read_run(path).header["latency_rules"] for path in (left, right)], old_rules)
+                for paths, baseline in zip(orders, expected):
+                    self.assertTrue(any(row["vs_first"][0] for row in baseline.rows))
+                    actual = serving(td, *paths)
+                    self.assertEqual((actual.withheld, actual.rows), (baseline.withheld, baseline.rows))
+
     def test_setup_diff_names_shared_paths_and_skips_what_an_engine_owns(self):
         a = {"engine": {"name": "vllm", "tp": 8, "image": "v", "extra": {"vllm": {"x": 1}}}, "run_name": "a"}
         b = {"engine": {"name": "sglang", "tp": 4, "image": "s", "extra": {"sglang": {"y": 2}}}, "run_name": "b"}

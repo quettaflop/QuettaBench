@@ -415,7 +415,7 @@ def latency_rules(run) -> dict:
     summary = run.get("summary") or {}
     rules = {"schema_version": run.get("schema_version"), "percentile_method": summary.get("percentile_method")}
     for name, section in summary.items():
-        if isinstance(section, dict) and "percentile_method" in section:
+        if name != "ttft_activity" and isinstance(section, dict) and "percentile_method" in section:
             rules[f"{name}.percentile_method"] = section["percentile_method"]
     for rule in ("ttft_rule", "tpot_rule"):
         rules[f"serve.{rule}"] = (summary.get("serve") or {}).get(rule)
@@ -1338,7 +1338,8 @@ def owned_by_engine(path):
 def setup_diff(a, b) -> list[str]:
     """Name every path of the shared setup two configs set differently: all but what names the run or what an engine
     owns (schema.config_diff)."""
-    return config_diff(a, b, skip=RUN_IDENTITY + ENGINE_OWNED)
+    # The observed-idle cutoff labels a separate TTFT breakdown; it shapes none of the metrics ranked here.
+    return config_diff(a, b, skip=RUN_IDENTITY + ENGINE_OWNED + ("mode.ttft_idle_s",))
 
 
 @dataclass(frozen=True)

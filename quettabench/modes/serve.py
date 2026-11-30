@@ -49,6 +49,7 @@ from ..metrics.summary import (
     summarize_serve,
     tpot_ms,
     transient_gate,
+    ttft_activity,
     usage_gate,
     window_requests,
     withhold_latency,
@@ -961,6 +962,7 @@ def sweep(trace, driver, mode, writer, workload, request_id, plan):
         stalled = not failed and client_stall_reasons(out.pairs, out.client)
         bound = ["client_stall"] if stalled else sla_verdict(s, mode.sla_ttft_ms, mode.sla_tpot_ms, failed)
         probe = {"speed": speed, "verdict": "FAIL" if bound else "PASS", "bound": bound, "req_s": s["req_s"]}
+        probe["ttft_activity"] = ttft_activity(out.results, mode.ttft_idle_s, bool(failed or stalled))
         print(goodput_probe_line(probe), flush=True)
         probes.append(probe)
         if not bound and (best is None or s["req_s"] > best["req_s"]):
@@ -1139,6 +1141,7 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
         "notes": client_lag_notes(client),
     }
     withheld = "; ".join(failures + stalls) or None
+    summary.sections["ttft_activity"] = ttft_activity(results, mode.ttft_idle_s, withheld is not None)
     if by_turn is not None:
         summary.turns = aggregate_per_turn(by_turn)
     if withheld:

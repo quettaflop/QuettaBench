@@ -6,6 +6,8 @@ import re
 import statistics
 from array import array
 from dataclasses import dataclass, field, fields
+from itertools import groupby
+from operator import itemgetter
 
 # Every latency mean and percentile of a BenchmarkSummary or TurnSummary.
 LATENCY_FIELD = re.compile(r"^(steady_)?(mean|median|p\d+)_(ttft|tpot|itl|e2el)_ms$")
@@ -557,6 +559,45 @@ def ttft_ms_summary(results) -> dict | None:
     if not ttfts:
         return None
     return {"n": len(ttfts), **{p: percentile(ttfts, p) for p in (50, 90, 99)}}
+
+
+def ttft_activity(results, idle_s: float, withheld: bool = False) -> dict:
+    """Group observed sends across the measured pass using the latest completion of any request."""
+    rows = [r for r in results if r is not None]
+    phases: dict[str, list] = {"first_observed": [], "after_idle": [], "warm_only": []}
+    separated = []
+    spans: list[tuple[float, float, RequestResult]] = []
+    for r in rows:
+        start, end = sent_at(r), r.completed_at_s
+        if start is None or end is None or not -math.inf < start <= end < math.inf:
+            # An untimed request could span any apparent gap.
+            break
+        spans.append((start, end, r))
+    else:
+        latest_close: float | None = None
+        for start, simultaneous in groupby(sorted(spans, key=itemgetter(0)), key=itemgetter(0)):
+            gap: float | None = None if latest_close is None else max(0.0, start - latest_close)
+            phase = "first_observed" if gap is None else "after_idle" if gap >= idle_s else "warm_only"
+            for _, end, r in simultaneous:
+                if not r.excluded_from_summary:
+                    phases[phase].append(r)
+                if phase != "warm_only":
+                    separated.append(
+                        {
+                            "request_index": r.request_index,
+                            "phase": phase,
+                            "idle_s": gap,
+                            "ttft_ms": None if r.ttft is None else r.ttft * 1000,
+                        }
+                    )
+                latest_close = end if latest_close is None else max(latest_close, end)
+    return {
+        "idle_s": idle_s,
+        "percentile_method": PERCENTILE_METHOD,
+        "unknown_requests": len(rows) if len(spans) < len(rows) else 0,
+        "separated": separated,
+        **{f"{phase}_ttft_ms": None if withheld else ttft_ms_summary(group) for phase, group in phases.items()},
+    }
 
 
 def mix_stats(values) -> dict | None:

@@ -142,6 +142,82 @@ class OperatorText(unittest.TestCase):
 
 
 class SingleTurn(unittest.TestCase):
+    def test_ttft_activity_uses_all_request_intervals_and_keeps_raw_ttft(self):
+        # Unsorted wire sends. Row 3 is active while rows 1 and 2 finish; both final sends tie.
+        spans = [(4, 7), (0, 1), (38, 40), (2, 69), (99, 100), (129, 130), (160, 161), (160, 162)]
+
+        class Driver(FakeDriver):
+            async def send(self, request, **kwargs):
+                row = await super().send(request, **kwargs)
+                start, end = spans[request.order]
+                clock[0] = max(clock[0], base + end)
+                row.sent_perf_s = base + start
+                row.stream_closed_s = end - start
+                row.ttft = 0.9 if request.order in (1, 4, 6, 7) else 0.01
+                return row
+
+        base = 100.0
+        clock = [base]
+        # Synthetic wire intervals and client health must share a clock. No physical loop or GC samples.
+        with (
+            patch.object(serve.time, "perf_counter", side_effect=lambda: clock[0]),
+            patch.object(serve, "ClientHealth") as sampler,
+            tempfile.TemporaryDirectory() as td,
+        ):
+            sampler.return_value.stop = mock.AsyncMock()
+            sampler.return_value.stall_s.return_value = 0.0
+            sampler.return_value.section.return_value = {
+                "loop_lag_ms": serve.loop_lag_ms([(0, 0)]),
+                "gc_passes": 0,
+                "gc_gen2_passes": 0,
+                "gc_pause_ms": {"max": 0},
+            }
+            summary, out = run(single_trace(len(spans)), Driver(), ModeCfg(concurrency=2, warmup=0), results_dir=td)
+            rows = [json.loads(line) for line in (Path(td) / "requests.jsonl").read_text().splitlines()]
+            doc = json.loads((Path(td) / "run.json").read_text())["summary"]
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(
+            [r["ttft_ms"] for r in sorted(rows, key=lambda r: r["request_index"])], [10, 900, 10, 10, 900, 10, 900, 900]
+        )
+        section = doc["ttft_activity"]
+        self.assertEqual(section["idle_s"], 30)
+        self.assertEqual(section["first_observed_ttft_ms"], {"n": 1, "50": 900, "90": 900, "99": 900})
+        self.assertEqual(section["after_idle_ttft_ms"], {"n": 3, "50": 900, "90": 900, "99": 900})
+        self.assertEqual(section["warm_only_ttft_ms"], {"n": 4, "50": 10, "90": 10, "99": 10})
+        self.assertEqual(
+            [(p["request_index"], p["phase"], p["idle_s"], p["ttft_ms"]) for p in section["separated"]],
+            [
+                (1, "first_observed", None, 900),
+                (4, "after_idle", 30, 900),
+                (6, "after_idle", 30, 900),
+                (7, "after_idle", 30, 900),
+            ],
+        )
+        self.assertEqual(doc["serve"]["ttft_ms"]["p99"], 900)
+        self.assertEqual(doc["serve"]["steady_ttft_ms"]["p99"], 900)
+        self.assertEqual(summary.core.steady_p99_ttft_ms, 900)
+
+    def test_failed_and_discarded_intervals_still_prevent_a_false_idle(self):
+        rows = [
+            RequestResult(success=True, request_index=0, sent_at_s=0, completed_at_s=1, ttft=0.3),
+            RequestResult(success=False, request_index=1, sent_at_s=1, completed_at_s=40),
+            RequestResult(
+                success=True, request_index=2, sent_at_s=40, completed_at_s=75, excluded_from_summary=True, ttft=0.9
+            ),
+            RequestResult(success=True, request_index=3, sent_at_s=75, completed_at_s=76, ttft=0.01),
+        ]
+        section = serve.ttft_activity(rows, 30)
+        self.assertEqual([p["request_index"] for p in section["separated"]], [0])
+        self.assertEqual(section["warm_only_ttft_ms"], {"n": 1, 50: 10, 90: 10, 99: 10})
+        self.assertIsNone(section["after_idle_ttft_ms"])
+        rows[1].completed_at_s = None
+        unknown = serve.ttft_activity(rows, 30)
+        self.assertEqual(unknown["unknown_requests"], 4)
+        self.assertIsNone(unknown["warm_only_ttft_ms"])
+        for end in (0, float("inf"), float("nan")):
+            rows[1].completed_at_s = end
+            self.assertEqual(serve.ttft_activity(rows, 30)["unknown_requests"], 4)
+
     def test_closed_loop_rows_and_run_json(self):
         with tempfile.TemporaryDirectory() as td:
             summary, out = run(
@@ -162,6 +238,9 @@ class SingleTurn(unittest.TestCase):
         self.assertTrue(run_json["summary"]["workload"]["match"])
         self.assertIn("Warmup done: 2/2 succeeded.", out)
         self.assertIn("Prefix cache: reset", out)
+        activity = run_json["summary"]["ttft_activity"]
+        self.assertIsNone(activity["first_observed_ttft_ms"])  # discard_first held it out
+        self.assertEqual(activity["separated"][0]["request_index"], 0)
 
     def test_open_loop_measures_from_arrival_and_stamps_the_schedule(self):
         trace = single_trace(4)
@@ -184,6 +263,9 @@ class SingleTurn(unittest.TestCase):
             )
             run_json = json.loads((Path(td) / "run.json").read_text())
         self.assertEqual((summary.status, summary.reason), ("partial", "1 failed (http_error=1)"))
+        self.assertTrue(
+            all(value is None for key, value in run_json["summary"]["ttft_activity"].items() if key.endswith("_ms"))
+        )
         self.assertEqual(run_json["run_status"], {"status": "partial", "reason": "1 failed (http_error=1)"})
         workload = run_json["summary"]["workload"]
         self.assertEqual((workload["match"], workload["n"], workload["of"]), (True, 8, 8))
@@ -329,6 +411,59 @@ class TimedDriver(FakeDriver):
 
 
 class Sessions(unittest.TestCase):
+    def test_ttft_activity_leaves_the_original_steady_session_window_intact(self):
+        real = serve.measure
+        # The agent stays in its session across gaps between its two turns.
+        for last in (38, 98):
+            middle, penultimate = (35, 37) if last == 38 else (65, 97)
+            intervals = [
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (33, 34),
+                (34, 35),
+                (middle, middle + 1),
+                (middle + 1, middle + 2),
+                (penultimate, last),
+            ]
+            slow = {3} if last == 38 else {3, 5, 7}
+
+            async def measure(*args, **kwargs):
+                m = await real(*args, **kwargs)
+                m.client["loop_lag_ms"] = serve.loop_lag_ms([(0, 0)])
+                for r in m.results:
+                    r.client_stall_s = r.client_stall_ttft_s = 0.0
+                    r.sent_at_s, r.completed_at_s = intervals[r.request_index]
+                    r.ttft = 0.5 if r.request_index in slow else 0.01
+                    r.e2el = r.ttft + 0.02
+                bounds = [(0, 2), (2, 34), (34, middle + 1), (middle + 1, last)]
+                m.session_times = {sid: (lo, lo, hi) for sid, (lo, hi) in enumerate(bounds)}
+                # 0.5 ms would invalidate a 10 ms warm p50. The second window's legacy p50 is 255 ms.
+                lag = 0 if last == 38 else 0.0005
+                m.duration, m.loop_lag, m.stall_s = last, [(i, lag) for i in range(2, last + 1)], None
+                return m
+
+            for cutoff in (30, 31):
+                mode = ModeCfg(concurrency=1, warmup=0, ttft_idle_s=cutoff)
+                with self.subTest(last=last, cutoff=cutoff), patch.object(serve, "measure", measure):
+                    summary, _ = run(recorded_trace(4, 2), FakeDriver(), mode)
+                    steady = summary.sections["steady"]
+                    self.assertEqual((summary.status, summary.reason), ("ok", None))
+                    self.assertTrue(summary.sections["validity"]["latency_valid"])
+                    self.assertEqual(steady["requests_inside"], 6)
+                    self.assertAlmostEqual(steady["ttft_ms"][50], 10 if last == 38 else 255)
+                    self.assertAlmostEqual(steady["ttft_ms"][99], 475.5 if last == 38 else 500)
+                    self.assertAlmostEqual(steady["tpot_ms"][99], 20)
+                    activity = summary.sections["ttft_activity"]
+                    self.assertEqual(activity["idle_s"], cutoff)
+                    if cutoff == 30:
+                        self.assertEqual(activity["warm_only_ttft_ms"][99], 10)
+                        self.assertEqual(activity["after_idle_ttft_ms"], {"n": len(slow), 50: 500, 90: 500, 99: 500})
+                        self.assertEqual([p["request_index"] for p in activity["separated"]], [0, *sorted(slow)])
+                    else:
+                        self.assertIsNone(activity["after_idle_ttft_ms"])
+                        self.assertEqual(activity["warm_only_ttft_ms"]["n"], 7)
+
     def test_a_failed_http_drain_preserves_its_close_but_a_failure_without_sse_close_uses_wall_time(self):
         row = RequestResult(success=False, error_kind="connection_error", sent_perf_s=101.0, stream_closed_s=0.025)
         with mock.patch.object(serve.time, "perf_counter", return_value=101.075):
@@ -1802,6 +1937,25 @@ class Sections(unittest.TestCase):
 
 
 class GoodputSweep(unittest.TestCase):
+    def test_every_sweep_probe_records_its_own_ttft_activity(self):
+        previous = self.fake_measure([])
+
+        async def timed(*args, **kwargs):
+            out = await previous(*args, **kwargs)
+            for i, r in enumerate(out.results):
+                r.request_index, r.completed_at_s = i, i * 0.1 + 1.0
+            return out
+
+        mode = ModeCfg(load="open", warmup=0, sla_ttft_ms=450.0, goodput_sweep=True, ttft_idle_s=12)
+        with mock.patch.object(serve, "measure", timed):
+            summary, _ = run_sections(single_trace(4), FakeDriver(), mode, WorkloadCfg(arrival="poisson:10"))
+        for probe in summary.sections["goodput"]["probes"]:
+            activity = probe["ttft_activity"]
+            self.assertEqual(activity["idle_s"], 12)
+            self.assertEqual(activity["warm_only_ttft_ms"]["n"], 3)
+            self.assertEqual([(p["request_index"], p["phase"]) for p in activity["separated"]], [(0, "first_observed")])
+            self.assertAlmostEqual(activity["first_observed_ttft_ms"][50], probe["speed"] * 100)
+
     """100 ms per unit of speed against a 450 ms bound."""
 
     def fake_measure(self, speeds):

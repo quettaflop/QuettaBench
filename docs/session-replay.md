@@ -35,6 +35,12 @@ The README has the short version. This file is the reference: what each field me
 - `plan_hash` covers the sample, the seed and the play rule (`summary.plays.play_rule`), not how many plays started.
 - Results are comparable only at the same sample, seed, duration and agent count. `compare` checks the sample and seed through `plan_hash` and the window's workload mix, and withholds every ratio of two runs whose `mode.duration_s` or `mode.concurrency` differ, as for any shared setup it names. A trace that fills its replies from the engine (ShareGPT) cannot be recycled.
 
+## TTFT after an observed idle interval
+
+Each serve pass records `summary.ttft_activity`. Goodput sweeps also record it per probe. The first measured sends sharing one timestamp are `first_observed`, including on an attached or previously warmed server. Later sends are `after_idle` when at least `mode.ttft_idle_s` seconds (default 30) have elapsed since the latest measured completion across all requests. Other sends are `warm_only`. The send time comes from the recorded request, or from its slot grant for a driver without a send stamp. These labels describe this client's observed traffic. GPU/cache state and requests from other clients are unobserved.
+
+The three `*_ttft_ms` fields give sample count and linear p50/p90/p99 in milliseconds for each group over the whole pass. Failed and discarded requests establish occupancy. Only successful, retained samples enter the percentiles, and a whole-pass latency failure withholds them. The `separated` list identifies first-observed and after-idle rows by request index, with observed gap and raw TTFT. A missing or invalid interval makes the entire pass unclassifiable and `unknown_requests` gives its size. Changing the cutoff changes only this breakdown. Warmup, ramp, steady window, validity and ranked metrics retain their existing definitions.
+
 ## The steady window (`summary.steady`)
 
 - Opens when every agent has finished its own first session (the dispatcher records which agent played each session; the first C admissions are not that, since a fast agent can play again before the last agent has started), so the synchronized cold-cache first sessions stay out. Closes at the deadline for a recycled run, else at the first session finish after the last admission. A completion at the opening itself was a cold first play and is not counted.
