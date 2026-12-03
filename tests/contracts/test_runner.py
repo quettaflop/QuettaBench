@@ -1335,5 +1335,35 @@ def test_prelaunch_observations(case, tmp_path, monkeypatch, capsys):
         assert "preflight" not in record["config"]["engine"]["extra"]
 
 
+def test_recorded_context_estimate(capsys, tmp_path):
+    from quettabench.workloads.base import Request
+    from quettabench.workloads.live import RealTrace
+
+    cfg = load("mode.timeout=300", "engine.max_model_len=960", "mode.ignore_eos=true", "workload.kind=sessions")
+    for ids, output, reason in (
+        ([], 1, None),
+        ([7] * 1000, 1, "cannot hold"),
+        ([], 961, "cannot hold 961 requested output tokens"),
+        ([], None, "no output length"),
+        ([], 100000, "cannot cover"),
+    ):
+        request = Request(ids, len(ids), output_length=output, metadata={"planned_total_context_tokens": 1000})
+        trace = RealTrace([request], "", "local")
+        digest = trace.workload_hash()
+        try:
+            runner.check_requests(cfg, trace)
+            assert reason is None and "tokenizer" in capsys.readouterr().out
+        except ConfigError as exc:
+            assert reason and reason in str(exc)
+        assert digest == trace.workload_hash()
+
+    source = str(REPO / "tests/golden/fixtures/hash_trace.jsonl")
+    refused = load("mode.grid=null", "hardware.launcher=attach", "engine.max_model_len=1", f"workload.source={source}")
+    with pytest.raises(ConfigError, match="cannot hold"):
+        runner.run_one(refused, tmp_path / "refused")
+    fit = json.loads((tmp_path / "refused/run.json").read_text())["provenance"]["tokenizer_fit"]
+    assert fit["minimum"] is fit["maximum"] is None and fit["below_one"] == fit["at_least_one"] == 0
+
+
 if __name__ == "__main__":
     unittest.main()

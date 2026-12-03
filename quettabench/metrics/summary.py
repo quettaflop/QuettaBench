@@ -38,6 +38,7 @@ class RequestResult:
     output_tokens: int = 0
     # The prompt tokens the recording reported for this turn; served input_tokens over it shows tokenizer drift.
     recorded_input_tokens: int | None = None
+    observed_prompt_tokens: int | None = field(default=None, kw_only=True)
     error: str | None = None
     # A timeout means the client cut the stream: the slowest requests are missing from the tail.
     error_kind: str | None = None  # "timeout" | "http_error" | "connection_error" | "client_error" | ...

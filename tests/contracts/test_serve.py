@@ -9,6 +9,7 @@ import hashlib
 import http.server
 import io
 import json
+import signal
 import tempfile
 import threading
 import time
@@ -19,9 +20,9 @@ from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
 
-from quettabench import compare
+from quettabench import cli, compare
 from quettabench.config.schema import Config, EngineCfg, HardwareCfg, ModeCfg, WorkloadCfg
-from quettabench.engines.drivers import HttpDriver
+from quettabench.engines.drivers import GridBatchFailed, HttpDriver, InProcessDriver
 from quettabench.metrics.results import RunStopped, RunWriter
 from quettabench.metrics.summary import SPEC_NOT_TOTALLED, RequestResult, steady_window
 from quettabench.modes import serve
@@ -1113,3 +1114,199 @@ class GoodputSweep(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def ratio_driver(counts, complete=False, clock=None):
+    from tests.contracts.test_drivers import _Session, _text
+
+    clock = [0.0] if clock is None else clock
+
+    def post(*args, json, **kwargs):
+        count = next(counts)
+        if count is None:
+            return _Session([], status=413).post(*args, json=json, **kwargs)
+        usage = {"prompt_tokens": count}
+        if complete:
+            usage["completion_tokens"] = json["max_tokens"]
+        frames = [(1, _text("a")), (3, _text("b")), (4, {"usage": usage}), (5, None)]
+        start = clock[0]
+        return helpers.Reply(clock, ((start + ms / 1000, chunk) for ms, chunk in frames))
+
+    driver = HttpDriver("completions")
+    driver.session, driver._http = FakeDriver().session, mock.Mock(post=post)
+    return driver
+
+
+@contextlib.contextmanager
+def ratio_clock(clock):
+    def start(health):
+        health._due = clock[0] + serve.LOOP_LAG_INTERVAL_S
+        health._task = asyncio.create_task(asyncio.Event().wait())
+
+    with patch.object(time, "perf_counter", lambda: clock[0]), patch.object(serve.ClientHealth, "start", start):
+        yield
+
+
+def test_tokenizer_fit_after_abort(tmp_path):
+    for name, trace in (("ok", single_trace(3)), ("abort", single_trace(3)), ("session", recorded_trace(3, 1))):
+        allowed = name == "ok"
+        for req in trace.requests():
+            req.metadata = {"planned_total_context_tokens": 4}
+        mode = ModeCfg(warmup=0, reset_prefix_cache=False, allow_missing_usage=allowed)
+        status, out = run(trace, ratio_driver(iter([3] * 3)), mode, results_dir=tmp_path / name)
+        rows, doc = read_run(tmp_path / name)
+        assert len(rows) == 3 and all(row["success"] == allowed for row in rows)
+        assert (status == 1) != allowed and out.count("tokenizer fit") == 1
+        fit = doc["provenance"]["tokenizer_fit"]
+        assert (fit["below_one"], fit["minimum"]) == (3, 0.75)
+
+    with contextlib.ExitStack() as cleanup:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            cleanup.callback(signal.signal, sig, signal.getsignal(sig))
+        cli.unwind_on_signals()
+        for fault in ("nan", "closing scrape", "warning"):
+            writer = RunWriter(tmp_path / fault, config(mode))
+            driver = ratio_driver(iter([3] * 3), True)
+
+            def counters():
+                if writer.rows and fault == "closing scrape":
+                    signal.raise_signal(signal.SIGTERM)
+                accepted = float("nan") if writer.rows and fault == "nan" else 1
+                return dict(drafts=1, draft_tokens=4, accepted_tokens=accepted)
+
+            def warn(line, **kw):
+                if fault == "warning" and str(line).startswith("WARNING: tokenizer fit"):
+                    signal.raise_signal(signal.SIGTERM)
+
+            driver.spec_decode_counters = counters
+            error = ValueError if fault == "nan" else cli.runner.Signalled
+            with patch("builtins.print", side_effect=warn), unittest.TestCase().assertRaises(error) as raised:
+                serve.run(single_trace(3), driver, mode, writer)
+            writer.fail(raised.exception)
+            rows, doc = read_run(tmp_path / fault)
+            assert "NaN" in str(raised.exception) if fault == "nan" else raised.exception.code == 143
+            fit = doc["provenance"]["tokenizer_fit"]
+            assert len(rows) == fit["below_one"] == 3 and fit["minimum"] == fit["maximum"] == 0.75
+
+
+def test_tokenizer_fit_all_probes(tmp_path):
+    mode = ModeCfg(warmup=0, load="open", goodput_sweep=True, sla_ttft_ms=10, sla_tpot_ms=1000)
+    trace = single_trace(1)
+    trace.requests()[0].arrival_ts = 0
+    clock = [100.0]
+    with ratio_clock(clock), patch.object(serve, "sla_verdict", side_effect=[["ttft_p99"], [], [], [], [], []]):
+        summary, out = run(trace, ratio_driver(iter([3, 4, 4, 4, 4]), True, clock), mode, results_dir=tmp_path)
+    rows, doc = read_run(tmp_path)
+    fit = doc["provenance"]["tokenizer_fit"]
+    assert (len(rows), fit["below_one"], fit["at_least_one"], fit["minimum"], fit["maximum"]) == (5, 1, 4, 0.75, 1)
+    assert out.count("tokenizer fit") == 1 and summary.sections["goodput"]["probes"][0]["verdict"] == "FAIL"
+
+
+def test_tokenizer_fit_id_grid():
+    mode = ModeCfg(fit_attempts=1)
+    for fail in (False, True):
+        writer = RunWriter(None, config(mode))
+        driver = ratio_driver(iter([2, 2, 3, None if fail else 4, 3, 4]), True)
+        driver._cell = (4, 2)
+        try:
+            rows = serve.measure_cell(driver, writer, mode, [1, 2], [[5] * 4, [6] * 4], {"ctx": 4, "bs": 2})
+        except GridBatchFailed:
+            assert fail and writer.rows == 2
+        else:
+            assert not fail and len(rows) == 4 and all(r.batch_wall_s == r.e2el for r in rows)
+        fit = writer.provenance["tokenizer_fit"]
+        assert (fit["below_one"], fit["at_least_one"], fit["no_served_count"]) == ((1, 0, 1) if fail else (2, 2, 0))
+    writer = RunWriter(None, config(mode))
+    driver = InProcessDriver(None)
+    with patch.object(driver, "run", return_value=[RequestResult(True, batch_wall_s=0.1)]):
+        serve.measure_cell(driver, writer, mode, [1, 2], [[5] * 4], {"ctx": 4, "bs": 1})
+    assert "tokenizer_fit" not in writer.provenance
+
+
+def test_tokenizer_fit_distribution():
+    for served, short in (([949, 1000, 1000], 1), ([949, 949, 1000], 2), ([], 0)):
+        writer = RunWriter(None, config(ModeCfg()))
+        serve.record_tokenizer_fit(writer, ((n, 1000) for n in served))
+        fit = writer.provenance["tokenizer_fit"]
+        extrema = (0.949, 1) if served else (None, None)
+        assert (fit["below_one"], fit["at_least_one"]) == (short, len(served) - short)
+        assert (fit["minimum"], fit["maximum"]) == extrema
+        serve.record_tokenizer_fit(writer, [(10**400, 4), (1, 10**400)])
+        assert (fit["minimum"], fit["maximum"]) == extrema and fit["omitted_extrema"] == 2
+        serve.record_tokenizer_fit(writer, [(None, 1000), (949, 0), (0, 1000)])
+        assert (fit["below_one"], fit["at_least_one"]) == (short + 2, len(served) - short + 1)
+        assert fit["minimum"] == 0 and fit["no_recorded_count"] == fit["no_served_count"] == 1
+
+
+def test_tokenizer_fit_window(tmp_path):
+    clock = [100.0]
+    driver = ratio_driver(iter([4, 3, 3, 2, 2, 3, 3]), True, clock)
+
+    def warning(line, *args, **kwargs):
+        if "WARNING: tokenizer fit" in str(line):
+            clock[0] += 0.5
+
+    def counters():
+        phase = 0 if clock[0] == start else 1 if clock[0] - start < 0.5 else 2
+        return dict(drafts=phase, draft_tokens=phase * 4, accepted_tokens=(0, 1, 5)[phase])
+
+    driver.spec_decode_counters = counters
+    driver._cell = (4, 1)
+    actual_send = driver.send
+
+    async def interrupt_second(request, **kw):
+        if request.prompt_token_ids[0] == 2 and (request.order == 1 or grid_writer.rows):
+            await completed.wait()
+            asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGINT)
+            await asyncio.Event().wait()
+        result = await actual_send(request, **kw)
+        if grid_writer.rows:
+            completed.set()
+        return result
+
+    mode = ModeCfg(warmup=0, reset_prefix_cache=False, concurrency=1)
+    grid_writer = RunWriter(tmp_path / "grid", config(mode))
+    writer = RunWriter(tmp_path, config(mode))
+    cell = {"ctx": 4, "bs": 1, "step_point": 3}
+    with ratio_clock(clock), patch("builtins.print", side_effect=warning):
+        for _ in range(2):
+            start = clock[0]
+            summary, _ = run(single_trace(1), driver, mode)
+            assert summary.sections["spec_decode"]["accept_rate"] == 0.25
+
+        trace = single_trace(1)
+
+        class SlowRows(list):
+            def __len__(self):
+                clock[0] += 0.025
+                return super().__len__()
+
+        trace._requests = SlowRows(trace.requests())
+        slow, _ = run(trace, ratio_driver(iter([4]), True, clock), mode)
+        valid, client = slow.sections["validity"], slow.sections["client"]
+        assert not valid["latency_valid"] and not valid["throughput_valid"]
+        assert client["loop_lag_samples"] == 1 and round(client["loop_lag_ms"]["99"]) == 20
+        requests = single_trace(1).requests()
+        (row,) = driver.grid_batch(requests, cell, lambda counts: serve.record_tokenizer_fit(writer, counts))
+        assert round(row.batch_wall_s * 1000, 3) == 5 and writer.provenance["tokenizer_fit"]["below_one"] == 1
+        completed = asyncio.Event()
+        driver.send = interrupt_second
+        driver._cell = (4, 2)
+        with unittest.TestCase().assertRaises(KeyboardInterrupt) as raised:
+            serve.measure_cell(driver, grid_writer, mode, [1, 2], [[1] * 4, [2] * 4], {"ctx": 4, "bs": 2})
+        grid_writer.fail(raised.exception)
+        warm, grid = read_run(tmp_path / "grid")
+        assert grid["run_status"]["status"] == "aborted" and [r["cell"]["phase"] for r in warm] == ["warm", "warm"]
+        assert grid["provenance"].get("tokenizer_fit") == dict(
+            below_one=1, at_least_one=0, no_served_count=0, no_recorded_count=0, minimum=0.75, maximum=0.75
+        )
+        writer.provenance.pop("tokenizer_fit")
+        completed = asyncio.Event()
+        try:
+            serve.run(single_trace(2), driver, mode, writer)
+        except KeyboardInterrupt as exc:
+            writer.fail(exc)
+    rows, doc = read_run(tmp_path)
+    assert doc["run_status"]["status"] == "aborted" and len(rows) == 1
+    assert tuple(round(rows[0][key], 3) for key in ("ttft_ms", "e2el_ms", "completed_at_ms")) == (1, 3, 5)
+    assert doc["provenance"]["tokenizer_fit"]["below_one"] == 1

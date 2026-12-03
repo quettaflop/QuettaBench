@@ -1850,3 +1850,24 @@ class RunDir(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_tokenizer_fit_is_diagnostic(tmp_path):
+    from quettabench.config.schema import ModeCfg
+    from tests.contracts import test_serve as se
+
+    case = FidelityCoverage()
+    case.root = tmp_path
+    mode = ModeCfg(warmup=0, allow_missing_usage=True, reset_prefix_cache=False)
+    rows_dir = tmp_path / "live"
+    se.run(se.single_trace(1), se.ratio_driver(iter([3])), mode, results_dir=rows_dir)
+    rows, doc = se.read_run(rows_dir)
+    ours = case.run_dir("ours", layers=doc["config"]["engine"].get("layers"))
+    args = [ours, case.anchor(), "--floor", case.run_dir("floor", engine="reference")]
+    assert case.verdicts(args, 0) == ["PASS", "PASS"]
+    path = Path(ours) / "run.json"
+    scored = json.loads(path.read_text())
+    scored["provenance"]["tokenizer_fit"] = doc["provenance"]["tokenizer_fit"]
+    path.write_text(json.dumps(scored))
+    assert case.verdicts(args, 0) == ["PASS", "PASS"]
+    assert "observed_prompt_tokens" not in rows[0] and "tokenizer_fit" not in repr(doc["config"])

@@ -1509,3 +1509,27 @@ class QuettaServeThroughCli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_observed_prompt_count():
+    known = 986
+    for endpoint, chunk in (("chat", _delta("x")), ("completions", _text("x"))):
+        for value in (None, -1, False, "x", ...):
+            later = {} if value is ... else {"prompt_tokens": value}
+            valid = value is ... or value is None
+            response = _Session(
+                _lines(chunk, {"usage": {"prompt_tokens": 949}}, {"usage": {"prompt_tokens": known}}, {"usage": later})
+            )
+            row = send(endpoint, response)
+            assert row.success == valid
+            assert row.observed_prompt_tokens == (known if valid else None)
+        for response, count in (
+            (_Session(_lines(chunk, {"usage": {"prompt_tokens": 0}})), 0),
+            (_Session(_lines(chunk)), None),
+            (_Session([], status=413), None),
+            (_Session([], error=ConnectionRefusedError()), None),
+        ):
+            assert send(endpoint, response).observed_prompt_tokens == count
+        redirect = _Resp(_lines(chunk, {"usage": {"prompt_tokens": known}}))
+        redirect.history = ("earlier",)
+        assert send(endpoint, mock.Mock(post=lambda *a, **k: redirect)).observed_prompt_tokens is None

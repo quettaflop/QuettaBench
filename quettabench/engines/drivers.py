@@ -104,6 +104,11 @@ def _read_usage(usage: dict) -> tuple[int, int, int | None, bool]:
     return usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0, cached, reported
 
 
+def _prompt_count(usage, previous):
+    count = usage.get("prompt_tokens")
+    return count if type(count) is int and count >= 0 else previous
+
+
 def _observe_close(future):
     # A pooled connection may fail after this response returned. Observe the shared future exactly once.
     if not future.cancelled():
@@ -353,6 +358,7 @@ async def _stream_chat(
     ttft = None
     itl = array("d")
     last_token_time = start_time
+    observed_prompt_tokens = None
     input_tokens = 0
     output_tokens = 0
     usage_reported = False
@@ -413,6 +419,7 @@ async def _stream_chat(
                     heard(now)
 
                 if chunk.get("usage"):
+                    observed_prompt_tokens = _prompt_count(chunk["usage"], observed_prompt_tokens)
                     input_tokens, output_tokens, server_cached_tokens, usage_reported = _read_usage(chunk["usage"])
 
                 choices = chunk.get("choices", [])
@@ -461,6 +468,7 @@ async def _stream_chat(
         return RequestResult(
             sent_perf_s=start_time,
             success=True,
+            observed_prompt_tokens=None if getattr(resp, "history", ()) else observed_prompt_tokens,
             ttft=ttft,
             itl=itl,
             e2el=e2el,
@@ -557,6 +565,7 @@ async def _stream_completions(
     ttft = None
     itl = array("d")
     last_token_time = start_time
+    observed_prompt_tokens = None
     input_tokens = 0
     output_tokens = 0
     usage_reported = False
@@ -616,6 +625,7 @@ async def _stream_completions(
                     heard(now)
 
                 if chunk.get("usage"):
+                    observed_prompt_tokens = _prompt_count(chunk["usage"], observed_prompt_tokens)
                     input_tokens, output_tokens, server_cached_tokens, usage_reported = _read_usage(chunk["usage"])
 
                 choices = chunk.get("choices", [])
@@ -658,6 +668,7 @@ async def _stream_completions(
         return RequestResult(
             sent_perf_s=start_time,
             success=True,
+            observed_prompt_tokens=None if getattr(resp, "history", ()) else observed_prompt_tokens,
             ttft=ttft,
             itl=itl,
             e2el=e2el,
@@ -856,7 +867,7 @@ class HttpDriver(Driver):
     def run(self, requests, *, concurrency=None, cell=None, **sampling):
         """With a cell, one grid batch."""
         if cell is not None:
-            yield from self.grid_batch(requests, cell)
+            yield from self.grid_batch(requests, cell, sampling.get("on_usage"))
             return
 
         async def all_of_them():
@@ -871,7 +882,7 @@ class HttpDriver(Driver):
 
         yield from asyncio.run(all_of_them())
 
-    def timed_batch(self, requests, cell_key=None):
+    def timed_batch(self, requests, cell_key=None, on_usage=None):
         """Greedy, ignoring EOS; a new cell_key resets the prefix cache first."""
 
         async def go():
@@ -880,8 +891,17 @@ class HttpDriver(Driver):
                     await self.reset()
                     self._cell = cell_key
                 t0 = time.perf_counter()
-                results = await asyncio.gather(*(self.send(r, ignore_eos=True) for r in requests))
-                return time.perf_counter() - t0, results
+                tasks = [asyncio.create_task(self.send(r, ignore_eos=True)) for r in requests]
+                try:
+                    results = await asyncio.gather(*tasks)
+                    return time.perf_counter() - t0, results
+                finally:
+                    if on_usage is not None:
+                        on_usage(
+                            (task.result().observed_prompt_tokens, req.recorded_prompt_tokens)
+                            for req, task in zip(requests, tasks)
+                            if task.done() and not task.cancelled() and task.exception() is None
+                        )
 
         return asyncio.run(go())
 
@@ -897,10 +917,10 @@ class HttpDriver(Driver):
         """The time is discarded."""
         self.timed_batch([Request(distinct_ids(256), 256, output_length=20)])
 
-    def grid_batch(self, requests, cell):
+    def grid_batch(self, requests, cell, on_usage=None):
         """Every row carries the batch wall as e2el."""
         n = cell["step_point"]
-        wall, results = self.timed_batch(requests, (cell["ctx"], cell["bs"]))
+        wall, results = self.timed_batch(requests, (cell["ctx"], cell["bs"]), on_usage)
         for res in results:
             if not res.success or not res.usage_reported or res.output_tokens != n:
                 why = (

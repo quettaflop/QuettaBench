@@ -220,9 +220,7 @@ def trajectory_file(cfg, path, name):
 
 def check_requests(cfg, trace):
     """Refuse before launch a request that would only fail once the model is loaded: one with no output length sent
-    with ignore_eos, which decodes to the context limit, one whose recorded prompt and output exceed
-    engine.max_model_len, or a session turn longer than mode.timeout covers at SLOWEST_TOKEN_S, which would end its
-    session. The recorded count is the recording server's tokenizer's; a request with none recorded is not checked."""
+    with ignore_eos, a known ID prompt and requested output exceeding the context, or an impossible session timeout."""
     requests = [*trace.requests(), *trace.warmup_requests(cfg.mode.warmup)]
     turn = max((r.max_tokens or 0 for r in requests), default=0)
     if cfg.workload.kind == "sessions" and cfg.mode.timeout < turn * SLOWEST_TOKEN_S:
@@ -238,13 +236,19 @@ def check_requests(cfg, trace):
             "mode.exact_output_length it would decode to the context limit"
         )
     limit = cfg.engine.max_model_len
-    longest = max(requests, key=lambda r: r.recorded_prompt_tokens + (r.max_tokens or 0), default=None)
+    if limit is not None and any(
+        not r.prompt_token_ids and r.recorded_prompt_tokens + (r.max_tokens or 0) > limit for r in requests
+    ):
+        print(f"WARNING: recorded token counts exceed {limit}; the serving tokenizer can differ")
+    longest = max(requests, key=lambda r: len(r.prompt_token_ids) + (r.max_tokens or 0), default=None)
     if limit is not None and longest is not None:
-        prompt, output = longest.recorded_prompt_tokens, longest.max_tokens or 0
+        prompt, output = len(longest.prompt_token_ids), longest.max_tokens or 0
         if prompt + output > limit:
+            detail = f"{output} requested output tokens"
+            if prompt:
+                detail = f"the trace's longest request, {prompt} prompt tokens as recorded and {output} output tokens"
             raise ConfigError(
-                f"{cfg.run_name}: engine.max_model_len={limit} cannot hold the trace's longest request, {prompt} "
-                f"prompt tokens as recorded and {output} output tokens; raise it or replay shorter requests"
+                f"{cfg.run_name}: engine.max_model_len={limit} cannot hold {detail}; raise it or replay shorter requests"
             )
 
 
@@ -621,6 +625,8 @@ def end_window(window, writer, out):
 def serve_one(cfg, out, exported, writer, server=None, keep=False):
     """keep leaves the server up and returns its Handle; the caller stops it."""
     adapter = base.get(cfg.engine.name)
+    if adapter.needs_server(cfg):
+        serve.record_tokenizer_fit(writer, ())
     shared = isinstance(server, launcher.Handle)
     if cfg.engine.nsys_start_s is not None and shared:
         raise ConfigError(f"{cfg.run_name}: engine.nsys_start_s needs a server of its own; this one is shared")
