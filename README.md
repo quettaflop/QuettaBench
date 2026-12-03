@@ -269,3 +269,7 @@ A normal run upload first creates its manifest claim under `.qbench-uploads/` wi
 ## Known open items
 
 - `InProcessDriver` stays as the only path that returns token ids, text or logits.
+
+### Isolated TP1 GEMM timing
+
+Run `qbench quick-profile --model llama31_8b --gpu-label H200` with the native GEMM probe dependencies installed. The model key or YAML supplies the name and configured dtype. The shape does not depend on the model. The probe measures one synthetic BF16 eager matmul at M=1, N=4096, K=4096. A fresh directory under `quick-profile-results/` holds `report.json`, `report.md`, the native output and the probe log. The GPU label is operator input. The reports preserve the native timing method and leave unreported placement, clock and operation dtype unknown. An unsupported TP or an unsuccessful native probe exits nonzero and keeps the reason.

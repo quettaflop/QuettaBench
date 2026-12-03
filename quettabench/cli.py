@@ -16,6 +16,7 @@ SUBCOMMANDS = {
     "export": "quettabench.export.quettasim",
     "fetch": "quettabench.workloads.traces",
     "upload": "quettabench.upload",
+    "quick-profile": "quettabench.quick_profile",
 }
 
 
