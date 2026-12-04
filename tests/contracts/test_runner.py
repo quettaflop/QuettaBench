@@ -30,7 +30,7 @@ from quettabench.engines.base import LaunchSpec
 from quettabench.metrics import results
 from quettabench.metrics.results import RunStopped
 from quettabench.probes.base import ProbeRow, emit
-from tests.contracts import helpers
+from tests.contracts import helpers, test_compare_contracts as comparisons
 from tests.golden._harness import REPO
 
 EMPTY_ENV = mock.patch.dict(os.environ, {}, clear=True)
@@ -131,6 +131,7 @@ class Launch(unittest.TestCase):
             with (
                 self.subTest(reset=reset),
                 scratch_configs("sweep", {**run, **mode}) as (path, td),
+                mock.patch.object(runner, "model_disk", wraps=runner.model_disk) as disk,
                 mock.patch.object(runner.launcher, "start", side_effect=handle_at) as started,
                 mock.patch.object(launcher.Handle, "stop") as stop,
                 mock.patch.object(runner, "build_trace"),
@@ -142,6 +143,7 @@ class Launch(unittest.TestCase):
                 runner.main(path, ["engine.model=/w"], results_dir=td, allow_unverified=True, reuse_server=True)
             if reset:
                 self.assertEqual((started.call_count, served.call_count, stop.call_count), (1, 3, 1))
+                self.assertEqual(disk.call_count, 1)
 
     def test_an_attached_server_records_what_it_answered_and_not_the_clients_env(self):
         run = {"model": "llama31_8b", "workload": {"source": "test"}, "hardware": {"launcher": "attach"}}
@@ -165,6 +167,7 @@ class Launch(unittest.TestCase):
             [None, None, None, "unknown (attached)"],
         )
         self.assertEqual(prov["attached_server"]["version"], "0.31.0")
+        self.assertNotIn("preflight", prov)
         self.assertEqual((prov["server_observed"]["version"], prov["server_observed"]["models"]), (None, []))
 
     def test_recorded_gpu_in_process_and_attach(self):
@@ -1161,6 +1164,175 @@ def test_truncate_checkpoint_skips_subdirs(tmp_path):
     (src / "model.safetensors.index.json").write_text('{"metadata": {}, "weight_map": {}}')
     truncate_checkpoint.build(str(src), str(tmp_path / "cut"))
     assert not (tmp_path / "cut" / "original").exists()
+
+
+@pytest.mark.parametrize("case", ["disk", "kv", "kv-refusal", "numeric", "hub", "layout", "target", "flags", "score"])
+def test_prelaunch_observations(case, tmp_path, monkeypatch, capsys):
+    # K and V of 8 layers of 4 KV heads 8192 wide at 16 bits: 1 MiB a token. 16 GiB less 8 of weights leave 8 GiB.
+    dense = {"hidden_size": 8192, "num_attention_heads": 1, "num_key_value_heads": 4, "num_hidden_layers": 8}
+    (geometry := tmp_path / "config.json").write_text(json.dumps(dense))
+    free = mock.Mock(return_value=SimpleNamespace(free=123))
+    start = mock.Mock(side_effect=StopIteration)
+    monkeypatch.setattr(shutil, "disk_usage", free)
+    monkeypatch.setattr(launcher, "start", start)
+    monkeypatch.setattr(launcher, "gpu_memory", lambda: [("0", "GPU-aaaa", 0.0), ("1", "GPU-bbbb", 0.0)])
+    monkeypatch.setattr(runner, "build_trace", mock.Mock())
+    pool = [*MATCHED, "mode.grid=null", "engine.weights_gib=8", "engine.gpu_util=1", "engine.kv_cache_dtype=float16"]
+    labels = {"basis": "configured", "room_bound": "zero-reserve upper bound", "runtime": "unverified"}
+    explicit, pending = "engine.kv_bytes_per_token=1048576", {"expect": (None, None), "why": "pending"}
+
+    def run(*opts, path=tmp_path, kib=8, name="GPU", expect=(8, 8), error=StopIteration, why="", late=False):
+        sets = ["hardware.backend=cuda", "hardware.visible_devices=0", *pool, f"engine.kv_cache_tokens={kib * 1024}"]
+        (cfg,) = loader.load(LLAMA, [*sets, f"engine.model={path}", *opts], env={})
+        # nvidia-smi names the GPU and reads 16 GiB; late leaves run_one's reading, before the check's, without one.
+        readings = iter([(name, None)] if late else [])
+        reading = (name, 16 * runner.GIB if name and cfg.hardware.backend == "cuda" else None)
+        smi = mock.Mock(side_effect=lambda backend: next(readings, reading))
+        monkeypatch.setattr(launcher, "accelerator", smi)
+        start.reset_mock()
+        out = Path(tempfile.mkdtemp(dir=tmp_path))
+        runner.refuse_held_pins([cfg])  # admission, as prepare_runs runs it before the first point
+        with pytest.raises(BaseException) as raised:
+            runner.run_one(cfg, out)
+        record = json.loads((out / "run.json").read_text())
+        disk, kv = (record["provenance"].get("preflight", {}).get(k, {}) for k in ("model_disk", "matched_kv"))
+        assert isinstance(raised.value, error) and start.call_count == (error is StopIteration)
+        assert (kv.get("need_gib"), kv.get("room_gib")) == expect and labels.items() <= kv.items()
+        assert why in f"{kv.get('reason')} | {kv.get('room_reason')}"
+        read = path == tmp_path and not isinstance(free.side_effect, OSError)
+        assert disk == {"path": str(path), "free_bytes": free.return_value.free} if read else list(disk) == ["reason"]
+        spec = start.call_args.args[0] if start.called else None
+        launch = spec and (spec.server_argv, spec.env)
+        return SimpleNamespace(error=raised.value, record=record, disk=disk, kv=kv, launch=launch, reads=smi.call_count)
+
+    if case == "disk":
+        for released in (123, 0):
+            free.return_value.free = released
+            run()
+            assert free.call_args.args == (str(tmp_path),)
+            assert ("zero free bytes" in capsys.readouterr().out) == (released == 0)
+        with mock.patch.object(runner, "print", create=True, side_effect=(signal := runner.Signalled(143))):
+            assert run(error=runner.Signalled, **pending).error is signal  # stopped in the zero-space warning
+        for stats, why in (([PermissionError("denied")], "PermissionError"), ([os.stat(tmp_path), OSError()], "free")):
+            with mock.patch.object(runner.os, "stat", side_effect=stats) as lookup:
+                assert why in str(runner.model_disk(str(tmp_path), "local")) and lookup.call_count == 1
+        with chmodded(tmp_path / "locked", 0o000):
+            denied = run(explicit, path=tmp_path / "locked" / "model").disk["reason"]
+        assert "PermissionError" in denied and "no path" in run(explicit, path=tmp_path / "missing").disk["reason"]
+    elif case == "kv":
+        for kib in (7, 8):  # below the room and level with it, where the check still passes
+            run(kib=kib, expect=(kib, 8))
+        run("engine.kv_cache_dtype=unknown", expect=(None, None), why="no width for KV dtype unknown")
+        for kib, error in ((8, StopIteration), (9, ConfigError)):
+            late = run(kib=kib, expect=(kib, 8), error=error, late=True)
+            assert (late.reads, late.kv.get("gpu0_bytes")) == (2, 16 * runner.GIB)
+        geometry.unlink()
+        run(explicit)
+    elif case == "kv-refusal":
+        for opts, unreadable in (([], None), ([], OSError("disk unreadable")), ([explicit], None)):
+            free.side_effect = unreadable
+            refused = run(*opts, kib=9, expect=(9, 8), error=ConfigError, why="ConfigError").error
+            assert "needs 9.0 GiB; beside 8 GiB of weights, 1 GPU(s) at gpu_util 1 hold 8.0 GiB" in str(refused)
+    elif case == "numeric":
+        run("engine.weights_gib=null", expect=(None, None), why="engine.weights_gib=None")
+        assert run("engine.kv_cache_dtype=auto", "engine.dtype=half").kv == run("engine.kv_cache_dtype=auto").kv
+        run("engine.kv_bytes_per_token=null")  # the dense formula, as the check does
+        tiny, huge = 8 * 1024 * 128 / runner.GIB, f"engine.weights_gib={10**310}"  # head_dim 1: 128 bytes a token
+        for shape, opts, expect, error, why in (
+            ({**dense, "head_dim": 1}, [], (tiny, 8), StopIteration, ""),
+            ({**dense, "head_dim": True}, [], (tiny, 8), StopIteration, ""),
+            ({**dense, "num_key_value_heads": 1.5}, [], (3.0, 8), StopIteration, ""),
+            ({**dense, "num_attention_heads": 0}, [], (None, None), ZeroDivisionError, "ZeroDivisionError"),
+            ({}, [huge], (None, None), StopIteration, "KeyError"),
+            (dense, [huge], (8, None), OverflowError, "OverflowError"),
+        ):
+            geometry.write_text(json.dumps(shape))
+            run(*opts, expect=expect, error=error, why=why)
+        real_open, outcomes = open, []  # each open of config.json takes the next outcome; None reads the file
+
+        def flaky_open(file, *args, **kwargs):
+            if str(file).endswith("config.json") and outcomes and (failure := outcomes.pop(0)):
+                raise failure
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", flaky_open)
+        for read_then_reopen, kib, expect, error, why in (
+            ([None, PermissionError("reopened")], 9, (9, 8), ConfigError, "ConfigError"),
+            ([OSError("flaky disk"), None], 9, (None, None), StopIteration, "OSError"),
+            ([runner.Signalled(143)], 8, (None, None), runner.Signalled, "Signalled"),
+        ):
+            outcomes[:] = read_then_reopen
+            run(kib=kib, expect=expect, error=error, why=why)
+            assert len(outcomes) == len(read_then_reopen) - 1  # config.json opened once, by the check
+    elif case == "hub":
+        hub = "org/offline"
+        offline = mock.patch("socket.socket.connect", side_effect=AssertionError)
+        with offline, mock.patch.object(type(os.environ), "__setitem__", side_effect=AssertionError):
+            run(explicit, "engine.env.LMCACHE_CONFIG_FILE=/fixture", "engine.env.VLLM_USE_MODELSCOPE=1", path=hub)
+        shell = run(explicit, "engine.env.TRITON_CACHE_DIR=/fixture")
+        monkeypatch.setenv("TRITON_CACHE_DIR", "/fixture")
+        same = run(explicit)
+        assert (same.kv, same.launch) == (shell.kv, shell.launch) and "HF_HOME" not in same.launch[1]
+        (tmp_path / "cache/hub/models--org--offline/refs/main").mkdir(parents=True)
+        run(explicit, f"hardware.hf_home={tmp_path}/cache", path=hub, error=IsADirectoryError, **pending)
+    elif case == "layout":
+        index = tmp_path / "model.safetensors.index.json"
+        revision = run().record["provenance"]["weights_revision"]
+        index.mkdir()
+        assert revision and run().record["provenance"]["weights_revision"] == revision
+        index.rmdir()
+        # A blob on another filesystem, which reads differently from the model directory.
+        free.side_effect = lambda path: SimpleNamespace(free=123 if path == str(tmp_path) else 456)
+        (tmp_path / "other.safetensors").symlink_to(Path(__file__))
+        for content in ('{"weight_map":', '{"weight_map":{"a":"missing.bin"}}'):
+            index.write_text(content)
+            run()
+        geometry.unlink()
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("unreadable index")):
+            run(explicit, error=PermissionError, **pending)
+    elif case == "target":
+        for pin in ("GPU-aaaa", " 0 ", " GPU-aaaa "):  # admission resolves each to GPU 0 after stripping
+            assert run(f'hardware.visible_devices="{pin}"').kv == run().kv
+        (elsewhere := tmp_path / "elsewhere").mkdir()
+        (link := tmp_path / "mount" / "model").parent.mkdir()
+        link.symlink_to(elsewhere)  # a docker model path that leaves its mount, with no geometry
+        docker = ["hardware.launcher=docker", "engine.image=image", explicit]
+        for pin in ("0", "1"):
+            run(*docker, f"hardware.visible_devices={pin}", path=link, expect=(8, None), why="docker")
+        for opts, why in (
+            (["hardware.visible_devices=1"], "to ('1',)"),
+            (["hardware.visible_devices=null"], "to None"),
+            (["hardware.visible_devices=0,GPU-aaaa"], "to ('0', '0')"),
+            (["engine.tp=2", "hardware.visible_devices=0,1"], "to ('0', '1')"),
+        ):
+            run(*opts, expect=(8, None), why=why)
+        for backend, name, warned in (("rocm", "AMD Instinct MI300X", False), ("cuda", "", True), ("cpu", "", False)):
+            run(f"hardware.backend={backend}", name=name, expect=(None, None), why="no GPU memory reading")
+            assert ("no accelerator name" in capsys.readouterr().out) == warned
+    elif case == "flags":
+        plain = run()
+        logged = run("engine.extra.vllm.enable_log_requests=true")
+        assert "--enable-log-requests" in logged.launch[0] and logged.kv == plain.kv
+        inert = ["engine.extra.vllm.no_enable_log_requests=true", "engine.extra.vllm.uvicorn-log-level=warning"]
+        offload = ["engine.env.NO_COLOR=1", "engine.extra.vllm.load_format=pt", 'engine.extra.vllm.cpu-offload-gb="2"']
+        assert run(*inert, *offload).kv == plain.kv
+        bad = ["engine.extra.vllm.cpu-offload-gb=2", "engine.extra.vllm.cpu_offload_gb=3"]
+        with pytest.raises(Exception, match="duplicate flag"):
+            run(*bad)
+    else:
+        record = run().record
+        pre, fixtures = record["provenance"]["preflight"], comparisons.FidelityCoverage()
+        fixtures.root = tmp_path
+        anchor, floor = fixtures.anchor(), fixtures.run_dir("floor", engine="reference")
+        for point in (fixtures.run_dir("plain"), fixtures.run_dir("labelled", provenance={"preflight": pre})):
+            assert fixtures.verdicts([point, anchor, "--floor", floor], 0) == ["PASS", "PASS"]
+        missing = fixtures.run_dir("missing", checkpoint=None, provenance={"preflight": pre})
+        assert fixtures.verdicts([missing, anchor], 1) == ["WITHHELD"]
+        a, b = (comparisons.serving_run(tmp_path, n) for n in ("a", "b"))
+        before = comparisons.serving(a, b).render()
+        comparisons.edit_run(b, {"provenance.preflight": pre})
+        assert comparisons.serving(a, b).render() == before
+        assert "preflight" not in record["config"]["engine"]["extra"]
 
 
 if __name__ == "__main__":

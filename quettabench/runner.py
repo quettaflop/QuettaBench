@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import traceback
@@ -73,6 +74,10 @@ CONTEXT_SAFETY_MARGIN = 256
 SLOWEST_TOKEN_S = 0.2
 # A point whose last run ended with one of these runs again without --overwrite.
 RERUN_STATUSES = ("aborted", "failed")
+# The host GPU indices refuse_held_pins resolved each pinned cuda device list to, stripped as busy_gpus reads them.
+ADMITTED_INDEX: dict[str, tuple] = {}
+# What run.json's matched_kv numbers are: refuse_unfit_pool's arithmetic on the config, before the server allocates.
+KV_LABELS = {"basis": "configured", "room_bound": "zero-reserve upper bound", "runtime": "unverified"}
 
 
 class Signalled(SystemExit):
@@ -243,17 +248,22 @@ def check_requests(cfg, trace):
             )
 
 
-def refuse_unfit_pool(cfg):
+def refuse_unfit_pool(cfg, kv=None):
     """Refuse before launch a matched KV pool its GPUs cannot hold beside the weights within engine.gpu_util of their
     memory (all of it when unset): a lower bound, with nothing set aside for activations or CUDA graphs. A pool this
-    cannot size is left to the server's startup log, which observe.unmatched holds to what the server measured."""
+    cannot size is left to the server's startup log, which observe.unmatched holds to what the server measured. kv
+    gets what it read and worked out, or why it stopped."""
+    kv = {} if kv is None else kv
     engine = cfg.engine
     if engine.settings != "matched" or engine.weights_gib is None:
+        kv["reason"] = f"skipped: engine.settings={engine.settings}, engine.weights_gib={engine.weights_gib}"
         return
     if not engine.kv_bytes_per_token and engine.kv_cache_dtype not in serve.KV_ELEMENT_BYTES:
+        kv["reason"] = f"skipped: the dense formula has no width for KV dtype {engine.kv_cache_dtype}"
         return  # the dense formula would size it as 16-bit, over what it holds
-    gpu_bytes = launcher.accelerator(cfg.hardware.backend)[1]
+    gpu_bytes = kv["gpu0_bytes"] = launcher.accelerator(cfg.hardware.backend)[1]
     if not gpu_bytes:
+        kv["reason"] = f"skipped: no GPU memory reading on hardware.backend={cfg.hardware.backend}"
         return
     hf_home = cfg.hardware.hf_home
     try:
@@ -262,18 +272,46 @@ def refuse_unfit_pool(cfg):
             and engine.kv_cache_dtype == "auto"
             and serve.allocated_kv_dtype(engine, hf_home) != engine.dtype
         ):
+            kv["reason"] = "skipped: vLLM's auto takes a modelopt checkpoint's KV dtype"
             return  # vLLM's auto takes a modelopt checkpoint's KV dtype, which the startup log's check then holds
         per_token = serve.resolve_kv_bytes_per_token(engine, hf_home)
-    except (ValueError, OSError, KeyError):
+    except (ValueError, OSError, KeyError) as exc:
+        kv["reason"] = f"skipped: {type(exc).__name__}: {exc}"
         return
-    need_gib = engine.kv_cache_tokens * per_token / GIB
-    room_gib = serve.kv_room_gib(engine, gpu_bytes, device_count(engine), reserve_gib=0)
+    need_gib = kv["need_gib"] = engine.kv_cache_tokens * per_token / GIB
+    room_gib = kv["room_gib"] = serve.kv_room_gib(engine, gpu_bytes, device_count(engine), reserve_gib=0)
     if need_gib > room_gib:
         raise ConfigError(
             f"{cfg.run_name}: engine.kv_cache_tokens={engine.kv_cache_tokens} needs {need_gib:.1f} GiB; beside "
             f"{engine.weights_gib} GiB of weights, {device_count(engine)} GPU(s) at gpu_util {engine.gpu_util or 1.0} "
             f"hold {room_gib:.1f} GiB"
         )
+
+
+def unattributable_room(cfg):
+    """Why the nvidia-smi GPU 0 refuse_unfit_pool reads is not the server's GPU; None when admission resolved the pin to
+    GPU 0 alone and the server runs natively."""
+    if cfg.hardware.launcher != "local" or cfg.hardware.backend != "cuda":
+        return f"a {cfg.hardware.launcher} {cfg.hardware.backend} server's GPU is not the host's nvidia-smi GPU 0"
+    resolved = ADMITTED_INDEX.get(cfg.hardware.visible_devices)
+    if resolved != ("0",):
+        return f"admission resolved hardware.visible_devices={cfg.hardware.visible_devices!r} to {resolved}"
+    return None
+
+
+def model_disk(model, launcher_kind):
+    """Free bytes on the filesystem of the local directory a native server loads engine.model from."""
+    if launcher_kind != "local":
+        return {"reason": f"a {launcher_kind} server reads engine.model through its own mounts"}
+    try:
+        free = shutil.disk_usage(model).free if stat.S_ISDIR(os.stat(model).st_mode) else None
+    except FileNotFoundError:
+        return {"reason": f"engine.model={model!r} is no path on this host"}
+    except (OSError, TypeError, ValueError) as exc:
+        return {"reason": f"engine.model={model!r}: {type(exc).__name__}: {exc}"}
+    if free is None:
+        return {"reason": f"engine.model={model!r} is not a directory"}
+    return {"path": model, "free_bytes": free}
 
 
 def profile_trace(cfg, profile):
@@ -586,6 +624,14 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False):
     shared = isinstance(server, launcher.Handle)
     if cfg.engine.nsys_start_s is not None and shared:
         raise ConfigError(f"{cfg.run_name}: engine.nsys_start_s needs a server of its own; this one is shared")
+    kv: dict = {}
+    if adapter.needs_server(cfg) and not shared and cfg.hardware.launcher != "attach":
+        disk, kv = model_disk(cfg.engine.model, cfg.hardware.launcher), {**KV_LABELS, "reason": "pending"}
+        writer.provenance["preflight"] = {"model_disk": disk, "matched_kv": kv}
+        if disk.get("free_bytes") == 0:
+            print(f"WARNING: {cfg.engine.model} has zero free bytes", flush=True)
+        if not writer.provenance.get("gpu") and cfg.hardware.backend != "cpu":
+            print(f"WARNING: no accelerator name on hardware.backend={cfg.hardware.backend}", flush=True)
     spec = adapter.translate(cfg, out)
     attached = adapter.needs_server(cfg) and cfg.hardware.launcher == "attach"
     # A shared or attached server already holds its GPUs, so none are picked for it.
@@ -625,7 +671,16 @@ def serve_one(cfg, out, exported, writer, server=None, keep=False):
     early_grid = cfg.mode.grid is not None and cfg.workload.prompt_mode != "corpus"
     trace = build_trace(cfg) if early_grid or adapter.needs_server(cfg) else None
     if not shared:
-        refuse_unfit_pool(cfg)
+        try:
+            kv.pop("reason", None)
+            refuse_unfit_pool(cfg, kv)
+        except BaseException as exc:
+            kv["reason"] = type(exc).__name__
+            raise
+        finally:
+            if "room_gib" in kv and (elsewhere := unattributable_room(cfg)):
+                kv["room_reason"] = f"not attributable: {elsewhere}"
+                del kv["room_gib"]
     if shared:
         handle = server
         out.mkdir(parents=True, exist_ok=True)
@@ -903,9 +958,11 @@ def refuse_held_pins(cfgs):
         and c.hardware.backend == "cuda"
         and (c.mode.mode == "probe" or c.hardware.launcher != "attach")
     }
-    held = [f"{p}: GPU {', '.join(busy)}" for p in sorted(pinned) if (busy := launcher.busy_gpus(p))]
+    memory = {p: launcher.gpu_memory() for p in sorted(pinned)}
+    held = [f"{p}: GPU {', '.join(busy)}" for p in sorted(pinned) if (busy := launcher.busy_gpus(p, memory[p]))]
     if held:
         raise ConfigError(f"hardware.visible_devices={'; '.join(held)}; free them or pin GPUs nothing else holds")
+    ADMITTED_INDEX.update((p, tuple(launcher.gpu_alias(d.strip(), memory[p]) for d in p.split(","))) for p in pinned)
 
 
 def failure(cfg, e) -> Failed:
