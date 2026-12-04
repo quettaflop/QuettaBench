@@ -4,6 +4,8 @@ Run `python3 -m pytest tests/golden -q`. `QBENCH_GOLDEN_REGEN=1` rewrites the fi
 
 ## Fixture changes
 
+2026-10-26: `config_failures.json` `engine_unknown` lists `quettaserve, sglang, vllm` as the known engines, because the SGLang adapter registers. The engine is refused as before; only the list in the message changed.
+
 2026-10-18: no fixture changed; the session digests in `tests/contracts/test_workloads.py` moved because `source_meta()` carries `strata` (the stratum counts of a stratified sample, null otherwise). Workload hashes did not move.
 
 2026-10-18: no fixture changed; the trajectory and chat session digests in `tests/contracts/test_workloads.py` moved because `source_meta()` now carries `file_sha256`, the replayed file's digest, and `run.json` gains `summary.trace` (the source metadata with the sample's session ids in order). `workload_hash` now hashes recorded assistant content; a trace whose replies are live (ShareGPT placeholders) leaves it out as before. The fixture trajectories have no assistant turns, so their workload hashes did not move.
@@ -161,3 +163,9 @@ Run `python3 -m pytest tests/golden -q`. `QBENCH_GOLDEN_REGEN=1` rewrites the fi
 2026-10-12: no fixture changed. `RunWriter` writes `requests.jsonl` rows on one background thread in append order, so a slow disk never blocks the event loop; a hard kill keeps every row already written, which is every row older than a few milliseconds, and a failed row write marks the run failed.
 
 2026-10-19: `mooncake_readers.json` gains `file_sha256` in each reader's `source_meta`, the sha256 of the file a single-turn trace replayed, so a run names the exact file and a path source can be met against the manifest; no value moved.
+
+2026-11-29: `percentiles.json` loses the nearest-rank columns `compare_pct` and `compare_pcts`: qbench keeps one percentile method, linear interpolation as `vllm bench serve` computes it with `np.percentile`. `pcts` now holds the linear values `metrics_percentile` already held; no linear value moved.
+
+2026-11-29: `aggregate_summary.json` gains `percentile_method: linear`, which the summary now states itself instead of serve stamping it on afterwards; no value moved.
+
+2026-11-30: no fixture changed. `tests/contracts/test_workloads.py` pins the fixture's named traces (`workload.trace`) beside the profiles (`PINS`), each replayed whole: `swebench-native`, `terminalbench74`, `deepresearch`, `deepsearch`, `mooncake` (a jsonl trace, each line one request) and `cut`, now `swebench-native` to turn index 3. `configs/workloads.yaml` keeps its trace profiles, as local file profiles that are not comparable, and every profile keeps its pin. The profiles' windows, rebuilt over the named traces' files, give the workload hashes they are pinned to (`REMOVED_PROFILES`), `cut`'s old profile hash included.
