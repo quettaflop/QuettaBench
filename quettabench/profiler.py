@@ -12,9 +12,19 @@ from quettabench.config.schema import OTHER_ACCELERATORS
 from quettabench.metrics.results import write_atomic
 from quettabench.profiling import energy_cost_accuracy, engine_side
 
-SOURCES = ("metrics", "energy", "cost", "gsm8k", "frontend", "pd_proxy_overhead", "kv_transfer", "kernels")
+SOURCES = (
+    "metrics",
+    "energy",
+    "cost",
+    "gsm8k",
+    "frontend",
+    "pd_proxy_overhead",
+    "kv_transfer",
+    "kernels",
+    "timeline",
+)
 # Energy first: it waits for the run to end.
-ORDER = ("energy", "metrics", "gsm8k", "frontend", "pd_proxy_overhead", "cost", "kv_transfer", "kernels")
+ORDER = ("energy", "metrics", "gsm8k", "frontend", "pd_proxy_overhead", "cost", "kv_transfer", "kernels", "timeline")
 SECTION = {"gsm8k": "accuracy"}
 
 
@@ -99,6 +109,8 @@ def run_source(source, results_dir, engine, args, energy):
         return engine_side.kernel_summary(
             results_dir, args["kernel_steps"], args.get("kernel_window"), args.get("kernel_subtract")
         )
+    if source == "timeline":
+        return engine_side.kernel_timeline(results_dir, args.get("kernel_window"))
     raise ValueError(f"unknown source {source}")
 
 
@@ -174,7 +186,8 @@ def get_args(argv=None):
         help="repeatable. metrics: one scrape of the endpoint; energy: board power until run.json "
         "appears; cost: USD over the run's wall time; gsm8k: exact match through the endpoint; "
         "frontend, pd_proxy_overhead: live-server probes; kv_transfer: a NIXL probe run's rows.jsonl; "
-        "kernels: per-kernel GPU time per decode step from the armed nsys trace",
+        "kernels: per-kernel GPU time per decode step from the armed nsys trace; timeline: that trace's kernels and "
+        "memory ops as a Perfetto trace json (kernels.trace.json)",
     )
     ap.add_argument("--nvidia-smi", default="nvidia-smi")
     ap.add_argument("--interval-s", type=float, default=1.0)
@@ -195,7 +208,10 @@ def get_args(argv=None):
         help="the kv_transfer probe's run dir, results/probes/<gpu>/kv_transfer/<run-id>; default --run",
     )
     ap.add_argument("--kernel-steps", type=int, help="decode steps the kernels window holds")
-    ap.add_argument("--kernel-window", help="NVTX range the kernels source reads (default all)")
+    ap.add_argument(
+        "--kernel-window",
+        help="NVTX range, or START:END seconds from the first kernel, that kernels and timeline read (default all)",
+    )
     ap.add_argument("--kernel-subtract", help="NVTX range whose kernel totals come off first")
     return ap, ap.parse_args(argv)
 
@@ -226,3 +242,7 @@ def main(argv=None):
     for source, message in out["errors"].items():
         print(f"PROFILE_ERROR source={source} {message}", file=sys.stderr)
     return 1 if out["errors"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
