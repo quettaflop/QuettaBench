@@ -16,14 +16,15 @@ from pathlib import Path
 import pytest
 
 import quettabench
+from tests.contracts import helpers
 
 ROOT = Path(__file__).resolve().parents[2]
 STUBS = ROOT / "tests" / "_stubs"
 MODULES = sorted(
     m.name for m in pkgutil.walk_packages(quettabench.__path__, "quettabench.") if not m.name.endswith(".__main__")
 )
-# GPU-only or external packages the CPU suite lacks; any other missing module is a bug.
-OPTIONAL_PACKAGES = {"torch", "vllm", "triton", "fla", "safetensors", "engine"}
+# GPU-only or external packages the CPU suite lacks, and boto3, the s3 extra; any other missing module is a bug.
+OPTIONAL_PACKAGES = {"torch", "vllm", "triton", "fla", "safetensors", "engine", "boto3", "botocore"}
 
 
 def fresh_import(code):
@@ -34,6 +35,26 @@ def fresh_import(code):
 def test_profiling_then_profiler_imports():
     proc = fresh_import("import quettabench.profiling.engine_side; import quettabench.profiler")
     assert proc.returncode == 0, proc.stderr
+
+
+NO_S3_SDK = "import sys; sys.modules.update(boto3=None, botocore=None); "
+
+
+def test_boto3_is_optional(tmp_path):
+    """qbench and a local fetch run without the s3 extra; an s3:// root says it needs boto3."""
+    sidecar = helpers.publish_trace(tmp_path / "store", "t", [{"prompt_len": 8, "output_length": 2}], "jsonl")
+    cached = tmp_path / "cache" / "qbench" / "traces" / sidecar["sha256"]
+    code = (
+        NO_S3_SDK + "from quettabench import cli, upload; "
+        "assert cli.main(['fetch', 't', '--root', sys.argv[1]]) == 0; "
+        "cli.main(['fetch', 't', '--root', 's3://bucket'])"
+    )
+    env = {**os.environ, "PYTHONPATH": str(STUBS), "XDG_CACHE_HOME": str(tmp_path / "cache")}
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "store")], cwd=ROOT, env=env, capture_output=True, text=True
+    )
+    assert proc.stdout.strip() == str(cached), proc.stderr
+    assert proc.returncode == 1 and "needs boto3" in proc.stderr, proc.stderr
 
 
 def test_every_module_imports_alone():
