@@ -70,37 +70,33 @@ def main(argv=None):
             f"custom_allreduce={'ON' if ca is not None and not getattr(ca, 'disabled', True) else 'off'}",
             flush=True,
         )
-    rows = []
+    table = f"collectives/{a.gpu_label}_tp{world}.csv"
     for nbytes in BYTES_AXIS:
         x = torch.ones(nbytes // 2, dtype=torch.bfloat16, device=_timing.device())
         us_vllm = _time(lambda: tp.all_reduce(x))
         us_nccl = _time(lambda: dist.all_reduce(x))
-        rows.append((nbytes, us_vllm, us_nccl))
         if rank == 0:
             print(f"  {nbytes:>9d} B: vllm path {us_vllm:8.2f} us   plain nccl {us_nccl:8.2f} us", flush=True)
-    if rank == 0:
-        table = f"collectives/{a.gpu_label}_tp{world}.csv"
-        for nbytes, us_v, _ in rows:
             emit(
                 ProbeRow(
                     "vllm_allreduce",
                     table,
                     {"op": "all_reduce", "world": world, "bytes": nbytes},
-                    {"latency_us": round(us_v, 4), "dtype_bytes": 2, "path": "vllm"},
+                    {"latency_us": round(us_vllm, 4), "dtype_bytes": 2, "path": "vllm"},
                     "amortized_wallclock",
                 )
             )
-        print(f"[vllm-ar] {len(rows)} all_reduce rows (vllm path) of {table}", flush=True)
-        for nbytes, us_v, us_n in rows:
             emit(
                 ProbeRow(
                     "vllm_allreduce",
                     f"collectives/{a.gpu_label}_tp{world}_nccl_vs_vllm.csv",
                     {"bytes": nbytes},
-                    {"vllm_us": round(us_v, 4), "nccl_us": round(us_n, 4)},
+                    {"vllm_us": round(us_vllm, 4), "nccl_us": round(us_nccl, 4)},
                     "amortized_wallclock",
                 )
             )
+    if rank == 0:
+        print(f"[vllm-ar] {len(BYTES_AXIS)} all_reduce rows (vllm path) of {table}", flush=True)
     dist.barrier()
     dist.destroy_process_group()
     return rank == 0

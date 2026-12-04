@@ -14,7 +14,7 @@ logs/
 .claude/
 .omc/
 
-# Large datasets live on R2 (see data/fetch.py), not in git.
+# Large datasets live in the bucket (named traces, qbench fetch), not in git.
 data/*.jsonl
 data/mooncake/*.jsonl
 data/mooncake/*.fit.json

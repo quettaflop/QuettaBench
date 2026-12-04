@@ -29,17 +29,17 @@ def _fit(rows):
     return b0, bw
 
 
-def _emit(table: str, rows: list[dict]) -> None:
-    for r in sorted(rows, key=lambda r: (r["kv_heads_per_rank"], r["layout"], r["tokens"])):
-        emit(
-            ProbeRow(
-                "kv_transfer",
-                table,
-                {c: r.get(c) for c in KEY},
-                {c: r.get(c) for c in COLS if c not in KEY},
-                "host_wallclock",
-            )
+def _emit(table: str, row: dict) -> None:
+    """Export sorts the rows on their key."""
+    emit(
+        ProbeRow(
+            "kv_transfer",
+            table,
+            {c: row.get(c) for c in KEY},
+            {c: row.get(c) for c in COLS if c not in KEY},
+            "host_wallclock",
         )
+    )
 
 
 def _on_sigterm(signum, frame):
@@ -150,49 +150,58 @@ def main(argv=None) -> bool:
                 ids = (starts[:, None] + np.arange(run)[None, :]).flatten()[:nb]
                 return np.sort(ids)
 
-            for layout in a.layouts:
-                for tokens in a.tokens:
-                    if layout == "scattered" and tokens > a.scattered_max_tokens:
-                        continue
-                    nb = -(-tokens // a.block_size)
-                    ids = (region_ids * max_blocks + _block_ids(layout, nb, 1)[None, :]).flatten()
-                    lids = (region_ids * max_blocks + _block_ids(layout, nb, 0)[None, :]).flatten()
-                    prep, xfer = [], []
-                    for it in range(a.iters + 1):
-                        t0 = time.perf_counter()
-                        h = agent.make_prepped_xfer("READ", local_side, lids, remote_side, ids)
-                        t1 = time.perf_counter()
-                        agent.transfer(h)
-                        while agent.check_xfer_state(h) == "PROC":
-                            pass
-                        t2 = time.perf_counter()
-                        agent.release_xfer_handle(h)
-                        if it > 0:
-                            prep.append((t1 - t0) * 1e3)
-                            xfer.append((t2 - t1) * 1e3)
-                    nbytes = int(len(ids)) * page_bytes
-                    row = {
-                        "gpu": a.gpu_label,
-                        "kv_heads_per_rank": heads,
-                        "head_dim": a.head_dim,
-                        "block_size": a.block_size,
-                        "layers": a.layers,
-                        "layout": layout,
-                        "tokens": tokens,
-                        "n_descs": int(len(ids)),
-                        "bytes": nbytes,
-                        "prep_ms": round(float(np.median(prep)), 3),
-                        "xfer_ms": round(float(np.median(xfer)), 3),
-                    }
-                    row["total_ms"] = round(row["prep_ms"] + row["xfer_ms"], 3)
-                    row["eff_gbps"] = round(nbytes / (row["total_ms"] / 1e3) / 1e9, 2)
-                    out_rows.append(row)
-                    print(
-                        f"heads={heads} {layout:9s} tokens={tokens:>6} descs={len(ids):>8} "
-                        f"{nbytes / 1e9:7.3f} GB  prep {row['prep_ms']:8.2f} ms  xfer {row['xfer_ms']:8.2f} ms"
-                        f"  -> {row['eff_gbps']:6.1f} GB/s per GPU pair",
-                        flush=True,
-                    )
+            def _measure(layout: str, tokens: int) -> dict:
+                nb = -(-tokens // a.block_size)
+                ids = (region_ids * max_blocks + _block_ids(layout, nb, 1)[None, :]).flatten()
+                lids = (region_ids * max_blocks + _block_ids(layout, nb, 0)[None, :]).flatten()
+                prep, xfer = [], []
+                for it in range(a.iters + 1):
+                    t0 = time.perf_counter()
+                    h = agent.make_prepped_xfer("READ", local_side, lids, remote_side, ids)
+                    t1 = time.perf_counter()
+                    agent.transfer(h)
+                    while agent.check_xfer_state(h) == "PROC":
+                        pass
+                    t2 = time.perf_counter()
+                    agent.release_xfer_handle(h)
+                    if it > 0:
+                        prep.append((t1 - t0) * 1e3)
+                        xfer.append((t2 - t1) * 1e3)
+                nbytes = int(len(ids)) * page_bytes
+                row = {
+                    "gpu": a.gpu_label,
+                    "kv_heads_per_rank": heads,
+                    "head_dim": a.head_dim,
+                    "block_size": a.block_size,
+                    "layers": a.layers,
+                    "layout": layout,
+                    "tokens": tokens,
+                    "n_descs": int(len(ids)),
+                    "bytes": nbytes,
+                    "prep_ms": round(float(np.median(prep)), 3),
+                    "xfer_ms": round(float(np.median(xfer)), 3),
+                }
+                row["total_ms"] = round(row["prep_ms"] + row["xfer_ms"], 3)
+                row["eff_gbps"] = round(nbytes / (row["total_ms"] / 1e3) / 1e9, 2)
+                print(
+                    f"heads={heads} {layout:9s} tokens={tokens:>6} descs={len(ids):>8} "
+                    f"{nbytes / 1e9:7.3f} GB  prep {row['prep_ms']:8.2f} ms  xfer {row['xfer_ms']:8.2f} ms"
+                    f"  -> {row['eff_gbps']:6.1f} GB/s per GPU pair",
+                    flush=True,
+                )
+                return row
+
+        # Rank 1 measures each cell and hands its row to rank 0, which records it before the next cell runs.
+        for layout in a.layouts:
+            for tokens in a.tokens:
+                if layout == "scattered" and tokens > a.scattered_max_tokens:
+                    continue
+                sent: list = [_measure(layout, tokens) if rank == 1 else None]
+                dist.broadcast_object_list(sent, src=1)
+                out_rows.append(sent[0])
+                if rank == 0:
+                    _emit(f"kv_transfer/{a.gpu_label}_nixl.csv", sent[0])
+        if rank == 1:
             agent.release_dlist_handle(local_side)
             agent.release_dlist_handle(remote_side)
             agent.remove_remote_agent(remote_name)
@@ -202,11 +211,7 @@ def main(argv=None) -> bool:
         _timing.empty_cache()
         dist.barrier()
 
-    sent = [out_rows]
-    dist.broadcast_object_list(sent, src=1)
-    out_rows = sent[0]
     if rank == 0:
-        _emit(f"kv_transfer/{a.gpu_label}_nixl.csv", out_rows)
         print(f"\n{len(out_rows)} rows of kv_transfer/{a.gpu_label}_nixl.csv")
         print("\nfit total_ms = floor + bytes/bw   (per GPU pair; system YAML links.intra_node)")
         for heads in a.kv_heads_per_rank:

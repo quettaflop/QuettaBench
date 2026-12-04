@@ -1,0 +1,21 @@
+# Client cross-check: qbench against an engine's own benchmark client on one server qbench did not start (attach).
+# The same 400 prompts, token ids the tokenizer gives the texts the other clients send, 256 output tokens each with
+# ignore_eos, 8 at a time, closed loop. workload.source and engine.port are set on the command line.
+model: llama31_8b
+engine:
+  model: meta-llama/Llama-3.1-8B-Instruct
+  dtype: bfloat16
+  tp: 1
+  max_model_len: 131072
+  prefix_caching: false
+workload:
+  kind: live
+mode:
+  mode: serve
+  load: closed
+  concurrency: 8
+  warmup: 1
+  ignore_eos: true
+  temperature: 0.0
+hardware:
+  launcher: attach

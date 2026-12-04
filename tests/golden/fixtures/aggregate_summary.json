@@ -57,6 +57,7 @@
   "p99_itl_ms": 22.0,
   "p99_tpot_ms": 29.759999999999998,
   "p99_ttft_ms": 80.0,
+  "percentile_method": "linear",
   "profile": "p",
   "request_throughput": 2.0,
   "server_cache_hit_rate": null,

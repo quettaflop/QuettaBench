@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the session-replay JSONL files from recorded agent runs; each step keeps the token counts the engine reported.
-just fetch calls the four builders; each one keeps only steps whose request and reply were both recorded."""
+Each of the four builders keeps only steps whose request and reply were both recorded; qbench upload --trace puts a
+built file in the bucket as a named trace."""
 
 from __future__ import annotations
 

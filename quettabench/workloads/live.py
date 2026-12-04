@@ -27,12 +27,16 @@ class MooncakeRecord:
     timestamp: float | None = None  # ms, as the trace writes it
 
 
-def _rows(path):
+def jsonl_rows(path):
     with open(path) as f:
         for i, line in enumerate(f):
             line = line.strip()
             if line:
-                yield i, json.loads(line)
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as e:
+                    raise ValueError(f"{path}:{i + 1}: {e.msg}") from None
+                yield i, row
 
 
 def mooncake_record(row, index):
@@ -49,7 +53,7 @@ def mooncake_record(row, index):
 
 def parse_mooncake_trace(path, limit=0):
     records = []
-    for i, row in _rows(path):
+    for i, row in jsonl_rows(path):
         rec = mooncake_record(row, i)
         if rec.output_length is None:
             raise ValueError(f"{path}:{i + 1}: Mooncake line needs output_length")
@@ -111,24 +115,32 @@ def _mooncake_request(row, index, seed, block_cache):
     return _carry_meta(req, row)
 
 
-def _line_request(path, row, index, seed, block_cache):
+def _line_request(row, index, seed, block_cache, require_token_ids):
     """order is the line index, a hash input."""
-    if row.get("prompt_token_ids"):
-        ids = list(row["prompt_token_ids"])
-        req = Request(ids, len(ids), order=index)
-        if row.get("output_length"):
-            req.output_length = int(row["output_length"])
-        if row.get("output_token_ids"):
-            req.output_token_ids = list(row["output_token_ids"])
-        return _carry_meta(req, row)
-    if not row.get("prompt_len") and row.get("input_length"):
+    if not isinstance(row, dict):
+        raise ValueError("not a request: a jsonl trace row is a JSON object")
+    for key in ("prompt_token_ids", "output_token_ids"):
+        ids = row.get(key)
+        if ids is not None and (not isinstance(ids, list) or any(type(token) is not int or token < 0 for token in ids)):
+            raise ValueError(f"invalid {key}: expected a list of nonnegative token IDs")
+    for key in ("prompt_len", "input_length", "output_length"):
+        value = row.get(key)
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"invalid {key}: expected a nonnegative integer")
+    if require_token_ids and not row.get("prompt_token_ids"):
+        raise ValueError("a trace grid needs recorded prompt_token_ids")
+    if ids := row.get("prompt_token_ids"):
+        req = Request(ids, len(ids), order=index, output_token_ids=row.get("output_token_ids") or None)
+    elif length := row.get("prompt_len"):
+        req = Request(synth_ids(length, index), length, order=index)
+    elif row.get("input_length"):
+        hashes = row.get("hash_ids")
+        if hashes is not None and (not isinstance(hashes, list) or any(type(h) is not int for h in hashes)):
+            raise ValueError("invalid hash_ids: expected a list of integer block hashes")
         return _mooncake_request(row, index, seed, block_cache)
-    length = row.get("prompt_len")
-    if not length:
-        raise ValueError(f"{path}:{index + 1}: need prompt_token_ids, prompt_len, or input_length")
-    req = Request(synth_ids(int(length), index), int(length), order=index)
-    if row.get("output_length"):
-        req.output_length = int(row["output_length"])
+    else:
+        raise ValueError("need prompt_token_ids, prompt_len, or input_length")
+    req.output_length = row.get("output_length")
     return _carry_meta(req, row)
 
 
@@ -144,10 +156,15 @@ class RealTrace(Trace):
             self.file_sha256 = sha256_file(self.path)
 
     @classmethod
-    def from_jsonl(cls, path, seed=42):
-        """seed only matters for Mooncake hash blocks."""
+    def from_jsonl(cls, path, seed=42, require_token_ids=False):
+        """seed only matters for Mooncake hash blocks; require_token_ids refuses a row whose ids would be synthetic."""
         cache: dict = {}
-        reqs = [_line_request(path, row, i, seed, cache) for i, row in _rows(path)]
+        reqs = []
+        for i, row in jsonl_rows(path):
+            try:
+                reqs.append(_line_request(row, i, seed, cache, require_token_ids))
+            except (TypeError, ValueError, OverflowError) as e:
+                raise ValueError(f"{path}:{i + 1}: {e}") from None
         return cls(reqs, path, "jsonl")
 
     def requests(self):
@@ -237,7 +254,7 @@ class PromptJsonlTrace(SampledChatTrace):
 
     def __init__(self, path, seed=42):
         samples = []
-        for _, entry in _rows(path):
+        for _, entry in jsonl_rows(path):
             messages = [{"role": "system", "content": entry["system"]}, {"role": "user", "content": entry["user"]}]
             samples.append((messages, entry["osl_tokens"]))
         random.Random(seed).shuffle(samples)
@@ -332,26 +349,22 @@ class SmokeTrace(DrawnTrace):
 WORKLOADS = Path(__file__).resolve().parents[2] / "configs" / "workloads.yaml"
 
 
-# Agent traces whose turns carry the output length the engine recorded.
-TRAJECTORY_DATASETS = (
-    "swebench-multi-turn",
-    "terminalbench-multi-turn",
-    "deepresearch-multi-turn",
-)
+# Agent sessions whose turns carry the output length the engine recorded: a named trace of the trajectory format.
+TRAJECTORY_DATASETS = ("trajectory", "swebench-multi-turn", "terminalbench-multi-turn", "deepresearch-multi-turn")
 
 
 @dataclass
 class WorkloadProfile:
     name: str
-    isl_tokens: int
-    osl_tokens: int
+    isl_tokens: int | None  # None: no context window cuts a session
+    osl_tokens: int | None  # None: no output cap cuts one
     dataset: str
     file_path: str = ""
     system_prompt: str = "You are a helpful assistant."
     mode: str = "single-turn"
     prefix_caching_required: bool = False  # server needs --enable-prefix-caching
     min_turns: int = 1
-    max_turns: int = 1
+    max_turns: int | None = 1  # None: every turn
     num_sessions: int | None = None  # None: every eligible session; a number is the same sample at every point
     active: bool = True  # False: runnable but hidden from default listings
     # Why the profile cannot run, until its file carries what is missing; empty when it can.

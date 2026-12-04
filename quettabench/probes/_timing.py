@@ -5,12 +5,17 @@ from __future__ import annotations
 import csv
 import importlib.util
 import io
+import re
 import statistics as st
 import subprocess
 import sys
 import time
+from collections.abc import Callable
+from typing import TypeVar
 
 import torch
+
+Reduced = TypeVar("Reduced")
 
 
 def backend() -> str:
@@ -84,7 +89,7 @@ def time_once_ms(fn) -> float:
     return s.elapsed_time(e)
 
 
-def event_time_us(fn, warmup: int, reps: int, reduce) -> float:
+def event_time_us(fn, warmup: int, reps: int, reduce: Callable[[list[float]], Reduced]) -> Reduced:
     """Warmup calls, then reduce over reps timed calls."""
     for _ in range(warmup):
         fn()
@@ -156,35 +161,80 @@ def graph_median_us(fn, **kw) -> float:
     return graph_time_us(fn, reduce=st.median, **kw)
 
 
-def ncu_kernel_durations(inner: str, ncu_bin: str) -> list[tuple[str, float]]:
+# --csv implies --print-units base (ns for a time); any other prefix is scaled to us all the same.
+TIME_UNITS_TO_US = {"ns": 1e-3, "nsecond": 1e-3, "us": 1.0, "usecond": 1.0, "ms": 1e3, "msecond": 1e3}
+
+
+class NcuMiss(RuntimeError):
+    """ncu could not profile this one shape (the profiled process failed, or ncu did): the next shape may profile."""
+
+
+def ncu_or_miss(label, measure):
+    """measure() for one shape, or None after an ncu MISS line naming why, so a sweep goes on to its next shape."""
+    try:
+        value = measure()
+    except NcuMiss as e:
+        print(f"  ncu MISS {label}: {e}", flush=True)
+        return None
+    if value is None:
+        print(f"  ncu MISS {label}: no kernel it times was parsed", flush=True)
+    return value
+
+
+def ncu_kernel_metrics(inner: str, ncu_bin: str, metrics: tuple[str, ...]) -> list[tuple[str, dict[str, float]]]:
+    """One (kernel name, {metric: value}) per profiled launch, in launch order; a time metric is in us. No counter
+    access stops the sweep, since no shape can profile; any other failure is this shape's NcuMiss."""
     cmd = [
         ncu_bin,
         "--csv",
         "--metrics",
-        "gpu__time_duration.sum",
+        ",".join(metrics),
         "--target-processes",
         "all",
         sys.executable,
         "-c",
         inner,
     ]
-    out = subprocess.run(cmd, capture_output=True, text=True).stdout
-    lines = out.splitlines()
-    # e.g. ERR_NVGPUCTRPERM: no counter access.
-    err = next((line for line in lines if line.startswith("==ERROR==")), None)
-    if err:
-        raise RuntimeError(f"ncu: {err}")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    lines = result.stdout.splitlines()
+    # ncu names the cause on an ==ERROR== line on either stream, and may still exit 0 with the profiled process.
+    errors = [line.strip() for line in (*lines, *result.stderr.splitlines()) if "==ERROR==" in line]
+    if denied := next((line for line in errors if "ERR_NVGPUCTRPERM" in line), None):
+        raise RuntimeError(f"ncu: {denied}")
+    if errors:
+        raise NcuMiss(errors[0])
+    if result.returncode:
+        raise NcuMiss(f"ncu exited {result.returncode}: {result.stderr.strip() or result.stdout.strip()}")
     hdr = next((i for i, line in enumerate(lines) if line.startswith('"ID"')), None)
     if hdr is None:
         return []
-    res: list[tuple[str, float]] = []
+    launches: dict[str, tuple[str, dict[str, float]]] = {}
     for r in csv.DictReader(io.StringIO("\n".join(lines[hdr:]))):
-        if r.get("Metric Name") != "gpu__time_duration.sum":
+        if r.get("Metric Name") not in metrics:
             continue
-        v = float(r["Metric Value"].replace(",", ""))
-        us = v / 1000.0 if r.get("Metric Unit") == "ns" else v
-        res.append((r.get("Kernel Name", ""), us))
-    return res
+        raw = r["Metric Value"].strip()
+        if raw.lower() in ("n/a", ""):
+            continue
+        value = float(raw.replace(",", ""))
+        value *= TIME_UNITS_TO_US.get(r.get("Metric Unit") or "", 1.0)
+        launches.setdefault(r["ID"], (r.get("Kernel Name", ""), {}))[1][r["Metric Name"]] = value
+    return list(launches.values())
+
+
+def ncu_kernel_durations(inner: str, ncu_bin: str) -> list[tuple[str, float]]:
+    return [
+        (name, values["gpu__time_duration.sum"])
+        for name, values in ncu_kernel_metrics(inner, ncu_bin, ("gpu__time_duration.sum",))
+        if "gpu__time_duration.sum" in values
+    ]
+
+
+def ncu_metric_names(ncu_bin: str) -> set[str]:
+    """Full metric names, including the rollups available on the target GPU."""
+    result = subprocess.run(
+        [ncu_bin, "--query-metrics", "--query-metrics-mode", "all"], capture_output=True, text=True, check=True
+    )
+    return set(re.findall(r"^\s*([a-z][a-z0-9]*__[a-z0-9_]+(?:\.[a-z0-9_]+)+)\b", result.stdout, re.MULTILINE))
 
 
 def ncu_min_op_us(inner: str, ncu_bin: str, reps: int, exclude: tuple[str, ...] = ("at::",)) -> float | None:

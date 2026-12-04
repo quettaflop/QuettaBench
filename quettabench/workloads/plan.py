@@ -94,6 +94,14 @@ def freeze(trace, recycled=False, seed=0, salt="text", run="") -> Plan:
         "order": [str(s[0].session_id) for s in sessions],
         "play_rule": {"seed": seed, "salt": salt, "rule": PLAY_RULES[salt]} if recycled else None,
     }
+    if recycled and salt == "text":
+        first_user_content = (
+            next((m.get("content") for m in r.messages or () if m.get("role") == "user"), None)
+            for s in sessions
+            for r in s
+        )
+        if any(isinstance(content, list) for content in first_user_content):
+            header["multipart_prefix"] = "prepend_text_part"
     plan_hash = _hash(header, digests.items())
     if not recycled:
         return Plan(plan_hash, digests)

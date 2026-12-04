@@ -29,7 +29,9 @@ class AutoModelForCausalLM:
     @staticmethod
     def from_pretrained(path, **kwargs):
         CALLS.append(("AutoModelForCausalLM.from_pretrained", path, kwargs))
-        return _Model(kwargs.get("config"))
+        model = _Model(kwargs.get("config"))
+        model.dtype = kwargs.get("torch_dtype")
+        return model
 
 
 class AutoConfig:

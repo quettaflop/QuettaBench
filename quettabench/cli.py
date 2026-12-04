@@ -2,6 +2,7 @@
 
 import argparse
 import importlib
+import signal
 import sys
 
 from quettabench import runner
@@ -11,7 +12,10 @@ from quettabench.engines.base import UnsupportedField
 SUBCOMMANDS = {
     "profile": "quettabench.profiler",
     "compare": "quettabench.compare",
+    "xval": "quettabench.xval",
     "export": "quettabench.export.quettasim",
+    "fetch": "quettabench.workloads.traces",
+    "upload": "quettabench.upload",
 }
 
 
@@ -37,8 +41,7 @@ def parser():
     run.add_argument(
         "--allow-unverified",
         action="store_true",
-        help="run a model whose yaml says verified: false, or a trace whose sha256 is not its manifest's "
-        "(the run is marked not comparable)",
+        help="run a model whose yaml says verified: false",
     )
     run.add_argument(
         "--overwrite", action="store_true", help="empty a results/<run>/ that already holds a run before running"
@@ -57,7 +60,20 @@ def delegate(subcommand, argv):
     return importlib.import_module(SUBCOMMANDS[subcommand]).main(argv)
 
 
+def unwind_on_signals():
+    """SIGTERM (a timeout or kill) and SIGHUP (a dropped ssh) unwind like Ctrl-C, so the server qbench started is
+    stopped instead of left holding its GPUs. Both qbench and `python -m quettabench.xval` install it."""
+
+    def exit_with(signum, frame):
+        raise runner.Signalled(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, exit_with)
+
+
 def main(argv=None):
+    if argv is None:
+        unwind_on_signals()
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv and argv[0] in SUBCOMMANDS:
         return delegate(argv[0], argv[1:])

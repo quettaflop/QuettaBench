@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import http.client
 import json
 import random
 import statistics as st
@@ -15,7 +16,10 @@ from pathlib import Path
 
 import aiohttp
 
+from quettabench.engines.drivers import drain_response, has_streamed_output, sse_lines
+from quettabench.metrics.summary import counter_total
 from quettabench.probes.base import launch_vllm, run_recorded
+from quettabench.profiling.engine_side import scrape_metrics
 
 # Words are ~1 Llama token each.
 _VOCAB = (
@@ -49,36 +53,13 @@ _PROM_METRICS = {
 }
 
 
-def _parse_prom_sums(text: str) -> dict:
-    """Labels are ignored: one model means one line per histogram."""
-    wanted = {f"{base}_sum": key for key, base in _PROM_METRICS.items()}
-    out: dict[str, float | None] = {key: None for key in _PROM_METRICS}
-    for line in text.splitlines():
-        if not line or line[0] == "#":
-            continue
-        sp = line.rsplit(" ", 1)
-        if len(sp) != 2:
-            continue
-        name_and_labels, val = sp
-        metric_name = name_and_labels.split("{", 1)[0]
-        key = wanted.get(metric_name)
-        if key is not None:
-            try:
-                out[key] = float(val)
-            except ValueError:
-                pass
-    return out
-
-
-async def scrape_metrics(session: aiohttp.ClientSession, base_url: str) -> dict:
-    """A missing metric is None."""
+def histogram_sums(base_url: str) -> dict:
+    """Each histogram's _sum on the server, over all its label sets; a missing metric or a failed scrape is None."""
     try:
-        async with session.get(base_url + "/metrics") as resp:
-            if resp.status != 200:
-                return {k: None for k in _PROM_METRICS}
-            return _parse_prom_sums(await resp.text())
-    except aiohttp.ClientError:
+        metrics = scrape_metrics(base_url)
+    except (OSError, http.client.HTTPException, ValueError):
         return {k: None for k in _PROM_METRICS}
+    return {key: counter_total(metrics, f"{base}_sum") for key, base in _PROM_METRICS.items()}
 
 
 def _sub(after, before):
@@ -106,16 +87,17 @@ async def ttft_once(session, url, model, content, request_id=None):
             raise RuntimeError(f"HTTP {resp.status}: {(await resp.text())[:200]}")
         ttft_ms = None
         usage = None
-        async for raw in resp.content:
+        async for raw in sse_lines(resp.content):
             line = raw.decode("utf-8").strip()
             if not line.startswith("data:"):
                 continue
             ds = line[len("data:") :].strip()
             if ds == "[DONE]":
+                await drain_response(resp, session.timeout.sock_read or session.timeout.total)
                 break
             ch = json.loads(ds)
-            cc = ch.get("choices", [])
-            if ttft_ms is None and cc and cc[0].get("delta", {}).get("content") is not None:
+            cc = ch.get("choices") or []
+            if ttft_ms is None and cc and has_streamed_output(cc[0]):
                 ttft_ms = (time.perf_counter() - t_send) * 1000.0
             if ch.get("usage"):
                 usage = ch["usage"]
@@ -136,9 +118,9 @@ async def measure(session, base_url, model, cached, new, trials):
     for i in range(trials + 1):
         tail = fresh_tail(new)
         content = (prefix + " " + tail) if cached > 0 else tail
-        before = await scrape_metrics(session, base_url)
+        before = await asyncio.to_thread(histogram_sums, base_url)
         res = await ttft_once(session, chat_url, model, content, request_id=f"sss-{cached}-{new}-{i}")
-        after = await scrape_metrics(session, base_url)
+        after = await asyncio.to_thread(histogram_sums, base_url)
         queue_span = _sub(after["queue_span_s"], before["queue_span_s"])
         prefill_span = _sub(after["prefill_span_s"], before["prefill_span_s"])
         e2e_span = _sub(after["e2e_s"], before["e2e_s"])
@@ -156,18 +138,22 @@ async def measure(session, base_url, model, cached, new, trials):
         )
 
     body = samples[1:]
+    # Every median in a row must cover the same trials, so its columns read together and each trial has a residual. A
+    # server metric missing from every trial leaves its column blank; a reply with no output token has no TTFT to give.
+    for key in samples[0]:
+        missing = sum(s[key] is None for s in body)
+        if missing and (missing < len(body) or key == "ttft_ms"):
+            raise RuntimeError(f"cell cached={cached} new={new}: no {key} in {missing} of {len(body)} scored trials")
 
     def med(key):
         vals = [s[key] for s in body if s[key] is not None]
         return st.median(vals) if vals else None
 
-    ttft_ms = med("ttft_ms")
-    queue_ms = med("queue_span_ms")
-    prefill_ms = med("prefill_span_ms")
-    # Host frontend plus IPC: everything in the client wall outside queue and prefill.
-    frontend_residual = None
-    if ttft_ms is not None and queue_ms is not None and prefill_ms is not None:
-        frontend_residual = ttft_ms - queue_ms - prefill_ms
+    # Host frontend plus IPC: everything in a trial's client wall outside its queue and prefill. The median of each
+    # trial's residual, not the medians' difference, which mixes trials.
+    for s in body:
+        queue, prefill = s["queue_span_ms"], s["prefill_span_ms"]
+        s["frontend_residual_ms"] = None if queue is None or prefill is None else s["ttft_ms"] - queue - prefill
 
     pt = [s["prompt_tokens"] for s in body if s["prompt_tokens"] is not None]
     prompt_tokens_actual = st.median(pt) if pt else None
@@ -177,11 +163,11 @@ async def measure(session, base_url, model, cached, new, trials):
         "cached": cached,
         "n": trials,
         "prompt_tokens_actual": prompt_tokens_actual,
-        "ttft_ms": ttft_ms,
+        "ttft_ms": med("ttft_ms"),
         "client_connect_ms": med("client_connect_ms"),
-        "queue_span_ms": queue_ms,
-        "prefill_span_ms": prefill_ms,
-        "frontend_residual_ms": frontend_residual,
+        "queue_span_ms": med("queue_span_ms"),
+        "prefill_span_ms": med("prefill_span_ms"),
+        "frontend_residual_ms": med("frontend_residual_ms"),
         "e2e_span_ms": med("e2e_span_ms"),
         "ttft_prom_ms": med("ttft_prom_ms"),
     }
@@ -261,39 +247,40 @@ _CSV_FIELDS = [
 
 
 async def run_sweep(base_url, model, news, cacheds, trials, out_path, api_key):
+    """Each (cached, new) cell's row is written to out_path as it is measured, so a sweep cut short keeps the cells
+    before."""
     rows = []
     timeout = aiohttp.ClientTimeout(total=300)
     auth = {"Authorization": f"Bearer {api_key}"}
-    async with aiohttp.ClientSession(timeout=timeout, headers=auth) as s:
-        probe = await scrape_metrics(s, base_url)
-        present = [k for k, v in probe.items() if v is not None]
-        print(f"/metrics reachable; histograms present at start: {present}", flush=True)
-        if "prefill_span_s" not in present:
-            print(
-                "[warn] vllm:request_prefill_time_seconds_sum NOT found -- LANE A prefill_span "
-                "will be blank. VERIFY the metric name / that stats are enabled on 0.19.0.",
-                flush=True,
-            )
-        for cached in cacheds:
-            for new in news:
-                r = await measure(s, base_url, model, cached, new, trials)
-                rows.append(r)
-                pt = r["prompt_tokens_actual"]
-                print(
-                    f"  new={new:>5} cached={cached:>6}  ttft={_f(r['ttft_ms']):>8}  "
-                    f"queue={_f(r['queue_span_ms']):>7}  prefill={_f(r['prefill_span_ms']):>8}  "
-                    f"frontend={_f(r['frontend_residual_ms']):>8}  "
-                    f"pt={pt if pt is not None else '?'}",
-                    flush=True,
-                )
-
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=_CSV_FIELDS)
         w.writeheader()
-        for r in rows:
-            w.writerow({k: _round(r.get(k)) for k in _CSV_FIELDS})
+        async with aiohttp.ClientSession(timeout=timeout, headers=auth) as s:
+            probe = await asyncio.to_thread(histogram_sums, base_url)
+            present = [k for k, v in probe.items() if v is not None]
+            print(f"/metrics reachable; histograms present at start: {present}", flush=True)
+            if "prefill_span_s" not in present:
+                print(
+                    "[warn] vllm:request_prefill_time_seconds_sum NOT found -- LANE A prefill_span "
+                    "will be blank. VERIFY the metric name / that stats are enabled on 0.19.0.",
+                    flush=True,
+                )
+            for cached in cacheds:
+                for new in news:
+                    r = await measure(s, base_url, model, cached, new, trials)
+                    rows.append(r)
+                    w.writerow({k: _round(r.get(k)) for k in _CSV_FIELDS})
+                    f.flush()
+                    pt = r["prompt_tokens_actual"]
+                    print(
+                        f"  new={new:>5} cached={cached:>6}  ttft={_f(r['ttft_ms']):>8}  "
+                        f"queue={_f(r['queue_span_ms']):>7}  prefill={_f(r['prefill_span_ms']):>8}  "
+                        f"frontend={_f(r['frontend_residual_ms']):>8}  "
+                        f"pt={pt if pt is not None else '?'}",
+                        flush=True,
+                    )
     print(f"\nwrote {out}", flush=True)
     return rows
 

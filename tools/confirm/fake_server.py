@@ -353,7 +353,8 @@ def main(argv=None):
         serve(args)
     finally:
         for p in others:
-            if p.pid is not None:
+            # A worker that already exited may be reaped and its pid reused: signal only those still running.
+            if p.is_alive():
                 os.kill(p.pid, signal.SIGINT)
         for p in others:
             p.join(30)

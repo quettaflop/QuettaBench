@@ -131,13 +131,15 @@ class StandInServer:
         return False
 
     @contextlib.asynccontextmanager
-    async def post(self, url, headers=None, json=None, timeout=None):
+    async def post(self, url, headers=None, json=None, timeout=None, params=None):
         yield await self.answer(url, json)
 
     async def answer(self, url, body):
         """Every post of a gather is pending first, so one runs them all as one batch."""
         if url.endswith("/reset_prefix_cache"):
-            return Reply([])
+            reset = Reply([])
+            reset.lines = [b'{"success": true}']
+            return reset
         entry = {"body": body}
         self.pending.append(entry)
         await asyncio.sleep(0)
@@ -157,15 +159,15 @@ class Reply:
     status = 200
 
     def __init__(self, chunks):
-        self.lines = [f"data: {json.dumps(c)}".encode() for c in chunks] + [b"data: [DONE]"]
+        self.lines = [f"data: {json.dumps(c)}\n".encode() for c in chunks] + [b"data: [DONE]\n"]
 
     @property
     def content(self):
-        async def lines():
-            for line in self.lines:
-                yield line
+        return self
 
-        return lines()
+    async def iter_any(self):
+        for line in self.lines:
+            yield line
 
     async def text(self):
         return ""

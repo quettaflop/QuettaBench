@@ -42,6 +42,12 @@ class Request:
     def max_tokens(self):
         return self.output_length
 
+    @property
+    def recorded_prompt_tokens(self) -> int:
+        """The prompt's token count as recorded: a trajectory turn keeps it in metadata, a token-id request as
+        prompt_len; 0 when neither does."""
+        return int((self.metadata or {}).get("planned_total_context_tokens") or self.prompt_len or 0)
+
     def to_dict(self):
         plain = replace(self, messages=None, tools=None, metadata=None, cache_salt=None)
         return {k: v for k, v in asdict(plain).items() if v is not None}
@@ -107,9 +113,11 @@ class Trace(ABC):
     # True when the run splices the engine's replies into later turns, so assistant content is not part of
     # what the trace sends.
     live_replies: bool = False
-    # The replayed file against its manifest (runner.manifest_check); None for a trace from no profile file.
-    manifest: dict | None = None
-    # The replayed file's sha256, the one data/MANIFEST.json lists; None when the source is not a file.
+    # The name of the named trace it replays (workload.trace); None for a profile or a file.
+    named: str | None = None
+    # Why a run on it cannot be ranked against another: a retired named trace, or a file no sidecar pins.
+    not_comparable: str | None = None
+    # The replayed file's sha256, the one a named trace's sidecar pins; None when the source is not a file.
     file_sha256: str | None = None
 
     @abstractmethod

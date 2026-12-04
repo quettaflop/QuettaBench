@@ -1,21 +1,21 @@
 """Grid prompts as a Trace: per (ctx, bs) cell and step point."""
 
 from ..config.schema import PROMPT_MODES
-from .base import Request, Trace, synth_ids
+from .base import Request, Trace
 from .live import RealTrace
 
 
 def take(reqs, count, ctx):
-    """Cycles the trace if short; returns (ids, cycled)."""
-    usable = [r for r in reqs if r["prompt_len"] >= ctx] or reqs
+    """count recorded prompts cut to ctx tokens, cycling when fewer are long enough; returns (ids, cycled). A short
+    prompt is never padded: the padding would be timed under the trace's name."""
+    usable = [r for r in reqs if len(r["prompt_token_ids"]) >= ctx]
+    if not usable:
+        raise ValueError(f"trace grid needs a recorded prompt of at least {ctx} tokens")
     out, cycled = [], False
     for j in range(count):
         if j >= len(usable):
             cycled = True
-        r = usable[j % len(usable)]
-        ids = r["prompt_token_ids"]
-        ids = ids[:ctx] if len(ids) >= ctx else ids + synth_ids(ctx - len(ids), j)
-        out.append(list(ids))
+        out.append(list(usable[j % len(usable)]["prompt_token_ids"][:ctx]))
     return out, cycled
 
 
@@ -56,12 +56,19 @@ class GridTrace(Trace):
         self.seed = seed
         self._trace_rows = [r.to_dict() for r in trace.requests()] if trace else None
         self._corpus_ids = None
+        if prompt_mode == "trace":
+            longest = max((len(r["prompt_token_ids"]) for r in self._trace_rows or []), default=0)
+            short = [cell for cell in self.cells if cell[0] > longest and cell not in self.cells_over_maxlen]
+            if short:
+                raise ValueError(f"trace grid cells {short} are longer than every recorded prompt ({longest} tokens)")
 
     @classmethod
     def from_config(cls, cfg, tokenizer=None):
         """workload.source is the corpus text under prompt_mode corpus, replay JSONL under trace."""
         w = cfg.workload
-        trace = RealTrace.from_jsonl(w.source) if w.prompt_mode == "trace" and w.source else None
+        trace = (
+            RealTrace.from_jsonl(w.source, require_token_ids=True) if w.prompt_mode == "trace" and w.source else None
+        )
         corpus = w.source if w.prompt_mode == "corpus" and w.source else None
         return cls(
             cfg.grid.cells,

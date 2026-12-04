@@ -2,29 +2,36 @@
 
 import asyncio
 import collections
+import ctypes
 import dataclasses
 import gc
 import hashlib
 import itertools
 import json
+import math
 import os
 import secrets
 import sys
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
+from huggingface_hub import snapshot_download, try_to_load_from_cache
 from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 
 from ..config.schema import ConfigError, WorkloadCfg
+from ..engines.checkpoint import WEIGHT_SUFFIXES, hub_cache_dir
 from ..engines.drivers import PrefixCacheResetError
 from ..metrics.results import goodput_probe_line, grid_event_line, print_grid_tag_lines, print_summary_tag_lines
 from ..metrics.step_fit import GIB, fit, fit_run
 from ..metrics.summary import (
     MIN_RECYCLED_WINDOW_S,
+    PERCENTILE_METHOD,
+    SPEC_NOT_TOTALLED,
     BenchmarkSummary,
+    RequestResult,
     acceptance,
     aggregate,
     aggregate_per_turn,
@@ -32,6 +39,7 @@ from ..metrics.summary import (
     annotate_request_observability,
     burst_recovery,
     first_error,
+    first_plays,
     percentile,
     print_multi_turn_summary,
     print_summary,
@@ -39,9 +47,13 @@ from ..metrics.summary import (
     steady_section,
     success_rate_gate,
     summarize_serve,
+    tpot_ms,
     transient_gate,
+    ttft_activity,
     usage_gate,
+    window_requests,
     withhold_latency,
+    withhold_throughput,
 )
 from ..workloads.arrival import offered_rate, parse_arrival, rebase_arrivals
 from ..workloads.base import Request
@@ -59,7 +71,15 @@ DEAD_SERVER_STREAK = 8
 
 
 class RunAborted(Exception):
-    """The message is the ABORT line."""
+    """The message is the ABORT line; status is the run's run_status."""
+
+    status = "aborted"
+
+
+class ServerStalled(RunAborted):
+    """Requests were in flight and the server sent nothing on any of them for mode.stall_abort_s."""
+
+    status = "failed"
 
 
 @asynccontextmanager
@@ -77,11 +97,9 @@ class Summary:
     reason: str | None = None
 
     def to_dict(self):
-        """aggregate and per_turn percentiles are linear; serve/sla/burst nearest-rank."""
-        core = {**self.core.to_dict(), "percentile_method": "linear"} if self.core else {}
-        out = {**core, **self.sections}
+        out = {**(self.core.to_dict() if self.core else {}), **self.sections}
         if self.turns:
-            out["per_turn"] = [{**t.to_dict(), "percentile_method": "linear"} for t in self.turns]
+            out["per_turn"] = [t.to_dict() for t in self.turns]
         return out
 
 
@@ -104,7 +122,7 @@ def make_trace_request_id(
 
 def trace_name(trace) -> str:
     meta = trace.source_meta()
-    return meta.get("profile") or meta.get("path", "")
+    return getattr(trace, "named", None) or meta.get("profile") or meta.get("path", "")
 
 
 def sampling(mode, request) -> dict:
@@ -115,6 +133,8 @@ def sampling(mode, request) -> dict:
         "seed": mode.sampling_seed,
         "min_tokens": (request.max_tokens or 0) if mode.exact_output_length else 0,
     }
+    if mode.pin_sampling:
+        out["pin_sampling"] = True
     return {**out, "chunk_usage": True} if mode.chunk_usage else out
 
 
@@ -144,20 +164,20 @@ def note_client_stall(result, stall):
 
 
 def enforce_first_chunk(result):
-    """A reply with no chunk carrying choices has no TTFT and no token timing: a failed request, not one timed by
-    its e2el."""
+    """A reply with no token chunk (none its endpoint's ttft_rule counts) has no TTFT and no token timing: a failed
+    request, not one timed by its e2el, as vllm bench serve fails it."""
     if result.success and result.ttft is None:
         result.success = False
-        result.error = "the reply carried no chunk with choices"
+        result.error = "the reply carried no token chunk"
         result.error_kind = "empty_reply"
 
 
 def enforce_usage(mode, result):
-    """A reply without a usage block carrying both prompt_tokens and completion_tokens has no counted tokens: a
-    failed request, unless mode.allow_missing_usage records it with zero-filled counts."""
+    """A reply that did not report both prompt_tokens and completion_tokens in a usage block is a failed request,
+    unless mode.allow_missing_usage records it with each missing count as 0."""
     if result.success and not result.usage_reported and not mode.allow_missing_usage:
         result.success = False
-        result.error = "the reply carried no usage block with both prompt_tokens and completion_tokens"
+        result.error = "the reply did not report both prompt_tokens and completion_tokens in a usage block"
         result.error_kind = "missing_usage"
 
 
@@ -169,21 +189,70 @@ def enforce_output_length(mode, request, result):
         result.error_kind = "short_output"
 
 
+async def gather_cancel_on_error(*aws):
+    """asyncio.gather, except that the first error cancels the others: a run that stops sends nothing more."""
+    tasks = [asyncio.ensure_future(a) for a in aws]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+def abort_on_client_error(result):
+    """A client_error is qbench failing its own request, which no server causes: the run stops at the first one
+    rather than measure on with a broken client."""
+    if result.error_kind == "client_error":
+        raise RunAborted(f"ABORT: the client failed a request: {result.error}")
+
+
+async def unless_server_stalls(work, driver, limit_s):
+    """Await work, unless requests are in flight and the server has sent nothing on any of them for limit_s: a hung
+    engine behind a live HTTP front end holds every stream open, and each would wait out mode.timeout."""
+    task = asyncio.ensure_future(work)
+    try:
+        while not task.done():
+            quiet = driver.quiet_s()
+            if quiet >= limit_s:
+                raise ServerStalled(
+                    f"ABORT: the server stalled: {driver.in_flight} requests in flight and nothing from it for "
+                    f"{quiet:.1f} s (mode.stall_abort_s={limit_s:g})"
+                )
+            await asyncio.wait({task}, timeout=limit_s - quiet)
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 async def warmup(trace, driver, mode, count, multi_turn):
     """So connections exist before timing; abort when none succeeds."""
     if multi_turn and not mode.reset_prefix_cache:
         # Multi-turn warmup duplicates measured prompts rather than consuming them.
         print("WARNING: multi-turn warmup replays prompts the measured run will also send,")
-        print("         so the cache starts warm and turn-1 TTFT is understated. Pass")
-        print("         --reset-prefix-cache (or --warmup 0) to measure a cold first turn.")
-    print(f"Warming up with {count} profile requests at concurrency {mode.concurrency}...")
-    slots = asyncio.Semaphore(mode.warmup_concurrency or mode.concurrency)
+        print("         so the cache starts warm and turn-1 TTFT is understated. For a cold first")
+        print("         turn, --set mode.reset_prefix_cache=true empties the cache after warmup;")
+        print("         --set mode.warmup=0 sends no warmup but keeps what earlier runs cached.")
+    width = mode.warmup_concurrency or mode.concurrency
+    print(f"Warming up with {count} profile requests at concurrency {width}...")
+    slots = asyncio.Semaphore(width)
 
     async def one(request):
         async with slots:
             return await driver.send(request, **sampling(mode, request))
 
     results = await asyncio.gather(*(one(r) for r in trace.warmup_requests(count)), return_exceptions=True)
+    if raised := [r for r in results if isinstance(r, BaseException)]:
+        # A driver turns what the server does into a failed result, so what raises is the client's own error.
+        for error in dict.fromkeys(f"{type(e).__name__}: {e}" for e in raised):
+            print(f"Warmup request raised {error}")
+        raise raised[0]
+    for r in results:
+        if isinstance(r, RequestResult):
+            abort_on_client_error(r)
     ok = sum(1 for r in results if not isinstance(r, BaseException) and r is not None and r.success)
     print(f"Warmup done: {ok}/{len(results)} succeeded.")
     if ok == 0:
@@ -204,6 +273,13 @@ def emitter(mode, writer, probe=None):
         writer.append(result, **tag)
 
     return emit
+
+
+def completed_at(result, run_start):
+    """Time the reply finished on the run clock, before an HTTP driver drains its connection for reuse."""
+    if result.sent_perf_s is not None and result.stream_closed_s is not None:
+        return result.sent_perf_s - run_start + result.stream_closed_s
+    return time.perf_counter() - run_start
 
 
 async def replay(trace, driver, mode, emit, offsets, request_id, executed, plan=None, stall=None):
@@ -231,7 +307,7 @@ async def replay(trace, driver, mode, emit, offsets, request_id, executed, plan=
             scheduled_at_s=at,
             dispatch_started_at_s=dispatched,
             semaphore_acquired_at_s=granted,
-            completed_at_s=time.perf_counter() - start,
+            completed_at_s=completed_at(result, start),
             run_start=start,
         )
         note_client_stall(result, stall)
@@ -242,8 +318,9 @@ async def replay(trace, driver, mode, emit, offsets, request_id, executed, plan=
             result.excluded_from_summary = True
         emit(request, result)
         rows[i] = (request, result)
+        abort_on_client_error(result)
 
-    await asyncio.gather(*(dispatch(i, r, t) for i, (r, t) in enumerate(zip(reqs, offsets))))
+    await gather_cancel_on_error(*(dispatch(i, r, t) for i, (r, t) in enumerate(zip(reqs, offsets))))
     fail = sum(1 for _, r in rows if not r.success)
     if fail > 0 and fail >= len(reqs) * 0.9:
         raise RunAborted(
@@ -267,6 +344,11 @@ LOOP_LAG_LIMIT_MS = 5.0
 GC_FREEZE_INTERVAL_S = 1.0
 
 
+# Loop-lag percentiles are not linear: each is the first sample, in order, whose wall time brings the total to that
+# share. The lag gates' limits were set on them.
+LOOP_LAG_METHOD = "time-weighted upper rank"
+
+
 def loop_lag_ms(samples) -> dict | None:
     """Loop lag percentiles for the client section and the window gates, each sample weighted by the wall time it
     spans so a 1 s stall weighs 1 s rather than one sample."""
@@ -284,12 +366,45 @@ def loop_lag_ms(samples) -> dict | None:
         return spans[-1][0] * 1000
 
     mean = sum(lag * w for lag, w in spans) / total * 1000
-    return {"50": at(0.5), "99": at(0.99), "max": spans[-1][0] * 1000, "mean": mean}
+    return {"50": at(0.5), "99": at(0.99), "max": spans[-1][0] * 1000, "mean": mean, "method": LOOP_LAG_METHOD}
+
+
+class _Timespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+
+class _Itimerspec(ctypes.Structure):
+    _fields_ = [("it_interval", _Timespec), ("it_value", _Timespec)]
+
+
+TFD_TIMER_ABSTIME = 1
+
+
+def periodic_timerfd(first_due: float, interval_s: float) -> int | None:
+    """A non-blocking CLOCK_MONOTONIC timerfd, readable at first_due and every interval_s after; None off Linux.
+    perf_counter reads CLOCK_MONOTONIC on Linux, so first_due is a perf_counter time."""
+    if sys.platform != "linux":
+        return None
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.timerfd_create(time.CLOCK_MONOTONIC, os.O_NONBLOCK | os.O_CLOEXEC)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "timerfd_create failed")
+
+    def spec(s):
+        return _Timespec(*divmod(round(s * 1_000_000_000), 1_000_000_000))
+
+    timer = _Itimerspec(spec(interval_s), spec(first_due))
+    if libc.timerfd_settime(fd, TFD_TIMER_ABSTIME, ctypes.byref(timer), None) < 0:
+        err = ctypes.get_errno()
+        os.close(fd)
+        raise OSError(err, "timerfd_settime failed")
+    return fd
 
 
 class ClientHealth:
     """Watch the client's event loop and gc during a run, so latency the client caused can be withheld: start()
-    before the pass, stop() after, section() for run.json, stall_s() for a request's share of the stalls."""
+    before the pass, stop() after, section() for run.json, stall_s() for a request's or the steady window's share of
+    the stalls."""
 
     def __init__(self):
         self.samples: list[tuple[float, float]] = []
@@ -300,7 +415,8 @@ class ClientHealth:
         self._gc_start: float | None = None
         self._task: asyncio.Task | None = None
         self._freezer: asyncio.Task | None = None
-        self._asleep_since: float | None = None
+        self._fd: int | None = None
+        self._due = math.inf  # the first tick not yet read; none while the sampler is stopped
 
     def _gc(self, phase, info):
         if phase == "start":
@@ -312,15 +428,35 @@ class ClientHealth:
                 self.stalls.append((self._gc_start, end))
             self._gc_start = None
 
-    async def _sample(self):
+    def _record(self, now, lag):
+        self.samples.append((now, lag))
+        if lag * 1000 > LOOP_LAG_LIMIT_MS:
+            span = (now - lag, now)
+            self.stalls.append(span)
+            # A GC callback during sampling may already have recorded a later end.
+            if len(self.stalls) > 1 and self.stalls[-2][1] > now:
+                self.stalls.sort(key=lambda stall: stall[1])
+
+    def _read_ticks(self, fd: int):
+        """A tick is late by as long as a stream chunk arriving at its due time would wait: both wake the loop as
+        a readable file descriptor. Ticks missed in a stall are read at once, the stall timed from the first."""
+        now = time.perf_counter()
+        try:
+            ticks = int.from_bytes(os.read(fd, 8), sys.byteorder)
+        except BlockingIOError:
+            return
+        lag = max(0.0, now - self._due)
+        self._due += ticks * LOOP_LAG_INTERVAL_S
+        self._record(now, lag)
+
+    async def _sleep_ticks(self):
+        """Without a timerfd the selector is kqueue or select, which do not round a timeout up to a millisecond as
+        epoll does, so a sleep's overshoot is the loop's lateness."""
         while True:
-            t = self._asleep_since = time.perf_counter()
+            self._due = time.perf_counter() + LOOP_LAG_INTERVAL_S
             await asyncio.sleep(LOOP_LAG_INTERVAL_S)
             now = time.perf_counter()
-            lag = now - t - LOOP_LAG_INTERVAL_S
-            self.samples.append((now, lag))
-            if lag * 1000 > LOOP_LAG_LIMIT_MS:
-                self.stalls.append((now - lag, now))
+            self._record(now, max(0.0, now - self._due))
 
     def freeze_survivors(self):
         """Moves every object gc tracks to the permanent generation; run() thaws them after the run."""
@@ -336,10 +472,9 @@ class ClientHealth:
         """Seconds of [a, b] (perf_counter) the client spent stalled, a stall the sampler has not yet woken from
         included; overlapping stalls count once."""
         spans = []
-        if self._asleep_since is not None:
-            due, now = self._asleep_since + LOOP_LAG_INTERVAL_S, time.perf_counter()
-            if (now - due) * 1000 > LOOP_LAG_LIMIT_MS:
-                spans.append((due, now))
+        due, now = self._due, time.perf_counter()
+        if (now - due) * 1000 > LOOP_LAG_LIMIT_MS:
+            spans.append((due, now))
         for start, end in reversed(self.stalls):
             if end <= a:
                 break
@@ -352,13 +487,27 @@ class ClientHealth:
         return total
 
     def start(self):
-        gc.callbacks.append(self._gc)
         loop = asyncio.get_running_loop()
-        self._task = loop.create_task(self._sample())
+        self._due = time.perf_counter() + LOOP_LAG_INTERVAL_S
+        self._fd = periodic_timerfd(self._due, LOOP_LAG_INTERVAL_S)
+        if self._fd is None:
+            self._task = loop.create_task(self._sleep_ticks())
+        else:
+            loop.add_reader(self._fd, self._read_ticks, self._fd)
         self._freezer = loop.create_task(self._freeze_every_interval())
+        gc.callbacks.append(self._gc)
 
     async def stop(self):
-        gc.callbacks.remove(self._gc)
+        if self._gc in gc.callbacks:
+            gc.callbacks.remove(self._gc)
+        if self._fd is not None:
+            asyncio.get_running_loop().remove_reader(self._fd)
+            self._read_ticks(self._fd)
+            os.close(self._fd)
+            self._fd = None
+        elif self._task is not None and (now := time.perf_counter()) >= self._due:
+            self._record(now, now - self._due)
+        self._due = math.inf
         for task in (self._task, self._freezer):
             if task is not None:
                 task.cancel()
@@ -407,9 +556,9 @@ def latency_bounds(results) -> dict:
         out["ttft"][1].append((r.ttft - stall_ttft) * 1000)
         out["e2el"][0].append(r.e2el * 1000)
         out["e2el"][1].append((r.e2el - stall) * 1000)
-        if r.output_tokens > 1:
+        if (tpot := tpot_ms(r)) is not None:
             decode = r.e2el - r.ttft
-            out["tpot"][0].append(decode / (r.output_tokens - 1) * 1000)
+            out["tpot"][0].append(tpot)
             out["tpot"][1].append(max(0.0, decode - (stall - stall_ttft)) / (r.output_tokens - 1) * 1000)
     return out
 
@@ -422,7 +571,7 @@ def client_stall_reasons(pairs, client) -> list[str]:
     worst = None
     for name, (measured, corrected) in bounds.items():
         for p in BOUND_PERCENTILES:
-            m, c = percentile(measured, p, "linear"), percentile(corrected, p, "linear")
+            m, c = percentile(measured, p), percentile(corrected, p)
             share = (m - c) / m if m > 0 else 0.0
             if share > LATENCY_BIAS_LIMIT and (worst is None or share > worst[0]):
                 worst = (share, name, p, m, c)
@@ -441,13 +590,75 @@ def mean_lag_reasons(lag, ttfts_ms) -> list[str]:
     chunk late by that."""
     if not lag or not ttfts_ms:
         return []
-    p50, mean = percentile(ttfts_ms, 50, "linear"), lag.get("mean")
+    p50, mean = percentile(ttfts_ms, 50), lag.get("mean")
     if p50 > 0 and mean is not None and mean > LATENCY_BIAS_LIMIT * p50:
         return [
             f"client event loop late by {lag['mean']:.2f} ms on average, over {LATENCY_BIAS_LIMIT:.0%} of TTFT p50 "
             f"{p50:.1f} ms"
         ]
     return []
+
+
+# The share of their requests' time client stalls may cover before a pass's or a window's rates are withheld. A
+# closed loop's next request waits out each stall, so the rate reads low by about this share at most; 1% for the
+# reason LATENCY_BIAS_LIMIT gives.
+RATE_BIAS_LIMIT = 0.01
+
+
+def stalled_share_reasons(stalled_s, busy_s) -> list[str]:
+    """Withhold rates when client stalls covered over RATE_BIAS_LIMIT of the requests' time: a closed loop sends each
+    next request only once the client has read the last, so a client that cannot keep up sets the rate."""
+    if busy_s > 0 and stalled_s > RATE_BIAS_LIMIT * busy_s:
+        return [
+            f"client stalls covered {stalled_s / busy_s:.1%} of its requests' time, over {RATE_BIAS_LIMIT:.0%}: "
+            "the client, not the server, set the rate"
+        ]
+    return []
+
+
+def client_limited_reasons(results) -> list[str]:
+    """stalled_share_reasons over a whole pass's successful requests."""
+    ok = [r for r in results if r is not None and r.success and not r.excluded_from_summary and r.e2el]
+    return stalled_share_reasons(sum(r.client_stall_s or 0.0 for r in ok), sum(r.e2el for r in ok))
+
+
+# The steady window's rates, withheld together when the client set the pace.
+STEADY_RATES = (
+    "request_throughput",
+    "sessions_per_hour",
+    "output_token_throughput",
+    "input_token_throughput",
+    "total_token_throughput",
+)
+
+
+def withhold_on_client_stalls(steady: dict, results, stall_s) -> None:
+    """Withhold a valid window's rates when client stalls covered over RATE_BIAS_LIMIT of the time its requests spent
+    inside it: every request its rates count, one sent before it opened or still streaming when it closed included,
+    each cut to the window, so a stall in the ramp or the drain leaves them alone. stall_s is ClientHealth.stall_s,
+    the stalled seconds of a span of perf_counter time."""
+    start, end = steady["start_s"], steady["end_s"]
+    busy_s = stalled_s = 0.0
+    for r in results:
+        if r is None or not r.success or r.excluded_from_summary or r.sent_at_s is None or r.sent_perf_s is None:
+            continue
+        # The span client_stall_s covers, send to last chunk, on the run clock, cut to the window.
+        a, b = max(r.sent_at_s, start), min(r.sent_at_s + (r.e2el or 0.0), end)
+        if b > a:
+            busy_s += b - a
+            stalled_s += stall_s(r.sent_perf_s + a - r.sent_at_s, r.sent_perf_s + b - r.sent_at_s)
+    if why := stalled_share_reasons(stalled_s, busy_s):
+        for key in STEADY_RATES:
+            steady[key] = None
+        steady["timeline"]["output_tok_s"] = None
+        steady.setdefault("withheld", {})["throughput"] = why[0]
+
+
+def window_stall_reasons(steady: dict, results) -> list[str]:
+    """client_stall_reasons over the requests a valid window's percentiles take, so a stall in the ramp or the drain
+    leaves them alone; the window's loop lag is withhold_on_client_lag's."""
+    _, inside = window_requests(results, steady["start_s"], steady["end_s"])
+    return client_stall_reasons([(None, r) for r in inside], None)
 
 
 def client_lag_notes(client) -> list[str]:
@@ -497,6 +708,8 @@ class Measurement:
     stagger_s: float | None = None
     # session_id -> the agent that played it, for the window's opening.
     agent_of: dict | None = None
+    # ClientHealth.stall_s, for the client stalls inside the steady window.
+    stall_s: Callable[[float, float], float] | None = None
 
 
 async def measure(trace, driver, mode, emit, workload, request_id, plan=None) -> Measurement:
@@ -510,22 +723,30 @@ async def measure(trace, driver, mode, emit, workload, request_id, plan=None) ->
             trace, mode, workload, lambda r, **kw: driver.send(r, **kw, **sampling(mode, r)), request_id, emit, plan
         )
         sessions.announce()
-    async with driver.session(mode.concurrency, mode.load == "open"):
+    limit_s = mode.stall_abort_s
+    # Twice the stall limit: a server quiet on every request is the watchdog's to end, as a stall; this read timeout
+    # ends a request the server dropped while others still stream.
+    # Once generation ends, allow half a stall interval for HTTP EOF, leaving the other half for reporting the row.
+    async with driver.session(
+        mode.concurrency, mode.load == "open", read_timeout_s=2 * limit_s, drain_timeout_s=limit_s / 2
+    ):
         if mode.warmup > 0:
-            await warmup(trace, driver, mode, mode.warmup, multi)
+            await unless_server_stalls(warmup(trace, driver, mode, mode.warmup, multi), driver, limit_s)
         # After warmup, so the run starts cold whatever warmup left behind.
         if mode.reset_prefix_cache:
             print(f"Prefix cache: {await driver.reset()}")
         before = server_counters(driver)
         health = ClientHealth()
-        health.start()
         try:
+            health.start()
             if sessions is not None:
                 sessions.stall = health.stall_s
-                results, by_turn, pairs, start = await sessions.run(executed)
+                results, by_turn, pairs, start = await unless_server_stalls(sessions.run(executed), driver, limit_s)
             else:
-                pairs, start = await replay(
-                    trace, driver, mode, emit, offsets, request_id, executed, plan, health.stall_s
+                pairs, start = await unless_server_stalls(
+                    replay(trace, driver, mode, emit, offsets, request_id, executed, plan, health.stall_s),
+                    driver,
+                    limit_s,
                 )
                 results, by_turn = [r for _, r in pairs], None
             duration = time.perf_counter() - start
@@ -548,41 +769,49 @@ async def measure(trace, driver, mode, emit, workload, request_id, plan=None) ->
         executed,
         stagger_s=sessions.stagger_s if not sessions.open_loop else None,
         agent_of=sessions.agent_of or None,
+        stall_s=health.stall_s,
     )
 
 
-def withhold_on_client_lag(steady: dict, loop_lag: list) -> None:
+def withhold_on_client_lag(steady: dict, loop_lag: list) -> list[str]:
     """Withhold a valid window's TTFT when the client's loop read first chunks late: p99 lag over LOOP_LAG_LIMIT_MS,
-    or mean lag over LATENCY_BIAS_LIMIT of TTFT p50."""
+    or mean lag over LATENCY_BIAS_LIMIT of TTFT p50. Returns the mean-lag reason only: that bias bound judges the
+    window, as it does a whole pass, while the p99 limit was set for TTFT alone."""
     inside = [(t, lag) for t, lag in loop_lag if steady["start_s"] <= t <= steady["end_s"]]
     lag = steady["client_loop_lag_ms"] = loop_lag_ms(inside)
     steady["client_loop_lag_samples"] = len(inside)
     if not lag:
-        return
+        return []
     ttft = steady.get("ttft_ms") or {}
     p50 = ttft.get(50, ttft.get("50"))
+    late, biased = [], []
     if lag["99"] > LOOP_LAG_LIMIT_MS:
-        why = f"client event loop late by {lag['99']:.1f} ms at p99 in the window, over {LOOP_LAG_LIMIT_MS:g} ms"
-    elif p50 and lag.get("mean") is not None and lag["mean"] > LATENCY_BIAS_LIMIT * p50:
-        why = (
+        late.append(f"client event loop late by {lag['99']:.1f} ms at p99 in the window, over {LOOP_LAG_LIMIT_MS:g} ms")
+    if p50 and lag.get("mean") is not None and lag["mean"] > LATENCY_BIAS_LIMIT * p50:
+        biased.append(
             f"client event loop late by {lag['mean']:.2f} ms on average in the window, over "
             f"{LATENCY_BIAS_LIMIT:.0%} of TTFT p50 {p50:.1f} ms"
         )
-    else:
-        return
-    steady["ttft_ms"] = None
-    steady["withheld"] = {"ttft_ms": why}
+    if late or biased:
+        steady["ttft_ms"] = None
+        steady.setdefault("withheld", {})["ttft_ms"] = "; ".join(late + biased)
+    return biased
 
 
 def steady_line(s: dict) -> str:
     if not s["valid"]:
         return f"Steady window: none ({s['reason']}); whole-run numbers include ramp and drain"
     tl = s["timeline"]["output_tok_s"]
+    rates = (
+        f"{s['output_token_throughput']:.1f} out tok/s (per-bin min {tl['min']:.1f}, max {tl['max']:.1f}), "
+        f"{s['sessions_per_hour']:.1f} sessions/h, "
+        if tl
+        else ""
+    )
     withheld = "".join(f"; {k} withheld: {why}" for k, why in s.get("withheld", {}).items())
     return (
         f"Steady window: {s['start_s']:.1f} s to {s['end_s']:.1f} s of the run, all {s['agents']} agents busy: "
-        f"{s['output_token_throughput']:.1f} out tok/s (per-bin min {tl['min']:.1f}, max {tl['max']:.1f}), "
-        f"{s['sessions_per_hour']:.1f} sessions/h, {s['requests_inside']} requests fully inside{withheld}"
+        f"{rates}{s['requests_inside']} requests fully inside{withheld}"
     )
 
 
@@ -611,7 +840,8 @@ def serve_records(pairs, open_loop):
                 "index": r.request_index,
                 "out_tokens": n,
                 "arrival_s": arrival,
-                "tpot_ms": (r.e2el - r.ttft) * 1e3 / (n - 1) if r.ttft and n > 1 else None,
+                "tpot_ms": tpot_ms(r),
+                "ttft_rule": r.ttft_rule,
             }
         )
     return out
@@ -630,10 +860,13 @@ def spec_decode_section(pairs):
 
 
 def server_spec_decode_section(before, after):
-    """As vllm bench serve defines them; None without both scrapes or a draft in the window."""
+    """As vllm bench serve defines them; None without both scrapes or a draft in the window. Counters that show only
+    verify steps (SGLang) withhold the section when spec decoding ran in the window."""
     if before is None or after is None:
         return None
     d = {key: int(after[key] - before[key]) for key in after}
+    if "drafts" not in d:
+        return {"spec": "withheld", "why": SPEC_NOT_TOTALLED} if d.get("verify_calls", 0) > 0 else None
     if d["drafts"] <= 0 or d["draft_tokens"] <= 0:
         return None
     return {
@@ -651,17 +884,22 @@ def failed_count(pairs) -> int:
     return sum(1 for _, r in pairs if not r.success and not r.excluded_from_summary)
 
 
-def summary_sections(pairs, duration, mode, server_spec_decode=None, sessions=False, withheld=False):
-    """Build run.json's summary sections; a run with failed requests gets no latency percentiles."""
+def summary_sections(
+    pairs, duration, mode, server_spec_decode=None, sessions=False, withheld=False, rates_withheld=False
+):
+    """Build run.json's summary sections; a run with failed requests gets no latency percentiles, and one whose client
+    set the pace (client_limited_reasons) no rates."""
     out = {"spec_decode": server_spec_decode or spec_decode_section(pairs)}
     records = serve_records(pairs, mode.load == "open")
     if not records:
         return out
     # In a session run C caps agents, not requests in flight, and request indexes are not dispatch order.
     closed = mode.concurrency if mode.load == "closed" and not sessions else 0
-    s = out["serve"] = summarize_serve(records, duration, "nearest", closed)
+    s = out["serve"] = summarize_serve(records, duration, closed)
     if withheld:
         s.update(ttft_ms=None, tpot_ms=None, **({"steady_ttft_ms": None} if "steady_ttft_ms" in s else {}))
+    if rates_withheld:
+        s.update(req_s=None, tok_s=None)
     if mode.sla_ttft_ms or mode.sla_tpot_ms:
         failed = failed_count(pairs)
         # Latency withheld for a client stall alone: no p99 to read, and no PASS without one.
@@ -685,7 +923,7 @@ def summary_sections(pairs, duration, mode, server_spec_decode=None, sessions=Fa
             "peak_ttft_p99": peak,
             "recovery_s": recovery,
             "target_ms": mode.sla_ttft_ms,
-            "percentile_method": "nearest",
+            "percentile_method": PERCENTILE_METHOD,
         }
     return out
 
@@ -716,6 +954,7 @@ def sweep(trace, driver, mode, writer, workload, request_id, plan):
     probes: list = []
     fail_bound: list = []
     speed = next(gen)
+    multi = isinstance(trace, SessionTrace)
     while True:
         probe_mode = mode if not probes else dataclasses.replace(mode, warmup=0)
         out = asyncio.run(
@@ -730,16 +969,24 @@ def sweep(trace, driver, mode, writer, workload, request_id, plan):
             )
         )
         section = {"max_req_s": None, "speed": None, "fail_bound": fail_bound, "probes": probes}
-        if not identity(plan, out.executed, plan.planned_keys(out.executed))["match"]:
+        writer.fill_rows("planned_digest", planned_digests(plan, out.pairs, multi), probe=len(probes))
+        planned, not_sent = planned_keys(plan, out, multi)
+        if not identity(plan, out.executed, planned, not_sent)["match"]:
             return out, {**section, "iterations": len(probes) + 1}
-        s = summarize_serve(serve_records(out.pairs, True), out.duration, "nearest")
+        records = serve_records(out.pairs, True)
+        s = summarize_serve(records, out.duration) if records else None
+        req_s = s["req_s"] if s else 0.0
         failed = failed_count(out.pairs)
         stalled = not failed and client_stall_reasons(out.pairs, out.client)
-        bound = ["client_stall"] if stalled else sla_verdict(s, mode.sla_ttft_ms, mode.sla_tpot_ms, failed)
-        probe = {"speed": speed, "verdict": "FAIL" if bound else "PASS", "bound": bound, "req_s": s["req_s"]}
+        if s is None:
+            bound = ["failed_requests"] if failed else ["no_completed_requests"]
+        else:
+            bound = ["client_stall"] if stalled else sla_verdict(s, mode.sla_ttft_ms, mode.sla_tpot_ms, failed)
+        probe = {"speed": speed, "verdict": "FAIL" if bound else "PASS", "bound": bound, "req_s": req_s}
+        probe["ttft_activity"] = ttft_activity(out.results, mode.ttft_idle_s, bool(failed or stalled))
         print(goodput_probe_line(probe), flush=True)
         probes.append(probe)
-        if not bound and (best is None or s["req_s"] > best["req_s"]):
+        if not bound and (best is None or req_s > best["req_s"]):
             best, best_out = probe, out
         if bound:
             fail_bound = bound
@@ -767,17 +1014,12 @@ def planned_digests(plan, pairs, multi) -> dict:
     return out
 
 
-def stop(writer, summary, status, reason, code):
-    writer.finish(summary, status=status, reason=reason)
-    sys.exit(code)
-
-
 def enforce(gate, writer, summary):
     verdict, message = gate
     if message:
         print(message)
     if verdict == "abort":
-        stop(writer, summary.to_dict(), "aborted", message, 1)
+        writer.stop(summary.to_dict(), "aborted", message, 1)
 
 
 def turns_not_sent(planned, executed, pairs) -> list:
@@ -832,11 +1074,22 @@ def identity(plan, executed, planned, not_sent=()) -> dict:
     return out
 
 
+def planned_keys(plan, measured, multi):
+    planned = plan.planned_keys(measured.executed)
+    not_sent = turns_not_sent(planned, measured.executed, measured.pairs) if multi else []
+    return planned, not_sent
+
+
 def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     if mode.grid:
         record, steps, rows = run_grid(trace, driver, writer.cfg, writer)
+        if "score_plan" in record:
+            # The dtype the scoring model loaded in; compare's BAND holds floors to it.
+            dtype = getattr(driver, "score_dtype", None)
+            record["score_dtype"] = None if dtype is None else str(dtype).removeprefix("torch.")
         summary = Summary(None, rows, sections={"grid": record})
         writer.finish(summary.to_dict(), steps=steps)
+        writer.check_rows()
         return summary
     name = trace_name(trace)
 
@@ -853,7 +1106,8 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     # Frozen before anything is sent: the check below compares each request as sent with this, not with the
     # Request objects the run itself sends.
     recycled = multi and mode.duration_s > 0
-    plan = freeze(trace, recycled, seed=workload.seed, salt=workload.salt, run=secrets.token_hex(6) if recycled else "")
+    run = (secrets.token_hex(6) if workload.salt_run is None else workload.salt_run) if recycled else ""
+    plan = freeze(trace, recycled, seed=workload.seed, salt=workload.salt, run=run)
     goodput = None
     rss_before = rss_mib()
     # Frozen so gc passes skip the corpus and plan; ClientHealth freezes what the run keeps as it goes; thawed after.
@@ -867,10 +1121,10 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     except PrefixCacheResetError as e:
         # Going on would measure the warm cache the reset exists to prevent.
         print(f"ABORT: prefix cache reset failed: {e}")
-        stop(writer, None, "aborted", f"prefix cache reset failed: {e}", 1)
+        writer.stop(None, "aborted", f"prefix cache reset failed: {e}", 1)
     except RunAborted as e:
         print(e)
-        stop(writer, None, "aborted", str(e), 1)
+        writer.stop(None, e.status, str(e), 1)
     finally:
         gc.unfreeze()
     if measured.client is not None:
@@ -884,9 +1138,9 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
         planned_turns = {s[0].session_id: len(s) for s in trace.sessions()}
     else:
         planned_turns = None
-    planned = plan.planned_keys(measured.executed)
-    not_sent = turns_not_sent(planned, measured.executed, pairs) if multi else []
-    writer.fill_rows("planned_digest", planned_digests(plan, pairs, multi))
+    planned, not_sent = planned_keys(plan, measured, multi)
+    if goodput is None:
+        writer.fill_rows("planned_digest", planned_digests(plan, pairs, multi))
 
     core = aggregate(
         results=[r for r in results if r is not None],
@@ -907,22 +1161,26 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
     failed = core.failed_requests
     failures = [f"{failed} requests failed or went unsent; the rest leave out the slowest"] if failed else []
     stalls = client_stall_reasons(pairs, client)
+    slow = client_limited_reasons(r for _, r in pairs)
     summary.sections["validity"] = {
         "latency_valid": not (failures or stalls),
-        "throughput_valid": not failures,
-        "reasons": failures + stalls,
+        "throughput_valid": not (failures or slow),
+        "reasons": failures + stalls + slow,
         "notes": client_lag_notes(client),
     }
     withheld = "; ".join(failures + stalls) or None
+    summary.sections["ttft_activity"] = ttft_activity(results, mode.ttft_idle_s, withheld is not None)
     if by_turn is not None:
         summary.turns = aggregate_per_turn(by_turn)
     if withheld:
         withhold_latency(core, *summary.turns)
         summary.sections["withheld"] = {"latency_percentiles": withheld}
+    if slow:
+        withhold_throughput(core)
     if by_turn is not None:
-        print_multi_turn_summary(summary.turns, core)
+        print_multi_turn_summary(summary.turns, core, withheld)
     else:
-        print_summary(core)
+        print_summary(core, withheld)
         enforce(transient_gate(len(trace.requests()), mode.concurrency), writer, summary)
     enforce(success_rate_gate(core, mode.min_success_rate, len(not_sent)), writer, summary)
     enforce(usage_gate(core, mode.allow_missing_usage), writer, summary)
@@ -944,31 +1202,34 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
             if stratum_of
             else None,
         }
-    # What was replayed, for a reader of run.json alone: the file and its digest, and the sessions in order.
-    manifest = getattr(trace, "manifest", None)
+    # What was replayed, for a reader of run.json alone: the file and its digest, the sessions in order, and whether a
+    # comparison may rank it (config.trace holds a named trace's sidecar).
+    why = getattr(trace, "not_comparable", None)
     summary.sections["trace"] = {
         **trace.source_meta(),
         "sample": list(getattr(trace, "sample", [])),
-        "manifest": manifest,
+        "comparable": why is None,
+        "not_comparable": why,
     }
-    if manifest and manifest.get("comparable") is False:
-        what = "is not listed in" if manifest.get("listed") is False else "is not the file listed in"
-        listing = manifest.get("manifest", "data/MANIFEST.json")
-        print(f"WARNING: {manifest['file']} {what} {listing}; this run is not comparable")
+    if why:
+        print(f"WARNING: {why}; this run is not comparable")
     summary.sections.update(
         {"goodput": goodput}
         if goodput
         else summary_sections(
-            pairs, core.measured_window_s or duration, mode, server_spec_decode, multi, withheld is not None
+            pairs, core.measured_window_s or duration, mode, server_spec_decode, multi, withheld is not None, bool(slow)
         )
     )
-    print_summary_tag_lines(summary.sections, whole_run=session_times is not None and mode.load == "closed")
+    # A closed session run publishes its steady window, so the client is judged inside it.
+    window_run = session_times is not None and mode.load == "closed"
+    no_window: list[str] = []
+    print_summary_tag_lines(summary.sections, whole_run=window_run)
     if client is not None:
         summary.sections["client"] = client
         if measured.stagger_s is not None:
             client["first_start_stagger_s"] = measured.stagger_s
         print(client_line(client), flush=True)
-    if session_times is not None and mode.load == "closed":
+    if window_run:
         steady = summary.sections["steady"] = steady_section(
             results,
             session_times,
@@ -987,27 +1248,55 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
                 "agents": steady["agents"],
                 "reason": failures[0],
             }
+        lag_bias = []
         if steady["valid"] and measured.loop_lag is not None:
-            withhold_on_client_lag(steady, measured.loop_lag)
+            lag_bias = withhold_on_client_lag(steady, measured.loop_lag)
+        if steady["valid"] and measured.stall_s is not None:
+            withhold_on_client_stalls(steady, results, measured.stall_s)
+        if steady["valid"] and (window_stalls := window_stall_reasons(steady, results)):
+            for key in ("ttft_ms", "tpot_ms", "chunk_gap_ms", "interactivity_p90_tok_s"):
+                steady[key] = None
+            steady.setdefault("withheld", {})["latency"] = "; ".join(window_stalls)
         if withheld:
-            for key in ("ttft_ms", "tpot_ms", "chunk_gap_ms", "interactivity_p90_tok_s", "first_turn_ttft_ms", "ramp"):
+            # The cold start ran before the window opened, so the whole pass's verdict is its own.
+            for key in ("first_turn_ttft_ms", "ramp"):
                 if key in steady:
                     steady[key] = None
-            steady.setdefault("withheld", {})["latency"] = withheld
+        # The window's verdict decides the run and its validity; the whole pass's stays as a note. A run with no
+        # window has nothing to publish, so it is never ok.
+        judged = steady.get("withheld", {})
+        notes = summary.sections["validity"]["notes"] + [f"whole run: {why}" for why in stalls + slow]
+        stalls = lag_bias + [why for what, why in judged.items() if what == "latency"]
+        slow = [why for what, why in judged.items() if what == "throughput"]
+        if not steady["valid"] and steady["reason"] not in failures:
+            no_window = [f"no steady window: {steady['reason']}"]
+        summary.sections["validity"] = {
+            "latency_valid": steady["valid"] and not stalls,
+            "throughput_valid": steady["valid"] and not slow,
+            "reasons": failures + no_window + stalls + slow,
+            "notes": notes,
+        }
         print(steady_line(steady), flush=True)
         if cold := cold_start_line(steady):
             print(cold, flush=True)
     if not ident["match"]:
-        stop(writer, summary.to_dict(), "failed", "workload identity", IDENTITY_EXIT)
+        writer.stop(summary.to_dict(), "failed", "workload identity", IDENTITY_EXIT)
     if goodput and goodput["max_req_s"] is None:
-        stop(writer, summary.to_dict(), "aborted", "no passing speed within budget", 1)
+        writer.stop(summary.to_dict(), "aborted", "no passing speed within budget", 1)
     if core.failed_requests:
         summary.status = "partial"
         kinds = ", ".join(f"{k}={v}" for k, v in sorted(core.error_kinds.items()))
         summary.reason = f"{core.failed_requests} failed ({kinds})"
-    elif stalls:
-        summary.status, summary.reason = "partial", f"latency withheld: {'; '.join(stalls)}"
+    elif no_window or stalls or slow:
+        where = " in the steady window" if window_run else ""
+        parts = no_window + [
+            f"{what} withheld{where}: {'; '.join(why)}"
+            for what, why in (("latency", stalls), ("throughput", slow))
+            if why
+        ]
+        summary.status, summary.reason = "partial", "; ".join(parts)
     writer.finish(summary.to_dict(), status=summary.status, reason=summary.reason)
+    writer.check_rows()
     return summary
 
 
@@ -1015,10 +1304,12 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
 WEIGHT_FILES = ("config.json", "model.safetensors.index.json")
 
 
-def weights_revision(model, revision=None, cache_dir=None) -> tuple[str | None, str | None]:
+def weights_revision(model, revision=None, hf_home=None) -> tuple[str | None, str | None]:
     """The weights a server loading model resolves to now, and why when that cannot be told. A local dir is a sha256
-    over WEIGHT_FILES; a Hugging Face id is the snapshot cached under cache_dir (hardware.hf_home) for revision
-    (extra.vllm.revision), refs/main without one, which another tool's download can move."""
+    over WEIGHT_FILES and the path and size of each weight file, at its top level or named by its shard index, not
+    the weights' bytes, so two checkpoints of one shape and layout read alike; a Hugging Face id is the snapshot
+    cached under hardware.hf_home/hub for revision (engine.revision), refs/main without one, which another tool's
+    download can move."""
     if os.path.isdir(model):
         files = [f for f in WEIGHT_FILES if os.path.isfile(os.path.join(model, f))]
         if not files:
@@ -1026,24 +1317,46 @@ def weights_revision(model, revision=None, cache_dir=None) -> tuple[str | None, 
         h = hashlib.sha256()
         for f in files:
             h.update(f.encode() + b"\0" + Path(model, f).read_bytes())
+        root = Path(model)
+        weights = {p.name for p in root.iterdir() if p.suffix in WEIGHT_SUFFIXES and p.is_file()}
+        try:
+            index = json.loads((root / WEIGHT_FILES[1]).read_text())
+        except (OSError, ValueError):
+            index = None
+        shards = index.get("weight_map") if isinstance(index, dict) else None
+        if isinstance(shards, dict):
+            weights |= {os.path.normpath(p) for p in shards.values() if isinstance(p, str)}
+        if weights:
+            # One JSON list of [path, size] pairs (size null for a shard the index names but the dir lacks), so no
+            # name can run into a size or the next name.
+            sizes = [[p, (root / p).stat().st_size if (root / p).is_file() else None] for p in sorted(weights)]
+            h.update(json.dumps(sizes).encode())
         return f"sha256:{h.hexdigest()[:16]}", None
+    cache_dir = hub_cache_dir(hf_home)
     try:
+        config = try_to_load_from_cache(model, "config.json", revision=revision, cache_dir=cache_dir)
+        if isinstance(config, str):
+            return Path(config).parent.name, None
         return os.path.basename(
             snapshot_download(model, revision=revision, cache_dir=cache_dir, local_files_only=True)
         ), None
     except HFValidationError:
         return None, f"{model} is neither a directory nor a Hugging Face id"
-    except LocalEntryNotFoundError:
+    except LocalEntryNotFoundError as exc:
+        # Newer clients report the known snapshot even when some files still need downloading.
+        if snapshot := getattr(exc, "snapshot_path", None):
+            return Path(snapshot).name, None
         at = f"@{revision}" if revision else ""
         return None, f"{model}{at} is not in the Hugging Face cache {cache_dir or '(the default)'}"
 
 
-def model_dir(model):
-    """Never downloads."""
+def model_dir(model, revision=None, hf_home=None):
+    """The checkpoint dir a server loading model reads: a local dir, or a Hugging Face id's snapshot for revision
+    (engine.revision, refs/main without one) in hardware.hf_home's hub cache. Never downloads."""
     if os.path.isdir(model):
         return model
     try:
-        return snapshot_download(model, local_files_only=True)
+        return snapshot_download(model, revision=revision, cache_dir=hub_cache_dir(hf_home), local_files_only=True)
     except (HFValidationError, LocalEntryNotFoundError):
         raise ConfigError(
             f"engine.model={model!r} is no local dir and not in the Hugging Face cache; "
@@ -1052,16 +1365,57 @@ def model_dir(model):
         ) from None
 
 
-def resolve_kv_bytes_per_token(engine):
-    """Hybrid and MLA stacks must set kv_bytes_per_token."""
+# Bytes per element of each KV cache dtype the dense KV formula sizes exactly (allocated_kv_dtype). The formula takes any
+# other as 16-bit, more than an fp4 or scaled 8-bit cache holds.
+KV_ELEMENT_BYTES = {"auto": 2, "float16": 2, "bfloat16": 2, "bf16": 2, "fp8": 1, "fp8_e4m3": 1, "fp8_e5m2": 1}
+
+
+def allocated_kv_dtype(engine, hf_home=None) -> str:
+    """The KV cache dtype the server allocates: engine.kv_cache_dtype, or under auto what vLLM 0.34 takes from a
+    modelopt checkpoint (utils/torch_utils.py:463-536), fp8 or nvfp4, else the model's engine.dtype. A checkpoint that
+    is not on this host is taken to name none, as engine.kv_bytes_per_token then sizes its KV."""
+    if engine.kv_cache_dtype != "auto":
+        return engine.kv_cache_dtype
+    try:
+        root = Path(model_dir(engine.model, engine.revision, hf_home))
+        # config.json's quantization_config, else hf_quant_config.json, as vLLM reads them
+        # (transformers_utils/config.py:996-1008).
+        quant = json.loads((root / "config.json").read_text()).get("quantization_config")
+        if quant is None and (root / "hf_quant_config.json").is_file():
+            quant = json.loads((root / "hf_quant_config.json").read_text())
+    except (OSError, ValueError):
+        quant = {}
+    if not isinstance(quant, dict):
+        quant = {}
+    if not str(quant.get("quant_method", "")).startswith("modelopt"):
+        return engine.dtype
+    nested = quant.get("quantization")
+    inner = nested if isinstance(nested, dict) else quant
+    named = (
+        inner.get("kv_cache_scheme")
+        or quant.get("kv_cache_scheme")
+        or inner.get("kv_cache_quant_algo")
+        or quant.get("kv_cache_quant_algo")
+    )
+    if isinstance(named, dict):
+        bits = named.get("num_bits") if named.get("type") == "float" else None
+        if bits == 8 and named.get("dynamic") is False:
+            return "fp8"
+        return "nvfp4" if bits == 4 else engine.dtype
+    return str(named).lower() if str(named).lower() in ("fp8", "nvfp4") else engine.dtype
+
+
+def resolve_kv_bytes_per_token(engine, hf_home=None):
+    """Hybrid and MLA stacks must set kv_bytes_per_token; a dense one is sized at the KV dtype the server allocates."""
     if engine.kv_bytes_per_token:
         return int(engine.kv_bytes_per_token)
-    with open(os.path.join(model_dir(engine.model), "config.json")) as f:
+    with open(os.path.join(model_dir(engine.model, engine.revision, hf_home), "config.json")) as f:
         cfg = json.load(f)
     cfg = cfg.get("text_config", cfg)
     hd = cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
     hd += cfg.get("qk_rope_head_dim") or 0
-    return 2 * cfg["num_hidden_layers"] * cfg["num_key_value_heads"] * hd * 2
+    element = KV_ELEMENT_BYTES.get(allocated_kv_dtype(engine, hf_home), 2)
+    return 2 * cfg["num_hidden_layers"] * cfg["num_key_value_heads"] * hd * element
 
 
 def graph_mode(engine):
@@ -1093,10 +1447,18 @@ def meta(cfg, gpu, version, eval_pos, steps):
     return out
 
 
+def kv_room_gib(engine, gpu_bytes, gpus, reserve_gib=RESERVE_GIB):
+    """The GiB gpu_util of gpus GPUs (all of their memory when unset) leaves for KV beside the weights and reserve_gib
+    per GPU."""
+    return gpus * (gpu_bytes / GIB * (engine.gpu_util or 1.0)) - engine.weights_gib - gpus * reserve_gib
+
+
 def capacity(engine, gpu_bytes, kv_bytes_per_token):
-    gpu_gib = gpu_bytes / GIB
-    free_gib = engine.tp * (gpu_gib * engine.gpu_util) - engine.weights_gib - engine.tp * RESERVE_GIB
-    return free_gib, int(free_gib * GIB / kv_bytes_per_token) if free_gib > 0 else 0
+    """The KV memory left over gpu_util of the engine.tp GPUs, in GiB, and the tokens it holds, at most the pool
+    engine.kv_cache_tokens sets."""
+    free_gib = kv_room_gib(engine, gpu_bytes, engine.tp)
+    tokens = int(free_gib * GIB / kv_bytes_per_token) if free_gib > 0 else 0
+    return free_gib, tokens if engine.kv_cache_tokens is None else min(tokens, engine.kv_cache_tokens)
 
 
 def measure_cell(driver, writer, mode, steps, prompts, cell):
@@ -1117,8 +1479,6 @@ def measure_cell(driver, writer, mode, steps, prompts, cell):
             token_ids=lambda r: r.generated_token_ids[:TEXT_TOKENS],
             text=lambda r: r.generated_text,
         )
-    if mode.return_outputs == "logits":
-        score(driver, writer, prompts, cell)
     batch(max(steps), "warm")
     out = []
     for attempt in range(mode.fit_attempts):
@@ -1132,13 +1492,18 @@ def measure_cell(driver, writer, mode, steps, prompts, cell):
     return out
 
 
-def score(driver, writer, prompts, cell):
+def score(driver, writer, prompts, cell, record):
+    """The cell's prompt digests go into record's score_plan before the driver sees the requests; each row carries the
+    digest of what was scored, so compare catches a prompt the driver repeated or swapped."""
     requests = [Request(ids, len(ids)) for ids in prompts]
-    for r in driver.run(
+    record.setdefault("score_plan", {})[f"{cell['ctx']}x{cell['bs']}"] = [sent_digest(r) for r in requests]
+    results = driver.run(
         requests, cell={**cell, "step_point": None, "phase": "logits", "attempt": None}, return_outputs="logits"
-    ):
-        r.excluded_from_summary = True
-        writer.append(r)
+    )
+    for request, result in zip(requests, results, strict=True):
+        result.excluded_from_summary = True
+        result.sent_digest = sent_digest(request)
+        writer.append(result)
 
 
 def score_grid(trace, driver, cfg, writer):
@@ -1151,7 +1516,7 @@ def score_grid(trace, driver, cfg, writer):
             record["events"].append(event)
             print(grid_event_line(record, event), flush=True)
         else:
-            score(driver, writer, trace.cell_prompts(ctx, bs)[0], {"ctx": ctx, "bs": bs, "tp": cfg.engine.tp})
+            score(driver, writer, trace.cell_prompts(ctx, bs)[0], {"ctx": ctx, "bs": bs, "tp": cfg.engine.tp}, record)
     return record, None, []
 
 
@@ -1174,7 +1539,7 @@ def run_bench(driver, cfg, writer):
             continue
         record["events"].append(event)
         print(grid_event_line(record, event), flush=True)
-    rows = list(driver.run(kept, step_points=grid.step_points))
+    rows = list(driver.run(kept, step_points=grid.step_points, tp=engine.tp))
     for row in rows:
         writer.append(row)
     return record, fit_run(rows, None, None, None), rows
@@ -1189,7 +1554,7 @@ def run_grid(trace, driver, cfg, writer):
     mode, engine = cfg.mode, cfg.engine
     eval_pos = mode.eval_decode_pos if mode.eval_decode_pos is not None else cfg.hardware.timing_steps // 2
     steps = trace.step_points
-    kv_label = engine.kv_cache_dtype if engine.kv_cache_dtype != "auto" else engine.dtype
+    kv_label = allocated_kv_dtype(engine, cfg.hardware.hf_home)
     gpu, gpu_bytes = driver.device()
     run = {"meta": meta(cfg, gpu, driver.version, eval_pos, steps), "kv": kv_label, "events": []}
     if trace.trace is not None:
@@ -1201,7 +1566,7 @@ def run_grid(trace, driver, cfg, writer):
         }
     shown = print_grid_tag_lines(run)
 
-    kv_bytes_per_token = resolve_kv_bytes_per_token(engine)
+    kv_bytes_per_token = resolve_kv_bytes_per_token(engine, cfg.hardware.hf_home)
     # amd-smi, neuron-ls and tpu report no memory size, so those grids skip the KV SKIP.
     free_gib, cap = capacity(engine, gpu_bytes, kv_bytes_per_token) if gpu_bytes else (None, 0)
     run["capacity"] = {
@@ -1228,13 +1593,16 @@ def run_grid(trace, driver, cfg, writer):
             # Checked at the first cell that needs it, so an all-SKIP run never asks.
             if trace.prompt_mode == "corpus" and not trace.corpus_path:
                 reason = "prompt_mode=corpus needs QBENCH_CORPUS pointing at a text file"
-                writer.finish(None, status="aborted", reason=reason)
-                sys.exit(reason)
+                print(reason)
+                writer.stop(None, "aborted", reason, 1)
             prompts, cycled = trace.cell_prompts(ctx, bs)
             if cycled:
                 run["events"].append({"event": "cycled", "ctx": ctx, "bs": bs})
                 shown = print_grid_tag_lines(run, shown)
-            cell_rows = measure_cell(driver, writer, mode, steps, prompts, {"ctx": ctx, "bs": bs, "tp": engine.tp})
+            cell = {"ctx": ctx, "bs": bs, "tp": engine.tp}
+            if mode.return_outputs == "logits":
+                score(driver, writer, prompts, cell, run)
+            cell_rows = measure_cell(driver, writer, mode, steps, prompts, cell)
             rows += cell_rows
             (step,) = fit_run(cell_rows, eval_pos, kv_bytes_per_token, engine.weights_gib)
             run["events"].append({"event": "result", "ctx": ctx, "bs": bs, "step": step})
@@ -1259,13 +1627,13 @@ class SessionDispatcher:
 
     def announce(self):
         if not self.open_loop and self.pacing.pacing == "interleaved":
-            print("WARNING: --turn-pacing interleaved is a turn-aligned herd (global barrier per turn).")
+            print("WARNING: workload.pacing=interleaved is a turn-aligned herd (global barrier per turn).")
             print("         TTFT/TPOT spikes at turn boundaries are schedule artifacts, not production traffic.")
             print("         Default is per-session. Inter-turn waits are ignored under interleaved.")
             if self.pacing.use_recorded_arrivals:
                 print(
-                    "WARNING: --use-recorded-arrivals is ignored under "
-                    "--turn-pacing interleaved (everyone starts turn 0 together)."
+                    "WARNING: workload.use_recorded_arrivals=true is ignored with workload.pacing=interleaved "
+                    "under closed load (every agent starts turn 0 together)."
                 )
 
     async def run(self, executed: dict):
@@ -1333,7 +1701,7 @@ class SessionDispatcher:
             scheduled_at_s=scheduled_at_s,
             dispatch_started_at_s=dispatched,
             semaphore_acquired_at_s=granted,
-            completed_at_s=elapsed(),
+            completed_at_s=completed_at(result, self.start),
             run_start=self.start,
         )
         note_client_stall(result, self.stall)
@@ -1353,6 +1721,7 @@ class SessionDispatcher:
         self.served.append((request, result))
         self.last_done[sid] = result.completed_at_s
         self.emit(request, result)
+        abort_on_client_error(result)
         return result
 
     def _record(self, request, result):
@@ -1410,7 +1779,7 @@ class SessionDispatcher:
                 break
             wait_s = self._wait_s(request)
             if wait_s > 0 and request.turn < last:
-                await asyncio.sleep(wait_s)
+                await sleep_until_elapsed(self.start, result.completed_at_s + wait_s)
         return result
 
     async def _open(self):
@@ -1437,7 +1806,7 @@ class SessionDispatcher:
             await sleep_until_elapsed(self.start, arrive_at_s)
             await self._turns(turns, lambda r: next(counter), arrive_at_s)
 
-        await asyncio.gather(*[session(s, t) for s, t in zip(self.sessions, arrivals)])
+        await gather_cancel_on_error(*[session(s, t) for s, t in zip(self.sessions, arrivals)])
         done = [r for v in self.by_turn.values() for r in v if r is not None]
         if done and not any(r.success for r in done):
             raise RunAborted(f"ABORT: all {len(done)} requests failed. First error: {first_error(done)}")
@@ -1476,7 +1845,7 @@ class SessionDispatcher:
                 self.agent_of[sid] = agent
                 self.free_agents.append(agent)
 
-        await asyncio.gather(*[session(s, k) for k, s in enumerate(self.sessions)])
+        await gather_cancel_on_error(*[session(s, k) for k, s in enumerate(self.sessions)])
         results = [r for v in self.by_turn.values() for r in v]
         if results and not any(r is not None and r.success for r in results):
             raise RunAborted(f"ABORT: All {len(results)} requests failed. First error: {first_error(results)}")
@@ -1484,15 +1853,15 @@ class SessionDispatcher:
     async def _recycled(self):
         """Recycled replay: agents draw salted plays until the deadline. A failed turn ends its play; a run in which
         DEAD_SERVER_STREAK requests (or one per agent, if more) failed in a row ends aborted, because a dead server
-        would otherwise have every agent drawing failed plays at full speed."""
-        if self.open_loop or self.pacing.pacing != "per-session":
-            raise ConfigError("mode.duration_s needs closed-loop, per-session pacing")
-        if self.trace.live_replies:
-            raise ConfigError("mode.duration_s needs recorded replies; this trace fills its replies from the engine")
+        would otherwise have every agent drawing failed plays at full speed. A run in which an agent has not
+        finished its first play by the deadline ends aborted there: its steady window opens only after the deadline,
+        so the drain would measure nothing. Its settings are refused before launch: the loader takes closed-loop,
+        per-session pacing only, and runner.profile_trace a trace with recorded replies."""
         n, agents, self.deadline_s = len(self.sessions), self.mode.concurrency, self.mode.duration_s
         print(
             f"  Recycled replay: {n} sessions in a cycle, {agents} agents for {self.deadline_s:g} s; a play started "
-            "before the deadline runs to its end, and every play carries its own salt"
+            "before the deadline runs to its end once every agent has finished a first play, and every play carries "
+            "its own salt"
         )
         self._print_waits()
         draws, indexes = itertools.count(), itertools.count()
@@ -1517,23 +1886,26 @@ class SessionDispatcher:
                         f"succeeds any more. Last error: {self.last_error}"
                     )
 
-        # The first abort cancels the other agents, whose requests would otherwise hang on to their timeouts.
-        tasks = [asyncio.create_task(agent(a)) for a in range(agents)]
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for task in done:
-            task.result()
+        async def first_plays_by_the_deadline():
+            await asyncio.sleep(max(0.0, self.deadline_s - elapsed()))
+            short = agents - len(first_plays(self.session_times, agents, self.agent_of))
+            if short:
+                raise RunAborted(
+                    f"ABORT: {short} of {agents} agents had not finished a first play at the {self.deadline_s:g} s "
+                    "deadline; the steady window would open after it, so the run stops there"
+                )
+
+        await gather_cancel_on_error(*(agent(a) for a in range(agents)), first_plays_by_the_deadline())
 
     async def _interleaved(self):
+        admitted: dict = {}
         for turn in range(self.max_turns):
             batch = [s[turn] for s in self.sessions if s[0].session_id not in self.dead and turn < len(s)]
             if not batch:
                 continue
             print(f"  Turn {turn + 1}/{self.max_turns}: dispatching {len(batch)} requests...")
             offset = sum(len(v) for v in self.by_turn.values())
-            completed = await asyncio.gather(*[self._dispatch(r, offset + i) for i, r in enumerate(batch)])
+            completed = await gather_cancel_on_error(*[self._dispatch(r, offset + i) for i, r in enumerate(batch)])
             if not any(r is not None and r.success for r in completed):
                 raise RunAborted(
                     f"ABORT: All {len(completed)} requests in turn {turn + 1} "
@@ -1541,3 +1913,7 @@ class SessionDispatcher:
                 )
             for request, result in zip(batch, completed):
                 self._record(request, result)
+                admitted.setdefault(request.session_id, result.semaphore_acquired_at_s)
+        # A session is admitted when its first turn takes a slot and finishes with the last turn it played.
+        for sid, at in admitted.items():
+            self.session_times[sid] = (at, at, self.last_done[sid])

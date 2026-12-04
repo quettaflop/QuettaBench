@@ -1,6 +1,5 @@
-# Keys are WorkloadProfile's fields; omitted keys take its defaults.
-# A session is cut at the first turn whose recorded prompt_tokens passes isl_tokens; agent files carry the counts the
-# serving engine reported for every turn, never an estimate.
+# Local file profiles reproduce the earlier sampling windows and are not comparable.
+# Set workload.trace and workload.trace_root to replay a catalogued recording by its verified digest.
 
 chat-singleturn:
   # Chat-sized caps, safe for 4K-context cells.

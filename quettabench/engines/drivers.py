@@ -6,10 +6,12 @@ import functools
 import http.client
 import json
 import os
+import queue
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from abc import ABC, abstractmethod
 from array import array
@@ -25,7 +27,8 @@ from quettabench.config import env_map
 from quettabench.config.schema import OTHER_ACCELERATORS, ConfigError
 from quettabench.engines import launcher
 from quettabench.engines.base import EngineAdapter, LaunchSpec, register
-from quettabench.metrics.summary import NO_COUNT, RequestResult, parse_prometheus, spec_decode_counts
+from quettabench.metrics.summary import NO_COUNT, RequestResult, spec_decode_counts
+from quettabench.profiling import engine_side
 from quettabench.workloads.base import Request
 from quettabench.workloads.grid import distinct_ids
 
@@ -48,6 +51,11 @@ def _headers(api_key, extra_headers, request_id):
     return headers
 
 
+# Neutral values of the sampling fields a model's generation_config may set, which both vLLM and SGLang apply as the
+# request defaults; temperature, seed and lengths are the run's own.
+PINNED_SAMPLING = {"top_p": 1.0, "repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}
+
+
 def _payload(
     model,
     prompt,
@@ -60,8 +68,10 @@ def _payload(
     tools=None,
     cache_salt=None,
     chunk_usage=False,
+    pin_sampling=False,
 ):
-    """Build the request body; with both options off it matches vllm bench serve's and AIPerf's."""
+    """The request body: model, prompt, max_tokens, temperature and a stream that ends with usage, plus each option
+    set (chunk_usage adds stream_options.continuous_usage_stats, pin_sampling PINNED_SAMPLING)."""
     payload = {
         "model": model,
         **prompt,
@@ -82,22 +92,79 @@ def _payload(
         payload["seed"] = seed
     if min_tokens > 0:
         payload["min_tokens"] = min_tokens
+    if pin_sampling:
+        payload.update(PINNED_SAMPLING)
     return payload
 
 
 def _read_usage(usage: dict) -> tuple[int, int, int | None, bool]:
     """Read token counts from a usage block; a block missing either count is unreported, not zero."""
-    reported = all(isinstance(usage.get(k), int) for k in ("prompt_tokens", "completion_tokens"))
+    reported = all(type(usage.get(k)) is int for k in ("prompt_tokens", "completion_tokens"))
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
     return usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0, cached, reported
 
 
-def _stream_failure(done, bad_line) -> tuple[str, str] | None:
-    """Fail a stream that ended without [DONE] or with a data line that did not parse."""
+def _observe_close(future):
+    # A pooled connection may fail after this response returned. Observe the shared future exactly once.
+    if not future.cancelled():
+        future.exception()
+
+
+async def drain_response(response, timeout_s):
+    """Consume the HTTP body. Losing the connection before HTTP EOF fails even if its body reader never wakes."""
+    content = response.content
+
+    async def consume():
+        async for _ in content.iter_any():
+            pass
+
+    connection = getattr(response, "connection", None)
+    if connection is None or content.is_eof():  # Already released or fully buffered; no transport to watch.
+        return await asyncio.wait_for(consume(), timeout_s)
+    closed = getattr(connection.protocol, "closed", None)
+    if closed is not None:
+        closed.remove_done_callback(_observe_close)
+        closed.add_done_callback(_observe_close)
+    reader = asyncio.create_task(consume())
+    loop = asyncio.get_running_loop()
+    deadline = None if timeout_s is None else loop.time() + timeout_s
+    try:
+        while not reader.done():
+            if connection.closed:
+                if content.is_eof():
+                    break
+                if (error := content.exception()) is not None:
+                    raise error
+                raise aiohttp.ClientPayloadError("connection closed before HTTP EOF")
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                raise asyncio.TimeoutError
+            if closed is None:
+                # Older aiohttp has no close notification. Recheck only while an unfinished tail is waiting.
+                remaining = 0.1 if remaining is None else min(0.1, remaining)
+            await asyncio.wait(
+                (reader, closed) if closed is not None else (reader,),
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        await reader
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+async def _finish_response(response, done, bad_line, read_timeout_s, drain) -> tuple[str, str] | None:
+    """Check the SSE end marker, then consume the HTTP body so the connection can be reused."""
     if bad_line is not None:
-        return f"an SSE data line did not parse: {bad_line[:80]!r}", "malformed_stream"
+        return f"a stream line did not parse as a chunk: {bad_line[:80]!r}", "malformed_stream"
     if not done:
         return "stream ended without [DONE]; the reply is incomplete", "incomplete_stream"
+    try:
+        await drain(response, read_timeout_s)
+    except asyncio.TimeoutError:
+        return "timed out waiting for HTTP EOF after SSE [DONE]", "timeout"
+    except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, ConnectionError) as exc:
+        return f"incomplete HTTP body after SSE [DONE]: {exc}", "connection_error"
     return None
 
 
@@ -109,7 +176,7 @@ def _chunk_fields(chars: array, tokens: array) -> dict:
 def _chunk_count(chunk: dict) -> int:
     """The server's token count on one chunk, for counting tokens by arrival; NO_COUNT when it sent none."""
     count = (chunk.get("usage") or {}).get("completion_tokens")
-    return count if isinstance(count, int) else NO_COUNT
+    return count if type(count) is int else NO_COUNT
 
 
 def _delta_chars(delta: dict) -> int:
@@ -120,14 +187,122 @@ def _delta_chars(delta: dict) -> int:
     return n
 
 
+def has_streamed_output(choice: dict) -> bool:
+    """vLLM v0.34.0's chat token rule (benchmarks/lib/endpoint_request_func.py:398-413): a delta with content,
+    reasoning, reasoning_content, tool_calls or function_call is output, and so is content "" without a role (a token
+    that decodes to no text); the opening role chunk and an empty finish delta are not."""
+    delta = choice.get("delta")
+    if not isinstance(delta, dict):
+        return False
+    if (
+        delta.get("content")
+        or delta.get("reasoning")
+        or delta.get("reasoning_content")
+        or delta.get("tool_calls")
+        or delta.get("function_call")
+    ):
+        return True
+    return delta.get("content") == "" and "role" not in delta
+
+
+# vLLM emits events above aiohttp's 512 KiB line limit for long prompts. Cap a single event so an
+# unterminated stream cannot accumulate an unbounded line while other requests remain healthy.
+MAX_SSE_LINE_BYTES = 64 * 1024 * 1024
+
+
+class OversizedSSELine(ValueError):
+    """One event exceeded the supported SSE line size."""
+
+
+async def sse_lines(content, deadline=None):
+    """Yield complete SSE lines. An optional deadline reads the current last valid event's read deadline."""
+    pending = bytearray()
+    async for chunk in content.iter_any():
+        if deadline is not None and time.perf_counter() > deadline():
+            raise asyncio.TimeoutError
+        start = 0
+        while start < len(chunk):
+            end = chunk.find(b"\n", start)
+            stop = len(chunk) if end < 0 else end + 1
+            if len(pending) + stop - start > MAX_SSE_LINE_BYTES:
+                raise OversizedSSELine(f"SSE line exceeds {MAX_SSE_LINE_BYTES} bytes")
+            if end < 0 or pending:
+                pending.extend(chunk[start:stop])
+                if end >= 0:
+                    yield bytes(pending)
+                    pending.clear()
+            else:
+                yield chunk[start:stop]
+            start = stop
+    if pending:
+        yield bytes(pending)
+
+
 # vLLM closes a connection idle for VLLM_HTTP_TIMEOUT_KEEP_ALIVE, 5 s by default; aiohttp keeps one 15 s. Reusing a
 # connection the server closed fails the request about 1 ms after it is sent ("Server disconnected").
 IDLE_CONNECTION_S = 4.0
 
 
+# A chunk's token count lands in an int64 series (array "q").
+INT64 = range(-(2**63), 2**63)
+
+
+def _field(obj: dict, key: str, kind: type):
+    """obj[key], or kind() when it is absent or null, as the stream loops read it unset; ValueError when it is
+    set to another type."""
+    value = obj.get(key)
+    if value is not None and type(value) is not kind:
+        raise ValueError(f"{key} is {type(value).__name__}, not {kind.__name__}")
+    return value or kind()
+
+
+def stream_chunk(data: str) -> dict:
+    """A data line's chunk, ValueError unless every field the stream loops read from it has the type they read it
+    as: the line is the server's, so it fails its request malformed_stream, and an error past this check is qbench's
+    own (client_error). It runs on every chunk, so the common fields are checked inline: measured at 0.4 to 0.6 us a
+    chunk beyond json.loads on a Xeon E3-1270 v6."""
+    chunk = json.loads(data)
+    if not isinstance(chunk, dict):
+        raise ValueError("not a JSON object")
+    if (usage := chunk.get("usage")) is not None:
+        if not isinstance(usage, dict):
+            raise ValueError("usage is not an object")
+        if _field(usage, "prompt_tokens", int) < 0:
+            raise ValueError("prompt_tokens is negative")
+        if (completion := _field(usage, "completion_tokens", int)) < 0 or completion not in INT64:
+            raise ValueError("completion_tokens is negative or does not fit an int64")
+        if _field(_field(usage, "prompt_tokens_details", dict), "cached_tokens", int) < 0:
+            raise ValueError("cached_tokens is negative")
+    choices = chunk.get("choices")
+    if choices is None or choices == []:
+        return chunk
+    if not isinstance(choices, list) or not isinstance(choices[0], dict):
+        raise ValueError("choices is not a list of objects")
+    choice = choices[0]
+    if (text := choice.get("text")) is not None and not isinstance(text, str):
+        raise ValueError("text is not a string")
+    if (delta := choice.get("delta")) is not None:
+        if not isinstance(delta, dict):
+            raise ValueError("delta is not an object")
+        for key in ("content", "reasoning", "reasoning_content"):
+            if (value := delta.get(key)) is not None and not isinstance(value, str):
+                raise ValueError(f"{key} is not a string")
+        if (calls := delta.get("tool_calls")) is not None:
+            if not isinstance(calls, list):
+                raise ValueError("tool_calls is not a list")
+            for call in calls:
+                if not isinstance(call, dict):
+                    raise ValueError("a tool call is not an object")
+                _field(_field(call, "function", dict), "arguments", str)
+    return chunk
+
+
 def failure_kind(e: BaseException) -> str:
-    """A dropped or broken connection is "connection_error", the server's or the network's doing; anything else the
-    client raised is "client_error"."""
+    """Classify framing, HTTP and connection failures separately from client bugs."""
+    if isinstance(e, OversizedSSELine):
+        return "malformed_stream"
+    if isinstance(e, aiohttp.ClientResponseError):
+        return "http_error"
     if isinstance(e, (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, ConnectionError)):
         return "connection_error"
     return "client_error"
@@ -150,9 +325,14 @@ async def _stream_chat(
     tools: list | None = None,
     cache_salt: str | None = None,
     chunk_usage: bool = False,
+    pin_sampling: bool = False,
+    heard: Callable[[float], None] | None = None,
+    read_timeout_s: float | None = None,
+    drain=drain_response,
 ) -> RequestResult:
-    """Every chunk with choices is a token event; each records its delta characters and, under chunk_usage, the
-    server's cumulative completion_tokens."""
+    """A chunk whose delta carries output (has_streamed_output) is a token event; each records its delta characters
+    and, under chunk_usage, the server's cumulative completion_tokens. heard gets the arrival time of every parsed
+    line, and a request with no parsed line for read_timeout_s fails as a timeout."""
     headers = _headers(api_key, extra_headers, request_id)
     payload = _payload(
         model,
@@ -166,6 +346,7 @@ async def _stream_chat(
         tools,
         cache_salt,
         chunk_usage,
+        pin_sampling,
     )
 
     start_time = time.perf_counter()
@@ -176,7 +357,8 @@ async def _stream_chat(
     output_tokens = 0
     usage_reported = False
     done = False
-    bad_line: str | None = None  # the first data line that did not parse
+    bad_line: str | None = None  # the first line the client could not read
+    last_data = start_time
     server_cached_tokens = None
     text_parts: list[str] = []
     chunk_chars = array("q")
@@ -185,7 +367,7 @@ async def _stream_chat(
     try:
         async with session.post(url, headers=headers, json=payload) as resp:
             if resp.status != 200:
-                body = await resp.text()
+                body = await resp.text(errors="replace")
                 return RequestResult(
                     sent_perf_s=start_time,
                     success=False,
@@ -194,23 +376,24 @@ async def _stream_chat(
                     error_kind="http_error",
                 )
 
-            async for raw_line in resp.content:
-                line = raw_line.decode("utf-8").strip()
+            deadline = (lambda: last_data + read_timeout_s) if read_timeout_s is not None else None
+            async for raw_line in sse_lines(resp.content, deadline):
+                # Only reading the server's line is caught: past it, an error is qbench's own.
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                    data = line[len("data:") :].strip() if line.startswith("data:") else None
+                    chunk = stream_chunk(data) if data not in (None, "[DONE]") else None
+                except ValueError:
+                    bad_line = raw_line[:320].decode("utf-8", "replace").strip()
+                    break
 
-                if not line.startswith("data:"):
+                if data is None:
                     continue
 
-                data_str = line[len("data:") :].strip()
-
-                if data_str == "[DONE]":
+                if chunk is None:
                     done = True
                     break
 
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    bad_line = data_str if bad_line is None else bad_line
-                    continue
                 if chunk.get("error"):
                     return RequestResult(
                         sent_perf_s=start_time,
@@ -225,18 +408,25 @@ async def _stream_chat(
                         error_kind="server_error",
                     )
 
-                now = time.perf_counter()
+                now = last_data = time.perf_counter()
+                if heard is not None:
+                    heard(now)
 
                 if chunk.get("usage"):
                     input_tokens, output_tokens, server_cached_tokens, usage_reported = _read_usage(chunk["usage"])
 
                 choices = chunk.get("choices", [])
                 if not choices:
+                    if chunk_usage and chunk_tokens and (count := _chunk_count(chunk)) != NO_COUNT:
+                        chunk_tokens[-1] = count
+                    continue
+                if not has_streamed_output(choices[0]):
+                    # A count on a chunk without output (the finish after a held tool call) belongs to the last token.
+                    if chunk_usage and chunk_tokens and (count := _chunk_count(chunk)) != NO_COUNT:
+                        chunk_tokens[-1] = count
                     continue
 
-                # vllm bench serve's rule: every chunk with choices is a token event, the finish chunk included,
-                # so decode the server buffered (a tool call its parser emits whole) is in the request's time.
-                delta = choices[0].get("delta") or {}
+                delta = choices[0]["delta"]
                 if capture_text and delta.get("content"):
                     text_parts.append(delta["content"])
                 chunk_chars.append(_delta_chars(delta))
@@ -249,10 +439,10 @@ async def _stream_chat(
                     itl.append(now - last_token_time)
                     last_token_time = now
 
-        # The request ends at its last chunk with choices; the usage chunk, [DONE] and the close come after.
-        stream_closed = time.perf_counter() - start_time
-        e2el = last_token_time - start_time if ttft is not None else stream_closed
-        failure = _stream_failure(done, bad_line)
+            stream_closed = time.perf_counter() - start_time
+            e2el = last_token_time - start_time if ttft is not None else stream_closed
+            failure = await _finish_response(resp, done, bad_line, read_timeout_s, drain)
+
         if failure:
             return RequestResult(
                 sent_perf_s=start_time,
@@ -330,6 +520,10 @@ async def _stream_completions(
     tools: list | None = None,
     cache_salt: str | None = None,
     chunk_usage: bool = False,
+    pin_sampling: bool = False,
+    heard: Callable[[float], None] | None = None,
+    read_timeout_s: float | None = None,
+    drain=drain_response,
 ) -> RequestResult:
     if tools:
         return RequestResult(
@@ -357,8 +551,8 @@ async def _stream_completions(
         None,
         cache_salt,
         chunk_usage,
+        pin_sampling,
     )
-
     start_time = time.perf_counter()
     ttft = None
     itl = array("d")
@@ -367,8 +561,8 @@ async def _stream_completions(
     output_tokens = 0
     usage_reported = False
     done = False
-    bad_line: str | None = None  # the first data line that did not parse
-    last_choices_time = start_time
+    bad_line: str | None = None  # the first line the client could not read
+    last_data = last_choices_time = start_time
     server_cached_tokens = None
     chunk_chars = array("q")
     chunk_tokens = array("q")
@@ -376,7 +570,7 @@ async def _stream_completions(
     try:
         async with session.post(url, headers=headers, json=payload) as resp:
             if resp.status != 200:
-                body = await resp.text()
+                body = await resp.text(errors="replace")
                 return RequestResult(
                     sent_perf_s=start_time,
                     success=False,
@@ -385,23 +579,24 @@ async def _stream_completions(
                     error_kind="http_error",
                 )
 
-            async for raw_line in resp.content:
-                line = raw_line.decode("utf-8").strip()
+            deadline = (lambda: last_data + read_timeout_s) if read_timeout_s is not None else None
+            async for raw_line in sse_lines(resp.content, deadline):
+                # Only reading the server's line is caught: past it, an error is qbench's own.
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                    data = line[len("data:") :].strip() if line.startswith("data:") else None
+                    chunk = stream_chunk(data) if data not in (None, "[DONE]") else None
+                except ValueError:
+                    bad_line = raw_line[:320].decode("utf-8", "replace").strip()
+                    break
 
-                if not line.startswith("data:"):
+                if data is None:
                     continue
 
-                data_str = line[len("data:") :].strip()
-
-                if data_str == "[DONE]":
+                if chunk is None:
                     done = True
                     break
 
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    bad_line = data_str if bad_line is None else bad_line
-                    continue
                 if chunk.get("error"):
                     return RequestResult(
                         sent_perf_s=start_time,
@@ -416,32 +611,35 @@ async def _stream_completions(
                         error_kind="server_error",
                     )
 
-                now = time.perf_counter()
+                now = last_data = time.perf_counter()
+                if heard is not None:
+                    heard(now)
 
                 if chunk.get("usage"):
                     input_tokens, output_tokens, server_cached_tokens, usage_reported = _read_usage(chunk["usage"])
 
                 choices = chunk.get("choices", [])
                 if not choices:
+                    if chunk_usage and chunk_tokens and (count := _chunk_count(chunk)) != NO_COUNT:
+                        chunk_tokens[-1] = count
                     continue
 
-                last_choices_time = now
-                # A chunk with empty text is not a token event (QuettaServe sends one before its first token).
-                if choices[0].get("text"):
-                    chunk_chars.append(len(choices[0]["text"]))
-                    chunk_tokens.append(_chunk_count(chunk))
-                    if ttft is None:
-                        ttft = now - start_time
-                        last_token_time = now
-                    else:
-                        itl.append(now - last_token_time)
-                        last_token_time = now
+                # Every chunk with choices is a token event, as vllm bench serve counts it: a token can decode to no
+                # text (a special token, half a UTF-8 character).
+                chunk_chars.append(len(choices[0].get("text") or ""))
+                chunk_tokens.append(_chunk_count(chunk))
 
-        # The request ends at its last chunk with choices, as vllm bench serve counts it; the usage chunk, [DONE]
-        # and the close come after.
-        stream_closed = time.perf_counter() - start_time
-        e2el = last_choices_time - start_time if ttft is not None else stream_closed
-        failure = _stream_failure(done, bad_line)
+                last_choices_time = now
+                if ttft is None:
+                    ttft = now - start_time
+                else:
+                    itl.append(now - last_token_time)
+                last_token_time = now
+
+            stream_closed = time.perf_counter() - start_time
+            e2el = last_choices_time - start_time if ttft is not None else stream_closed
+            failure = await _finish_response(resp, done, bad_line, read_timeout_s, drain)
+
         if failure:
             return RequestResult(
                 sent_perf_s=start_time,
@@ -492,16 +690,24 @@ async def _stream_completions(
 
 # endpoint -> (stream body, first-token rule)
 ENDPOINTS: dict[str, tuple[Callable[..., Awaitable[RequestResult]], str]] = {
-    "chat": (_stream_chat, "first_choices_chunk"),
-    "completions": (_stream_completions, "first_nonempty_text"),
+    "chat": (_stream_chat, "first_output_chunk"),
+    "completions": (_stream_completions, "first_choices_chunk"),
 }
 
-# vLLM mounts the reset router only with VLLM_SERVER_DEV_MODE=1; otherwise 404.
+# vLLM mounts the reset router only with VLLM_SERVER_DEV_MODE=1; otherwise 404. SGLang's flush is always mounted
+# and refuses (400) while a request runs or waits.
 _RESET_ENDPOINTS = {
     "vllm": "/reset_prefix_cache",
     "vllm-completions": "/reset_prefix_cache",
     "openai": "/reset_prefix_cache",
+    "sglang": "/flush_cache",
 }
+# vLLM empties a connector's KV tier (CPU offload, LMCache) only when asked; with no connector the ask is a no-op.
+_RESET_PARAMS = {"/reset_prefix_cache": {"reset_external": "true"}}
+# A reset refused while requests or KV transfers still hold blocks is asked again. Chosen, not measured: warmup has
+# ended, so what holds them is finishing.
+RESET_TRIES = 30
+RESET_RETRY_S = 1.0
 
 _DEV_MODE_HINT = (
     "The endpoint is gated behind dev mode in every vLLM build checked "
@@ -535,6 +741,11 @@ class HttpDriver(Driver):
         self.url, self.model, self.api_key, self.timeout = url, model, api_key, timeout
         self._http = None
         self._cell = None  # Last grid batch; a new one resets the cache.
+        # The silence watchdog tracks requests awaiting generation. Draining a completed reply has its own deadline.
+        self.in_flight = 0
+        self.heard_at = 0.0
+        self._read_timeout_s: float | None = None
+        self._drain_timeout_s: float | None = None
 
     def device(self):
         return launcher.accelerator(self.accelerator)
@@ -545,31 +756,61 @@ class HttpDriver(Driver):
         if not self.url:
             return None
         try:
-            with launcher.urlopen(f"{server_base_url(self.url)}/version", timeout=10) as resp:
+            with launcher.urlopen(
+                launcher.version_url(server_base_url(self.url), self.backend_name), timeout=10
+            ) as resp:
                 return json.loads(resp.read())["version"]
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
             return None
 
     async def send_request(self, *args, **kwargs) -> RequestResult:
-        result = await self._stream(*args, **kwargs)
+        if not self.in_flight:
+            self.heard_at = time.perf_counter()  # a spell with nothing in flight is not a silence
+        self.in_flight += 1
+        generating = True
+
+        async def drain(response, read_timeout_s):
+            nonlocal generating
+            generating = False
+            self.in_flight -= 1
+            self._heard(time.perf_counter())  # [DONE] is server activity for any other requests still generating.
+            timeout_s = self._drain_timeout_s if self._drain_timeout_s is not None else read_timeout_s
+            await drain_response(response, timeout_s)
+
+        try:
+            result = await self._stream(
+                *args, heard=self._heard, read_timeout_s=self._read_timeout_s, drain=drain, **kwargs
+            )
+        finally:
+            if generating:
+                self.in_flight -= 1
         result.ttft_rule = self.ttft_rule
         return result
 
+    def _heard(self, now: float) -> None:
+        self.heard_at = now
+
+    def quiet_s(self) -> float:
+        """Seconds the server has sent nothing on any request in flight; 0 when none is in flight."""
+        return time.perf_counter() - self.heard_at if self.in_flight else 0.0
+
     @asynccontextmanager
-    async def session(self, concurrency, open_loop=False):
+    async def session(self, concurrency, open_loop=False, read_timeout_s=None, *, drain_timeout_s=None):
         """Open loop gets no connection limit, which would silently cap its concurrency. An idle connection is
         dropped after IDLE_CONNECTION_S, before the server's own keep-alive closes it, so a request after an
-        agent's tool wait never goes out on a connection the server has just closed."""
+        agent's tool wait never goes out on a connection the server has just closed. read_timeout_s fails a
+        request that receives no data line for that long, well before mode.timeout cuts it: aiohttp times a
+        silent socket, the stream readers a socket that sends only keep-alive comments."""
         connector = aiohttp.TCPConnector(
             limit=0 if open_loop else concurrency + 10, keepalive_timeout=IDLE_CONNECTION_S
         )
-        timeout = aiohttp.ClientTimeout(total=self.timeout)
+        timeout = aiohttp.ClientTimeout(total=self.timeout, sock_read=read_timeout_s)
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as http:
-            self._http = http
+            self._http, self._read_timeout_s, self._drain_timeout_s = http, read_timeout_s, drain_timeout_s
             try:
                 yield http
             finally:
-                self._http = None
+                self._http, self._read_timeout_s, self._drain_timeout_s = None, None, None
 
     async def send(
         self,
@@ -582,10 +823,13 @@ class HttpDriver(Driver):
         request_id=None,
         capture_text=False,
         chunk_usage=False,
+        pin_sampling=False,
     ) -> RequestResult:
         extra = {}
         if chunk_usage:
             extra["chunk_usage"] = True
+        if pin_sampling:
+            extra["pin_sampling"] = True
         if request.prompt_token_ids:
             extra["prompt_token_ids"] = request.prompt_token_ids
         if capture_text:
@@ -645,8 +889,7 @@ class HttpDriver(Driver):
         if not self.url:
             return None
         try:
-            with launcher.urlopen(f"{server_base_url(self.url)}/metrics", timeout=10) as resp:
-                return spec_decode_counts(parse_prometheus(resp.read().decode()))
+            return spec_decode_counts(engine_side.scrape_metrics(server_base_url(self.url)), self.backend_name)
         except (OSError, http.client.HTTPException, ValueError):
             return None
 
@@ -680,7 +923,9 @@ class HttpDriver(Driver):
                 cell=dict(cell),
             )
 
-    async def reset(self, session=None, url=None, api_key=None, timeout=None) -> str:
+    async def reset(self, session=None, url=None, api_key=None, timeout=None, sleep=asyncio.sleep) -> str:
+        """Raises PrefixCacheResetError unless the engine says the cache is empty; a refusal is asked again,
+        RESET_TRIES times RESET_RETRY_S apart."""
         session = self._http if session is None else session
         url = self.url if url is None else url
         api_key = self.api_key if api_key is None else api_key
@@ -689,35 +934,99 @@ class HttpDriver(Driver):
         endpoint = _RESET_ENDPOINTS.get(backend_name.lower())
         if endpoint is None:
             raise PrefixCacheResetError(
-                f"--reset-prefix-cache is not supported for backend '{backend_name}': "
+                f"mode.reset_prefix_cache=true is not supported for backend '{backend_name}': "
                 f"no verified reset endpoint. Known: {sorted(_RESET_ENDPOINTS)}. "
-                f"Re-run without the flag (and expect warm-cache bias across cells), "
-                f"or add the backend's endpoint once it has been confirmed."
+                f"Where a reset is optional, re-run with --set mode.reset_prefix_cache=false (and expect warm-cache "
+                f"bias across cells); a --reuse-server matrix and workload.salt_run need one, so add the backend's "
+                f"endpoint once it has been confirmed."
             )
 
         reset_url = f"{server_base_url(url)}{endpoint}"
+        for attempt in range(1, RESET_TRIES + 1):
+            refused = await self._reset_once(session, reset_url, endpoint, api_key, timeout)
+            if refused is None:
+                return f"prefix cache reset via {reset_url}" + (f" on try {attempt}" if attempt > 1 else "")
+            if attempt < RESET_TRIES:
+                await sleep(RESET_RETRY_S)
+        raise PrefixCacheResetError(
+            f"POST {reset_url}: refused {RESET_TRIES} times, {RESET_RETRY_S:g} s apart; last answer: {refused}"
+        )
+
+    @staticmethod
+    async def _reset_once(session, reset_url, endpoint, api_key, timeout) -> str | None:
+        """None once the engine reports the cache empty, else its refusal; any other answer raises."""
         try:
             async with session.post(
                 reset_url,
+                params=_RESET_PARAMS.get(endpoint),
                 headers={"Authorization": f"Bearer {api_key}"},
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as resp:
+                if resp.status == 400 and endpoint == "/flush_cache":
+                    return f"HTTP 400: {(await resp.text())[:200].strip()}"
                 if resp.status != 200:
                     body = (await resp.text())[:200]
-                    hint = f" {_DEV_MODE_HINT}" if resp.status == 404 else ""
+                    hint = f" {_DEV_MODE_HINT}" if resp.status == 404 and endpoint == "/reset_prefix_cache" else ""
                     raise PrefixCacheResetError(f"POST {reset_url} returned HTTP {resp.status}: {body}.{hint}")
+                answer = b"".join([chunk async for chunk in resp.content.iter_any()])
         except PrefixCacheResetError:
             raise
         except aiohttp.ClientConnectionError as e:
             raise ConnectionError(f"POST {reset_url}: {e}") from e
         except Exception as e:
             raise PrefixCacheResetError(f"POST {reset_url} failed: {e}") from e
-
-        return f"prefix cache reset via {reset_url}"
+        if endpoint != "/reset_prefix_cache" or not answer:
+            # SGLang 0.4.6 on answers 200 only once flushed; vLLM before 0.26 sends an empty 200 whatever happened.
+            return None
+        try:
+            success = json.loads(answer).get("success")
+        except (ValueError, AttributeError):
+            success = None
+        if success is True:
+            return None
+        if success is False:
+            return '{"success": false}'
+        raise PrefixCacheResetError(f'POST {reset_url} answered {answer[:200]!r}, not {{"success": true}}')
 
 
 class BenchFailed(RuntimeError):
-    """A bench cell exited non-zero or printed no result line."""
+    """A bench cell exited non-zero, printed no result line, or went silent."""
+
+
+def lines_until_silent(stream, silence_s):
+    """The lines a child prints, as they come; BenchFailed once it has printed nothing for silence_s (None waits). A
+    thread reads, so the wait for the next line can time out."""
+    lines: queue.Queue = queue.Queue()
+
+    def read():
+        try:
+            for line in stream:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        try:
+            line = lines.get(timeout=silence_s)
+        except queue.Empty:
+            raise BenchFailed(f"the bench printed nothing for {silence_s:g} s, so it was taken as hung") from None
+        if line is None:
+            return
+        yield line
+
+
+def is_cell_result(line, expected, ok) -> bool:
+    """Whether line is the result for expected (ctx, bs, tp); a result for any other cell fails the cell."""
+    if not line.startswith(("LOOP ", "[batch_bench] ")):
+        return False
+    try:
+        points = compare.bench_result_points(line, [], include_truncated=True)
+    except (KeyError, ValueError) as err:
+        raise BenchFailed(f"malformed result for {expected}: {line.rstrip()}") from err
+    if points and (points.keys() != {expected} or not ok.search(line)):
+        raise BenchFailed(f"expected cell {expected}, got {line.rstrip()}")
+    return bool(points)
 
 
 class BenchDriver(Driver):
@@ -730,21 +1039,30 @@ class BenchDriver(Driver):
     def device(self):
         return launcher.accelerator("cuda")
 
-    def run(self, cell_specs, *, concurrency=1, step_points=(), **kwargs):
+    def run(self, cell_specs, *, concurrency=1, step_points=(), tp=1, **kwargs):
         """step_points go unused: the bench sets its own timing_steps."""
         self.log_path.write_text("")
+        verified = []
         missing = []
         for ctx, bs, spec in cell_specs:
-            if not self._run_cell(ctx, bs, spec):
+            line = self._run_cell(ctx, bs, tp, spec)
+            if line:
+                verified.append(line)
+            else:
                 self._log(f"FAIL ctx={ctx} bs={bs} (no bench result line; see {self.log_path})")
                 missing.append((ctx, bs))
         if missing:
             raise BenchFailed(f"{len(missing)} cell(s) failed: {missing}")
-        yield from self.rows()
+        yield from self.rows(verified)
 
-    def rows(self):
-        """Already ms per step, so step_fit passes it through."""
-        points, method, notes = compare.bench_log_points(self.log_path)
+    def rows(self, verified=None):
+        """Live cells verified their requested depth. An archived log without that evidence is full-depth only."""
+        if verified is None:
+            points, method, notes = compare.bench_log_points(self.log_path)
+        else:
+            notes = []
+            points = compare.bench_result_points("".join(verified), notes, include_truncated=True)
+            method = "loop"
         for note in notes:
             print(note)
         for (ctx, bs, tp), (ms, group, kv) in points.items():
@@ -761,18 +1079,20 @@ class BenchDriver(Driver):
         with self.log_path.open("a") as fh:
             fh.write(line + "\n")
 
-    def _run_cell(self, ctx, bs, spec):
+    def _run_cell(self, ctx, bs, tp, spec):
         if spec.bench_argv[0] == "cargo" and not (Path(spec.cwd) / spec.bench_argv[3] / "Cargo.toml").exists():
             raise BenchFailed(
                 f"no {spec.bench_argv[3]} crate under {spec.cwd!r}; set engine.extra.quettaserve_dir or engine.extra.bench_bin"
             )
         self._log(spec.log_header)
         ok = re.compile(spec.ok_pattern)
-        passed = False
+        result = None
         proc = subprocess.Popen(
-            spec.child_argv(spec.bench_argv),
+            spec.bench_argv,
+            env=spec.child_env(),
             cwd=spec.cwd,
             text=True,
+            errors="replace",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -780,10 +1100,13 @@ class BenchDriver(Driver):
         assert proc.stdout is not None
         try:
             with self.log_path.open("a") as fh:
-                for line in proc.stdout:
+                # A bench child compiling or loading prints as it goes; one silent as long as a server may take to
+                # come up is hung.
+                for line in lines_until_silent(proc.stdout, spec.ready_timeout_s):
                     sys.stdout.write(line)
                     fh.write(line)
-                    passed = passed or bool(ok.search(line))
+                    if is_cell_result(line, (ctx, bs, tp), ok):
+                        result = line
             rc = proc.wait()
         finally:
             # Kill the whole group so no child (cargo's) keeps the GPUs.
@@ -793,7 +1116,7 @@ class BenchDriver(Driver):
         if rc != 0:
             self._log(f"FAIL ctx={ctx} bs={bs} (bench exited {rc}; see {self.log_path})")
             raise BenchFailed(f"bench exited {rc}")
-        return passed
+        return result
 
 
 class InProcessDriver(Driver):
@@ -802,6 +1125,7 @@ class InProcessDriver(Driver):
     def __init__(self, spec):
         self.spec = spec
         self._llm = None
+        self.exported: list[str] = []  # the names llm() set in this process's environment
 
     @property
     def version(self):
@@ -817,7 +1141,7 @@ class InProcessDriver(Driver):
     def llm(self):
         """Built after spec.env is applied, so KV is sized under the env a server gets."""
         if self._llm is None:
-            env_map.export(self.spec.env)
+            self.exported = env_map.export(self.spec.env)
             from vllm import LLM
 
             self._llm = LLM(**self.spec.engine_kwargs)
@@ -825,6 +1149,10 @@ class InProcessDriver(Driver):
 
     def tokenizer(self):
         return self.llm().get_tokenizer()
+
+    @property
+    def score_dtype(self):
+        return getattr(getattr(getattr(self._llm, "llm_engine", None), "model_config", None), "dtype", None)
 
     def generate(self, prompts, max_tokens):
         """Greedy, ignoring EOS, so every prompt decodes exactly max_tokens."""
@@ -849,7 +1177,9 @@ class InProcessDriver(Driver):
         """return_outputs="logits" scores instead and times nothing."""
         if return_outputs == "logits":
             outs = self.score([r.prompt_token_ids for r in requests])
-            for r, out in zip(requests, outs):
+            for r, out in zip(requests, outs, strict=True):
+                if out.prompt_token_ids != r.prompt_token_ids:
+                    raise ValueError("vLLM scored other prompt token ids than were sent")
                 yield RequestResult(
                     success=True,
                     input_tokens=r.prompt_len,
@@ -874,10 +1204,10 @@ class InProcessDriver(Driver):
             )
 
 
-def truncated_config(model, layers):
+def truncated_config(model, layers, **pin):
     from transformers import AutoConfig
 
-    config = AutoConfig.from_pretrained(model, trust_remote_code=True)
+    config = AutoConfig.from_pretrained(model, trust_remote_code=True, **pin)
     if layers > config.num_hidden_layers:
         raise ValueError(
             f"reference: engine.layers={layers} exceeds the checkpoint's {config.num_hidden_layers} layers"
@@ -900,6 +1230,15 @@ def prompt_logprob_summary(ids, prompt_logprobs):
     return out
 
 
+def cuda_matmul_precision(torch):
+    """The effective PyTorch policy for float32 CUDA matmuls at the reference forward pass."""
+    matmul = torch.backends.cuda.matmul
+    precision = getattr(matmul, "fp32_precision", None)
+    if precision not in (None, "none"):
+        return precision
+    return "tf32" if matmul.allow_tf32 else "ieee"
+
+
 class ReferenceDriver(Driver):
     """One teacher-forced pass per prompt on cuda:0 in engine_kwargs["dtype"]."""
 
@@ -910,6 +1249,10 @@ class ReferenceDriver(Driver):
         self._model = None
 
     @property
+    def score_dtype(self):
+        return getattr(self._model, "dtype", None)
+
+    @property
     def version(self):
         import transformers
 
@@ -918,7 +1261,9 @@ class ReferenceDriver(Driver):
     def tokenizer(self):
         from transformers import AutoTokenizer
 
-        return AutoTokenizer.from_pretrained(self.spec.engine_kwargs["model"], trust_remote_code=True)
+        kw = self.spec.engine_kwargs
+        pin = {key: kw[key] for key in ("revision", "local_files_only") if key in kw}
+        return AutoTokenizer.from_pretrained(kw["model"], trust_remote_code=True, **pin)
 
     def model(self):
         if self._model is None:
@@ -926,9 +1271,10 @@ class ReferenceDriver(Driver):
             from transformers import AutoModelForCausalLM
 
             kw = self.spec.engine_kwargs
-            load = {"torch_dtype": getattr(torch, kw["dtype"]), "trust_remote_code": True}
+            pin = {key: kw[key] for key in ("revision", "local_files_only") if key in kw}
+            load = {"torch_dtype": getattr(torch, kw["dtype"]), "trust_remote_code": True, **pin}
             if kw.get("layers"):
-                load["config"] = truncated_config(kw["model"], kw["layers"])
+                load["config"] = truncated_config(kw["model"], kw["layers"], **pin)
             self._model = AutoModelForCausalLM.from_pretrained(kw["model"], **load).to("cuda:0")
             self._model.eval()
             if kw.get("layers") and len(self._model.model.layers) != kw["layers"]:
@@ -943,13 +1289,27 @@ class ReferenceDriver(Driver):
 
         with torch.no_grad():
             t = torch.tensor([ids], device="cuda:0")
-            logits = self.model()(t).logits[0].float()
+            model = self.model()
+            precision = cuda_matmul_precision(torch)
+            logits = model(t).logits[0].float()
             logprobs = torch.log_softmax(logits, dim=-1)
             top2 = logits.topk(2, dim=-1)
             preds = top2.indices[:, 0].tolist()
             gaps = (top2.values[:, 0] - top2.values[:, 1]).tolist()
+            # Every token within the near-tie gap of the winner, so compare can tell a near tie from a hard flip.
+            tied = {
+                str(i): (top2.values[i, 0] - logits[i] <= compare.NEAR_TIE_GAP).nonzero(as_tuple=True)[0].tolist()
+                for i, gap in enumerate(gaps[:-1])
+                if gap <= compare.NEAR_TIE_GAP
+            }
             true_lp = [float(logprobs[i, ids[i + 1]]) for i in range(len(ids) - 1)]
-        return {"argmax": preds[:-1], "top2_gap": gaps[:-1], "logprob": true_lp}
+        return {
+            "argmax": preds[:-1],
+            "top2_gap": gaps[:-1],
+            "near_tie_tokens": tied,
+            "logprob": true_lp,
+            "cuda_matmul_precision": precision,
+        }
 
     def run(self, requests, *, cell, **kwargs):
         for r in requests:
@@ -959,11 +1319,14 @@ class ReferenceDriver(Driver):
 
 
 class ReferenceAdapter(EngineAdapter):
-    """No server; the driver loads engine_kwargs {model, dtype, layers}."""
+    """No server; the driver loads engine_kwargs {model, dtype, layers}, and the revision the runner pins."""
 
     name = "reference"
-    supports = frozenset({"model", "dtype", "layers"})
+    supports = frozenset({"model", "dtype", "layers", "revision"})
     benchmarked = False
+
+    def check_scoring_loader(self, spec) -> None:
+        """The reference always uses the Transformers loader."""
 
     def translate(self, cfg, run_dir=None):
         self.refuse_unsupported(cfg)

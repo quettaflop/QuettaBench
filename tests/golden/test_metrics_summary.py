@@ -114,13 +114,12 @@ def _call(fn, *args):
 
 
 class PercentileGolden(unittest.TestCase):
-    def test_both_implementations_on_fixed_arrays(self):
+    def test_the_one_method_on_fixed_arrays(self):
         record = {}
         for name, data in ARRAYS.items():
             record[name] = {
-                "compare_pct": {f"p{q}": _call(percentile, data, q, "nearest") for q in QUANTILES},
-                "compare_pcts": _call(pcts, data, "nearest"),
-                "metrics_percentile": {f"p{q}": _call(percentile, data, q, "linear") for q in QUANTILES},
+                "pcts": _call(pcts, data),
+                "metrics_percentile": {f"p{q}": _call(percentile, data, q) for q in QUANTILES},
             }
         check_json(self, "percentiles", record)
 
