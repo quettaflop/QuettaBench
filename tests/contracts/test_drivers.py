@@ -912,14 +912,24 @@ class LocalCheckpoint(unittest.TestCase):
                         (root / name).write_bytes(name.encode())
 
     def test_a_cached_digest_expires_on_rewrite(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, XDG_CACHE_HOME=tmp):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, XDG_CACHE_HOME=tmp),
+            mock.patch.object(checkpoint, "RACY_NS", 50_000_000),
+            mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened,
+        ):
             weights = Path(tmp, "shard")
             weights.write_bytes(b"a" * checkpoint.CACHE_MIN_BYTES)
             stat = weights.stat()
+            opened.reset_mock()
             digest = checkpoint.file_digests(weights)
-            with mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
-                self.assertEqual(checkpoint.file_digests(weights), digest)
-                self.assertFalse(any(args[0] == weights for args, kwargs in opened.call_args_list))
+            checkpoint.file_digests(weights)
+            self.assertEqual(sum(args[0] == weights for args, kwargs in opened.call_args_list), 2)
+            time.sleep(0.06)
+            checkpoint.file_digests(weights)
+            opened.reset_mock()
+            self.assertEqual(checkpoint.file_digests(weights), digest)
+            self.assertFalse(any(args[0] == weights for args, kwargs in opened.call_args_list))
             weights.write_bytes(b"b" * stat.st_size)
             os.utime(weights, ns=(stat.st_atime_ns, stat.st_mtime_ns))
             self.assertNotEqual(checkpoint.file_digests(weights), digest)
