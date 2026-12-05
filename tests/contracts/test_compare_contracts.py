@@ -1201,12 +1201,16 @@ class Xval(unittest.TestCase):
                 run_dir = edit_run(self.archive_named_run(td, "vllm").parent, wrong)
                 with self.assertRaisesRegex(ConfigError, "disagrees with its recorded sidecar"):
                     xval.stored_traces(td)("", "terminalbench89", run_dir.name)
-        # An archive from before run.json recorded the sidecar cannot be held to the pin it asks for.
-        with tempfile.TemporaryDirectory() as td:
-            edit_run(self.archive_named_run(td, "vllm").parent, {"config.trace": None})
-            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stop:
-                xval.main(self.argv("--report-only", "--results-dir", td))
-        self.assertIn("has no trace sidecar to verify terminalbench89", str(stop.exception.code))
+        # A run.json with no sidecar, or a config that is not a mapping, is withheld by name, not a crash.
+        for broken in ({"config.trace": None}, {"config": [1]}):
+            with self.subTest(broken), tempfile.TemporaryDirectory() as td:
+                runs = {(e, c): self.archive_named_run(td, e, c).parent for e in ENGINES for c in (8, 16)}
+                edit_run(runs[ENGINES[1], 8], broken)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(xval.main(self.argv("--report-only", "--results-dir", td)), 1)
+                self.assertIn("has no trace sidecar to verify terminalbench89", out.getvalue())
+                report = json.loads((Path(td) / "compare" / f"xval-{POINT}.json").read_text())
+                self.assertIn("has no trace sidecar", report["withheld"])
 
     def test_report_only_engine_slot(self):
         for prov, config, accepted in (

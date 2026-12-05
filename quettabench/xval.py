@@ -111,8 +111,12 @@ class Point:
         configs = []
         for out in self.dirs(results_dir):
             try:
-                configs.append(json.loads((out / "run.json").read_text()).get("config") or {})
-            except (OSError, ValueError, AttributeError) as e:
+                doc = json.loads((out / "run.json").read_text())
+                config = (doc.get("config") or {}) if isinstance(doc, dict) else None
+                if not isinstance(config, dict):
+                    raise ValueError("its config is not a mapping")
+                configs.append(config)
+            except (OSError, ValueError) as e:
                 raise ConfigError(f"{out}/run.json: cannot read the config it recorded: {e}") from None
         return configs
 
@@ -162,10 +166,12 @@ class Point:
         return f"XVAL {self.name}\n" + serving.render(), doc, serving.complete
 
 
-def stored_traces(results_dir):
+def stored_traces(results_dir, unverified=None):
     """--report-only's trace resolver: the sidecar a run's run.json in results_dir records, checked as a trace root's
     is, so a report reads no trace root and stands on the version each run replayed. A missing run is reported by
     the point, and so is one whose run.json cannot be read; an existing run must identify the requested trace."""
+
+    unverified = {} if unverified is None else unverified
 
     def resolve(root, spec, run_name):
         try:
@@ -174,7 +180,8 @@ def stored_traces(results_dir):
             return None
         config = doc.get("config") if isinstance(doc, dict) else None
         if not isinstance(config, dict) or config.get("trace") is None:
-            raise ConfigError(f"{run_name}: run.json has no trace sidecar to verify {spec}")
+            unverified[run_name] = f"{run_name}: run.json has no trace sidecar to verify {spec}"
+            return None
         sidecar = config["trace"]
         file = sidecar.get("file") if isinstance(sidecar, dict) else ""
         sidecar = traces.check_sidecar(sidecar, traces.sidecar_key(file))
@@ -206,7 +213,8 @@ def plan_points(run_yaml, engines, sets, allow_unverified, recorded_in=None) -> 
     so the n-th Config of every engine is the same point. With recorded_in (--report-only) each run's trace is the one
     its run.json there records, and only the points whose runs are all there are held to one setup: the report names
     the runs that are missing."""
-    resolve = loader.catalog() if recorded_in is None else stored_traces(recorded_in)
+    unverified: dict[str, str] = {}
+    resolve = loader.catalog() if recorded_in is None else stored_traces(recorded_in, unverified)
     per_engine = [
         loader.load(
             run_yaml,
@@ -223,6 +231,8 @@ def plan_points(run_yaml, engines, sets, allow_unverified, recorded_in=None) -> 
     for i, point in enumerate(points):
         if recorded_in is None:
             point.check_setup()
+        elif why := next((unverified[d.name] for d in point.dirs(recorded_in) if d.name in unverified), None):
+            points[i] = replace(point, withheld=why)
         elif all((d / "run.json").is_file() for d in point.dirs(recorded_in)):
             try:
                 recorded = point.recorded_configs(recorded_in)
