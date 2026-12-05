@@ -226,9 +226,8 @@ class GemmProbe(Probe):
         n, k, m = point
         a = self.a
         if a.ncu:
-            us = ncu_gemm_min_us(m, n, k, a.ncu_bin)
+            us = _timing.ncu_or_miss(f"M={m} N={n} K={k}", lambda: ncu_gemm_min_us(m, n, k, a.ncu_bin))
             if us is None:
-                print(f"  ncu MISS M={m} N={n} K={k} (no gemm kernel parsed)", flush=True)
                 return None
             print(f"  ncu M={m:5d} N={n:6d} K={k:6d}: {us:9.2f} us", flush=True)
         else:

@@ -6,6 +6,7 @@ import abc
 import argparse
 import contextlib
 import dataclasses
+import json
 import re
 import shlex
 import subprocess
@@ -50,8 +51,13 @@ def emit(row: ProbeRow) -> None:
     _WRITER.probe_row(row)
 
 
+def measured(value: dict) -> bool:
+    """A row whose value is only `skipped` says why a point was not timed: no measurement and no table row."""
+    return set(value) != {"skipped"}
+
+
 class Probe(abc.ABC):
-    """run() emits each row as measured and returns the count."""
+    """run() emits each row as measured and returns how many it measured."""
 
     @abc.abstractmethod
     def grid(self) -> Iterable:
@@ -67,7 +73,7 @@ class Probe(abc.ABC):
             row = self.run_point(point)
             if row is not None:
                 emit(row)
-                n += 1
+                n += measured(row.value)
         return n
 
 
@@ -135,8 +141,26 @@ def record_dir(name: str, argv: list[str], file_flag: str | None = None) -> Path
     return out_root(known, name)
 
 
+# The files a probe run's writer makes itself.
+RUN_RECORD = ("run.json", "requests.jsonl")
+
+
+def measured_rows(path: Path) -> bool:
+    return any(measured(json.loads(line)["value"]) for line in path.read_text().splitlines() if line.strip())
+
+
+def nothing_measured(name: str, run_dir: Path) -> str | None:
+    """Why a probe run cannot end ok: it left neither a measured row nor a file of its own (moe --routing's dump, a
+    serving probe's output) in its run dir. None when it measured something."""
+    own = [p for p in Path(run_dir).iterdir() if p.name not in RUN_RECORD]
+    if all(p.name == "rows.jsonl" and not measured_rows(p) for p in own):
+        return f"{name}: the run recorded no rows and wrote no output of its own, so it measured nothing"
+    return None
+
+
 def run_recorded(main, name: str, file_flag: str | None = None, now: datetime | None = None) -> None:
-    """An exception marks the run failed (aborted on Ctrl-C) and is re-raised."""
+    """An exception marks the run failed (aborted on Ctrl-C) and is re-raised, as does a run that measured
+    nothing."""
     global _WRITER
     now = now or datetime.now(timezone.utc)
     argv = sys.argv[1:] if file_flag else ["--run-id", run_id(now), *sys.argv[1:]]
@@ -160,8 +184,12 @@ def run_recorded(main, name: str, file_flag: str | None = None, now: datetime | 
     _WRITER = writer
     try:
         primary = main(argv)
+        if run_dir is not None and primary is not False and (why := nothing_measured(name, run_dir)):
+            raise SystemExit(why)
     except BaseException as e:
         status, reason = exit_status(e)
+        if status == "ok" and run_dir is not None and nothing_measured(name, run_dir):
+            primary = False  # a clean exit before any measurement (--help) is no run
         raise
     finally:
         _WRITER = None
@@ -180,6 +208,8 @@ def launch_vllm(
     prefix_caching: bool,
     tp: int = 1,
     gpu_util: float = 0.9,
+    max_running: int | None = None,
+    prefill_chunk_tokens: int | None = None,
     vllm_flags: dict | None = None,
     timeout_s: int = 1800,
 ):
@@ -195,6 +225,8 @@ def launch_vllm(
         gpu_util=gpu_util,
         max_model_len=max_model_len,
         prefix_caching=prefix_caching,
+        max_running=max_running,
+        prefill_chunk_tokens=prefill_chunk_tokens,
         extra={"vllm": dict(vllm_flags or {})},
     )
     hardware = _RUN_CFG.hardware if _RUN_CFG else HardwareCfg()

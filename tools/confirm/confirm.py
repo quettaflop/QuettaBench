@@ -134,10 +134,17 @@ class FakeServer:
         self.out.close()
 
 
+def identity_gate(summary) -> tuple[str, bool, str]:
+    identity = summary.get("workload") or {}
+    mismatch = identity.get("first_mismatch")
+    shown = json.dumps(mismatch) if mismatch else f"{identity.get('n')} of {identity.get('of')}"
+    return "every request as planned", identity.get("match") is True, shown
+
+
 def client_gates(run) -> list[tuple[str, bool, str]]:
-    """The client's own health at the agent count, which is what the fake server is for: nothing failed and the event
-    loop kept up. Latency validity is a note beside these (client_notes), not a gate: the fake server's 30 ms TTFT
-    weighs a client stall about ten times more than a real server's does."""
+    """The client's own health at the agent count, which is what the fake server is for: nothing failed, the event
+    loop kept up and every request was the plan's. Latency validity is a note beside these (client_notes), not a gate:
+    the fake server's 30 ms TTFT weighs a client stall about ten times more than a real server's does."""
     summary = run.get("summary") or {}
     lag = (summary.get("client") or {}).get("loop_lag_ms") or {}
     p99, worst = lag.get("99", math.inf), lag.get("max", math.inf)
@@ -146,35 +153,47 @@ def client_gates(run) -> list[tuple[str, bool, str]]:
         ("no failed request", total > 0 and not failed, f"{failed} of {total} failed"),
         (f"event loop p99 lag under {LOOP_LAG_LIMIT_MS:g} ms", p99 <= LOOP_LAG_LIMIT_MS, f"p99 {p99:.1f} ms"),
         (f"no loop stall over {STALL_LIMIT_MS:g} ms", worst <= STALL_LIMIT_MS, f"worst {worst:.1f} ms"),
+        identity_gate(summary),
     ]
+
+
+def run_verdict(run) -> tuple[bool, bool, bool, str]:
+    """The smoke's completion, latency and throughput verdicts, with any latency reason for the client note.
+    A short closed session has no steady window. Judge its whole-pass measurements when every request succeeded."""
+    summary = run.get("summary") or {}
+    status = (run.get("run_status") or {}).get("status")
+    steady = summary.get("steady") or {}
+    measured = steady if steady.get("valid") is True else summary
+    has_rate = measured.get("request_throughput") is not None
+    if steady.get("valid") is False and not summary.get("failed_requests"):
+        whole = (summary.get("withheld") or {}).get("latency_percentiles")
+        return status in ("ok", "partial"), whole is None, has_rate, whole or ""
+    validity = summary.get("validity") or {}
+    latency = validity.get("latency_valid") is True
+    throughput = has_rate and validity.get("throughput_valid") is not False
+    return status == "ok", latency, throughput, "; ".join(validity.get("reasons") or [])
 
 
 def client_notes(run) -> list[str]:
     """What the self-test says about latency validity, for the record: withheld on the fake server does not mean
     withheld on a real one, whose first token takes far longer than any client stall."""
-    summary = run.get("summary") or {}
     status = run.get("run_status") or {}
-    validity = summary.get("validity") or {}
-    valid = validity.get("latency_valid") is True
+    _, valid, _, reasons = run_verdict(run)
     note = f"run status {status.get('status')}; latency {'valid' if valid else 'withheld'} on the fake server"
-    reasons = "; ".join(validity.get("reasons") or [])
     return [note + (f": {reasons}" if reasons and not valid else "")]
 
 
 def run_gates(run) -> list[tuple[str, bool, str]]:
-    """The run-level gates the real run applies: it finished ok, nothing failed, and latency stands."""
+    """The run-level gates the real run applies: it finished ok, nothing failed, and latency and throughput stand."""
     summary = run.get("summary") or {}
     status = run.get("run_status") or {}
-    validity = summary.get("validity") or {}
     failed, total = summary.get("failed_requests", 0), summary.get("num_requests", 0)
+    finished, latency, throughput, reasons = run_verdict(run)
     return [
-        ("run finished ok", status.get("status") == "ok", f"{status.get('status')}: {status.get('reason')}"),
+        ("run finished ok", finished, f"{status.get('status')}: {status.get('reason')}"),
         ("no failed request", total > 0 and not failed, f"{failed} of {total} failed"),
-        (
-            "latency valid",
-            validity.get("latency_valid") is True,
-            "; ".join(validity.get("reasons") or []) or "client stalls under the bias bound",
-        ),
+        ("latency valid", latency, reasons or "client stalls under the bias bound"),
+        ("throughput valid", throughput, "request rate measured" if throughput else "request rate withheld or invalid"),
     ]
 
 
@@ -186,16 +205,10 @@ def smoke_gates(run, rows) -> tuple[list[tuple[str, bool, str]], list[str]]:
     ok = [r for r in rows if r.get("success")]
     with_usage = sum(1 for r in ok if r.get("usage_reported"))
     exact = sum(1 for r in ok if r.get("output_tokens") == r.get("max_tokens_requested"))
-    identity = summary.get("workload") or {}
-    mismatch = identity.get("first_mismatch")
     gates = run_gates(run) + [
         ("every reply carries usage", bool(rows) and with_usage == len(rows), f"{with_usage} of {len(rows)}"),
         ("every reply is its planned length", bool(rows) and exact == len(rows), f"{exact} of {len(rows)}"),
-        (
-            "every request as planned",
-            identity.get("match") is True,
-            json.dumps(mismatch) if mismatch else f"{identity.get('n')} of {identity.get('of')}",
-        ),
+        identity_gate(summary),
     ]
     warnings = []
     if summary.get("server_cache_hit_rate") is None:
@@ -225,27 +238,36 @@ def window_opens_s(sessions, agents, ttft_s, tpot_s, waits) -> float:
     return max(a * stagger + session_s(sessions[a % len(sessions)], ttft_s, tpot_s, waits) for a in range(agents))
 
 
-def phase_config(args, results, base) -> dict:
+def phase_config(args, results, base) -> tuple[dict, object, adapters.LaunchSpec | None]:
+    """The real run's dry run, then the Config confirm's own runs use (attached, at the agent count) through the
+    loader and the adapter, so either's refusal fails here, not later as a traceback."""
     code = qbench(args.run_yaml, base, results, results / "config.log", args.allow_unverified, dry=True)
     point = " ".join(base) or "the yaml as it is"
-    return {"passed": code == 0, "detail": f"dry run exit {code} on {point}; see config.log"}
-
-
-def phase_data(cfg, allow_unverified) -> tuple[dict, object]:
-    """Builds the trace as the real run does: the manifest check and the sample, which refuses a file with fewer
-    sessions than agents."""
+    detail = f"dry run exit {code} on {point}; see config.log"
+    if code:
+        return {"passed": False, "detail": detail}, None, None
+    sets = [*base, "hardware.launcher=attach", f"mode.concurrency={args.agents}"]
+    sets += ["allow_unverified=true"] if args.allow_unverified else []
     try:
-        trace = runner.build_trace(cfg, allow_unverified=allow_unverified)
+        cfg = loader.load(args.run_yaml, sets)[0]
+        spec = adapters.get(cfg.engine.name).translate(cfg)
+    except (ConfigError, adapters.UnsupportedField) as e:
+        return {"passed": False, "detail": f"{detail}; attached at {args.agents} agents it is refused: {e}"}, None, None
+    if cfg.engine.name == "sglang":
+        return {"passed": False, "detail": "SGLang confirm is unsupported; confirm is a vLLM practice run"}, None, None
+    return {"passed": True, "detail": detail}, cfg, spec
+
+
+def phase_data(cfg) -> tuple[dict, object]:
+    """Builds the trace as the real run does: the named trace from the cache, checked against its sha256, and the
+    sample, which refuses a file with fewer sessions than agents."""
+    try:
+        trace = runner.build_trace(cfg)
     except Exception as e:  # ConfigError or a missing file; the message says what to fix
         return {"passed": False, "detail": str(e)}, None
     meta = trace.source_meta()
-    manifest = getattr(trace, "manifest", None) or {}
-    name = Path(manifest.get("file") or cfg.workload.source).name
-    warnings = []
-    if not manifest.get("listed"):
-        warnings.append(f"{name} is not in data/MANIFEST.json; a run on it is not comparable")
-    elif manifest.get("comparable") is False:
-        warnings.append(f"{name} is not the manifest's file; a run on it is not comparable")
+    name = trace.named or Path(cfg.workload.source).name
+    warnings = [f"{trace.not_comparable}; a run on it is not comparable"] if trace.not_comparable else []
     kept = {
         k: meta[k] for k in ("sessions", "sessions_cut", "sessions_dropped", "sessions_dropped_no_waits") if k in meta
     }
@@ -276,7 +298,7 @@ def phase_client(args, results, base, served, timing=None) -> dict:
     if run_dir is None:
         return {"passed": False, "detail": f"qbench exit {code} and no run.json; see client.log"}
     run, _ = run_files(run_dir)
-    gates = client_gates(run)
+    gates = [("qbench exited 0", code == 0, f"exit {code}; see client.log"), *client_gates(run)]
     summary = run.get("summary") or {}
     turns = f", {args.selftest_turns} turns a play" if args.selftest_turns is not None else ""
     detail = f"{args.agents} agents for {args.selftest_s:g} s{turns} on the fake server: {summary.get('num_requests')} "
@@ -330,6 +352,7 @@ def phase_smoke(args, results, base) -> tuple[dict, dict | None]:
         return {"passed": False, "detail": f"qbench exit {code} and no run.json; see smoke.log"}, None
     run, rows = run_files(run_dir)
     gates, warnings = smoke_gates(run, rows)
+    gates = [("qbench exited 0", code == 0, f"exit {code}; see smoke.log"), *gates]
     summary = run.get("summary") or {}
     cache = summary.get("server_cache_hit_rate")
     detail = f"{sessions} sessions of {SMOKE_TURNS} turns on the real server: {len(rows)} requests, TTFT p50 "
@@ -350,11 +373,6 @@ def phase_sizing(args, cfg, trace, smoke_run) -> dict:
     detail = f"at the smoke's latencies the steady window opens after about {opens:,.0f} s at {args.agents} agents, "
     detail += f"a lower bound; mode.duration_s is {cfg.mode.duration_s:g}, {advised:,} or more is advised"
     return {"passed": True, "detail": detail, "opens_s": opens, "duration_s_advised": advised}
-
-
-def served_name(cfg) -> str:
-    extra = cfg.engine.extra.get(cfg.engine.name) or {}
-    return str(extra.get("served_model_name") or cfg.engine.model)
 
 
 def parser():
@@ -393,6 +411,9 @@ def parse_args(argv=None):
         p.error("--server must be a port from 1 to 65535")
     if not Path(args.workdir).is_dir():
         p.error(f"--workdir {args.workdir} is not a directory; name the one holding configs/ and data/")
+    results = Path(args.workdir, args.results_dir)
+    if results.exists() and (not results.is_dir() or any(results.iterdir())):
+        p.error(f"--results-dir {args.results_dir} is not empty; give each confirm a fresh, empty one")
     return args
 
 
@@ -418,15 +439,13 @@ def main(argv=None) -> int:
             print(f"CONFIRM FAIL at {name}")
         return outcome["passed"]
 
-    if not record_phase("config", phase_config(args, results, base)):
+    outcome, cfg, spec = phase_config(args, results, base)
+    if not record_phase("config", outcome):
         return 1
-    sets = [*base, "hardware.launcher=attach", f"mode.concurrency={args.agents}"]
-    sets += ["allow_unverified=true"] if args.allow_unverified else []
-    cfg = loader.load(args.run_yaml, sets)[0]
-    outcome, trace = phase_data(cfg, args.allow_unverified)
+    outcome, trace = phase_data(cfg)
     if not record_phase("data", outcome):
         return 1
-    served = served_name(cfg)
+    served = spec.served_name
     try:
         outcome = phase_client(args, results, base, served)
     except RuntimeError as e:
@@ -434,11 +453,7 @@ def main(argv=None) -> int:
     if not record_phase("client", outcome):
         return 1
     if args.server is not None:
-        try:
-            headers = launcher.discovery_headers(adapters.get(cfg.engine.name).translate(cfg))
-        except ConfigError as e:
-            record_phase("server", {"passed": False, "detail": f"the yaml's engine block does not translate: {e}"})
-            return 1
+        headers = launcher.discovery_headers(spec)
         if not record_phase("server", phase_server(args.server, served, headers)):
             return 1
         outcome, smoke_run = phase_smoke(args, results, base)

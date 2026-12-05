@@ -1,0 +1,46 @@
+# vLLM against SGLang (qbench xval): Llama 3.1 8B on one GPU replaying Terminal-Bench 2.1 agent sessions (Qwen3.8
+# terminus-2 runs, each step with the counts its server reported) for an hour at 8 agents, back to back, each play
+# salted alike on both engines. It runs an hour because the steady window opens only when the last agent's first play
+# ends, which half an hour left too short (docs/xval.md). The trace resolves under workload.trace_root
+# (QBENCH_TRACE_ROOT).
+# engine.settings=matched pins the KV pool, the scheduler limits and prefix caching on both engines and reads each back
+# from the server's startup log before measuring, so neither runs on a default the other lacks; sampling is pinned.
+model: llama31_8b
+engine:
+  model: meta-llama/Llama-3.1-8B-Instruct
+  dtype: bfloat16
+  tp: 1
+  max_model_len: 131072
+  gpu_util: 0.85
+  settings: matched
+  # Under both engines' own pools at gpu_util 0.85 on an H200 (docs/xval.md), so each holds exactly this.
+  kv_cache_tokens: 819200
+  prefix_caching: true
+  max_running: 64
+  prefill_chunk_tokens: 8192
+  graph_max_batch: 64
+workload:
+  kind: sessions
+  trace: terminalbench89
+  # The window the archived run replayed (docs/xval.md): sessions of 20 steps or more, each to its 39th, cut before a step whose
+  # output passes 49,152 tokens or whose context passes 131,072.
+  min_turns: 20
+  max_turns: 39
+  isl_tokens: 131072
+  osl_tokens: 49152
+  use_recorded_waits: false
+  stratified: true
+  salt_run: xval
+mode:
+  mode: serve
+  load: closed
+  concurrency: 8
+  duration_s: 3600
+  warmup: 0
+  reset_prefix_cache: true
+  exact_output_length: true
+  temperature: 0.0
+  pin_sampling: true
+  timeout: 10000
+hardware:
+  visible_devices: '0'

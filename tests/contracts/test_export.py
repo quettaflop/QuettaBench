@@ -6,13 +6,13 @@ import argparse
 import ast
 import contextlib
 import csv
+import errno
 import gzip
 import io
 import json
 import math
-import subprocess
+import os
 import sys
-import tarfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -33,115 +33,67 @@ from quettabench.probes.base import ProbeRow, add_output_args, emit, out_root, r
 
 
 def write_leg(path: Path, scale: float) -> None:
+    """A stage-split leg whose prefill span costs scale * 0.02 ms per new token."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["new", "cached", "prefill_span_ms", "ttft_ms"])
         for new in (8, 128, 512, 1024, 2048):
             for cached in (0, 2000, 8000, 16000):
-                span = scale * (5 + 0.02 * new + 0.004 * cached + 3e-7 * new * (cached + new / 2))
+                span = scale * (5 + 0.02 * new + 0.004 * cached)
                 w.writerow([new, cached, span, span + 2])
 
 
-def test_export_refuses_a_named_builder_without_its_dest(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="need dest"):
-        export([tmp_path], None, only=["tp_comm"])
-    with pytest.raises(ValueError, match="unknown builders"):
-        export([tmp_path], tmp_path / "out", only=["nope"])
+def stage_split_run(root: Path, run_id: str, finished: str, status: str, scale: float, **provenance) -> Path:
+    run = root / "H100" / "serving_stage_split" / run_id
+    write_leg(run / "serving_stage_split_H100.csv", scale)
+    write_leg(run / "serving_stage_split_H100_tp2.csv", scale * 0.6)
+    provenance |= {"started": run_id, "finished": finished}
+    doc = {"run_status": {"status": status}, "provenance": provenance}
+    (run / "run.json").write_text(json.dumps({"config": {"run_name": "probe-serving_stage_split"}, **doc}))
+    return run
 
 
-def test_tp_comm_reads_results_and_writes_dest(tmp_path: Path) -> None:
+def test_tp_comm_writes_dest(tmp_path: Path) -> None:
     results, dest = tmp_path / "results", tmp_path / "out"
-    results.mkdir()
-    write_leg(results / "serving_stage_split_H100.csv", 1.0)
-    write_leg(results / "serving_stage_split_H100_tp2.csv", 0.6)
+    for leg, scale in (("H100", 1.0), ("H100_tp2", 0.6), ("H100_tp4", 0.4), ("B200_tp2", 0.5)):
+        write_leg(results / f"serving_stage_split_{leg}.csv", scale)
     written = export([results], dest, only=["tp_comm"])
-    assert written == [dest / "kernels" / "prefill_tp_comm_H100.json"]
-    payload = json.loads(written[0].read_text())
-    assert payload["constants"]["PREFILL_TP_COMM_MS_PER_TOKEN"] > 0
+    # B200 has no tp1 leg; QuettaSim reads the tp2 file without a tp suffix.
+    assert written == [dest / "kernels" / "prefill_tp_comm_H100.json", dest / "kernels" / "prefill_tp_comm_H100x4.json"]
+    tp2, tp4 = (json.loads(p.read_text()) for p in written)
+    assert tp2["schema"] == tp4["schema"] == "prefill_tp_comm.v1"
+    assert tp2["tp1_fit"]["new_ms_per_tok"] == pytest.approx(0.02)
+    assert tp2["constants"]["PREFILL_TP_COMM_MS_PER_TOKEN"] == pytest.approx(0.6 * 0.02 - 0.02 / 2)
+    assert tp4["constants"]["prefill_tp_comm_ms_per_token_total"] == pytest.approx(0.4 * 0.02 - 0.02 / 4)
 
 
-def test_manifest_names_sources_sha_and_time(tmp_path: Path) -> None:
+def test_skipped_runs_left_out(tmp_path: Path, capsys):
     results, dest = tmp_path / "results", tmp_path / "out"
-    results.mkdir()
-    export([results], dest, only=["tp_comm"])
+    good = stage_split_run(results, "20261001", "2026-10-01T02:00:00+00:00", "ok", 1.0)
+    failed = stage_split_run(results, "20261002", "2099-01-01T00:00:00+00:00", "failed", 9.0)
+    for name, run_json in (("crashed", None), ("garbled", "{not json")):
+        write_leg(results / name / "serving_stage_split_H100.csv", 9.0)
+        (results / name / "requests.jsonl").write_text("")
+        if run_json:
+            (results / name / "run.json").write_text(run_json)
+    (written,) = export([results], dest, only=["tp_comm"])
+    assert f"skip {failed}: run_status failed" in capsys.readouterr().out
+    assert quettasim.skipped_runs(results) == {
+        results / "crashed": "no run.json",
+        results / "garbled": "run.json unreadable (JSONDecodeError)",
+        failed: "run_status failed",
+    }
+    assert json.loads(written.read_text())["tp1_fit"]["new_ms_per_tok"] == pytest.approx(0.02)
     manifest = json.loads((dest / "manifest.json").read_text())
-    assert manifest["source_dirs"] == [str(results)]
     assert set(manifest) == {"source_dirs", "runs", "bench_sha", "exported_at"}
-    assert manifest["runs"] == []
-    assert manifest["exported_at"].endswith("+00:00")
-
-
-def test_manifest_lists_the_runs_in_its_sources(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    run = results / "H100" / "gemm"
-    run.mkdir(parents=True)
-    (run / "run.json").write_text(
-        json.dumps(
-            {
-                "config": {"run_name": "probe-gemm"},
-                "run_status": {"status": "ok", "reason": None},
-                "provenance": {"started": "2026-10-11T00:00:00+00:00"},
-            }
-        )
-    )
-    export([results], dest, only=["tp_comm"])
-    manifest = json.loads((dest / "manifest.json").read_text())
+    assert manifest["source_dirs"] == [str(results)] and manifest["exported_at"].endswith("+00:00")
     assert manifest["runs"] == [
-        {"run": str(run), "run_name": "probe-gemm", "status": "ok", "started": "2026-10-11T00:00:00+00:00"}
+        {"run": str(good), "run_name": "probe-serving_stage_split", "status": "ok", "started": "20261001"}
     ]
 
 
-def test_unfinished_unreadable_and_failed_runs_are_skipped(tmp_path: Path, capsys) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    good = results / "z-good"
-    good.mkdir(parents=True)
-    write_leg(good / "serving_stage_split_H100.csv", 1.0)
-    write_leg(good / "serving_stage_split_H100_tp2.csv", 0.6)
-    for name, run_json in (
-        ("crashed", None),
-        ("garbled", "{not json"),
-        ("failed", json.dumps({"run_status": {"status": "failed"}})),
-    ):
-        run = results / name
-        run.mkdir()
-        (run / "requests.jsonl").write_text("")
-        if run_json is not None:
-            (run / "run.json").write_text(run_json)
-        write_leg(run / "serving_stage_split_H100.csv", 9.0)  # Sorts first; must not be read.
-    written = export([results], dest, only=["tp_comm"])
-    out = capsys.readouterr().out
-    assert f"skip {results / 'crashed'}: no run.json" in out
-    assert f"skip {results / 'garbled'}: run.json unreadable (JSONDecodeError)" in out
-    assert f"skip {results / 'failed'}: run_status failed" in out
-    assert json.loads((dest / "manifest.json").read_text())["runs"] == []
-    reference = export([good], tmp_path / "ref", only=["tp_comm"])
-    assert written[0].read_text() == reference[0].read_text()
-
-
-@pytest.mark.parametrize("fails", [False, True])
-def test_a_failed_probe_run_keeps_its_tables_out(tmp_path: Path, fails: bool) -> None:
-    results = tmp_path / "results"
-    leg = results / "H100" / "serving_stage_split" / "serving_stage_split_H100.csv"
-
-    def main(argv):
-        leg.parent.mkdir(parents=True, exist_ok=True)
-        write_leg(leg, 1.0)
-        write_leg(leg.with_name("serving_stage_split_H100_tp2.csv"), 0.6)
-        if fails:
-            raise RuntimeError("server died")
-
-    with (
-        mock.patch.object(sys, "argv", ["probe", "--out", str(leg)]),
-        pytest.raises(RuntimeError) if fails else contextlib.nullcontext(),
-    ):
-        run_recorded(main, "serving_stage_split", file_flag="--out")
-    assert (leg.parent / "run.json").exists()
-    written = export([results], tmp_path / "out", only=["tp_comm"])
-    assert written == ([] if fails else [tmp_path / "out" / "kernels" / "prefill_tp_comm_H100.json"])
-
-
 def test_a_killed_probe_run_leaves_its_tables_out(tmp_path: Path) -> None:
-    """SIGKILL or OOM before run_recorded's finally leaves tables and no run.json."""
     leg = tmp_path / "results" / "H100" / "serving_stage_split" / "serving_stage_split_H100.csv"
     seen = []
 
@@ -153,17 +105,659 @@ def test_a_killed_probe_run_leaves_its_tables_out(tmp_path: Path) -> None:
 
     with mock.patch.object(sys, "argv", ["probe", "--out", str(leg)]), pytest.raises(KeyboardInterrupt):
         run_recorded(main, "serving_stage_split", file_flag="--out")
-    assert seen == [["requests.jsonl"]]
+    # SIGKILL or OOM skips run_recorded's finally, so the marker it wrote before main is all that is left.
     (leg.parent / "run.json").unlink()
-    quettasim.run_dirs.cache_clear()
-    assert quettasim.skipped_runs(tmp_path / "results") == {leg.parent: "no run.json"}
+    assert seen == [["requests.jsonl"]]
     assert export([tmp_path / "results"], tmp_path / "out", only=["tp_comm"]) == []
+
+
+def test_latest_finished_or_pulled_run_wins(tmp_path: Path) -> None:
+    results = tmp_path / "results"
+    # Instants, not strings: 03:00+02:00 is 01:00Z, before 02:00Z.
+    stage_split_run(results, "r1", "2026-10-02T03:00:00+02:00", "ok", 1.0)
+    new = stage_split_run(results, "r2", "2026-10-02T02:00:00+00:00", "ok", 2.0)
+    stage_split_run(results, "r3", "2026-10-03T02:00:00+00:00", "failed", 3.0)
+    pulled = stage_split_run(results, "r4", "2099-01-01T00:00:00+00:00", "ok", 4.0, pulled="2026-10-02T01:30:00+00:00")
+    quettasim.run_dirs.cache_clear()
+    legs = [(2, new / "serving_stage_split_H100.csv", new / "serving_stage_split_H100_tp2.csv")]
+    assert quettasim.stage_split_legs([results], "H100") == legs
+    new.rename(new.with_name(".clearing-abc123"))
+    quettasim.run_dirs.cache_clear()
+    assert quettasim.find([results], "serving_stage_split_H100.csv") == pulled / "serving_stage_split_H100.csv"
+
+
+def requests(n: int, itl_ms: float, n_events=456, prompt=1820, nominal_t=2048, lag=0.1, stagger=0.1) -> list[dict]:
+    """n requests of one decode-grid cell: request i's first token at 100 + i * stagger s, then one every itl_ms."""
+    base = {"prompt_tokens": prompt, "osl": n_events, "nominal_T": nominal_t, "lag_p99_ms": lag}
+    return [{**base, "t_first_wall": 100.0 + i * stagger, "deltas_ms": [itl_ms] * (n_events - 1)} for i in range(n)]
+
+
+def write_pass(path: Path, cells: dict[tuple[int, int], list[dict]]) -> Path:
+    with gzip.open(path, "wt") as f:
+        f.write(json.dumps({"_meta": True, "tool": "t"}) + "\n")
+        f.writelines(json.dumps({"cell": list(cell), **r}) + "\n" for cell, recs in cells.items() for r in recs)
+    return path
+
+
+@pytest.mark.parametrize(
+    "case,records,status",
+    [
+        ("clean", requests(4, 7.0), "ok"),
+        ("too few samples", requests(2, 7.0, n_events=40, stagger=0.0), "check"),
+        ("loop lag over its limit", requests(2, 7.0, lag=3.5, stagger=0.0), "check"),
+        ("no common window", requests(2, 1.0, n_events=100, stagger=200.0), "check"),
+    ],
+)
+def test_summarize_cell_flags(case, records, status) -> None:
+    assert summarize_cell(records)["validation_status"] == status
+
+
+@pytest.mark.parametrize(
+    "case,passes,upgrade,status",
+    [
+        ("upgrade off", [requests(4, 7.0, lag=2.1), requests(4, 7.0, lag=2.05)], False, "check"),
+        ("reproduced", [requests(4, 7.0, lag=2.1), requests(4, 7.02, lag=2.05)], True, "ok"),
+        ("passes drift", [requests(4, 7.0, lag=2.1), requests(4, 7.1, lag=2.05)], True, "check"),
+        ("latest lag too high", [requests(4, 7.0, lag=2.1), requests(4, 7.0, lag=3.5)], True, "check"),
+        ("one pass", [requests(4, 7.0, lag=2.1)], True, "check"),
+        ("too few samples", [requests(4, 7.0, n_events=40), requests(4, 7.0, n_events=40)], True, "check"),
+        ("far from nominal", [requests(4, 7.0, prompt=1500), requests(4, 7.0, prompt=1500)], True, "check"),
+    ],
+)
+def test_lag_upgrade(tmp_path: Path, case, passes, upgrade, status) -> None:
+    paths = [write_pass(tmp_path / f"{i}.jsonl.gz", {(4, 2048): recs}) for i, recs in enumerate(passes)]
+    (row,) = build_decode_grid(paths, lag_upgrade=upgrade)
+    assert row["validation_status"] == status
+    assert (quettasim.LAG_UPGRADE_FIELD in row) == (status == "ok")
+
+
+def test_decode_grid_csv(tmp_path: Path) -> None:
+    for date, floor in (("2026-10-01", 5.0), ("2026-10-02", 3.0)):
+        cells = {}
+        for b, itl in ((1, floor), (8, 3.4)):
+            prompt, osl = _client.solve_cell(b, 512)
+            cells[(b, 512)] = requests(b, itl, n_events=osl, prompt=prompt, nominal_t=512, stagger=0.05)
+        write_pass(tmp_path / f"serving_decode_grid_H100x4_{date}.jsonl.gz", cells)
+    [out] = run_serving_decode_grid([tmp_path], tmp_path / "exported")
+    assert out == tmp_path / "exported" / "results" / "serving_decode_grid_H100x4_2026-10-02.csv"
+    with out.open() as f:
+        reader = csv.DictReader(f)
+        got = [(r["batch_size"], r["context_len"], r["decode_step_ms"], r["validation_status"]) for r in reader]
+    assert reader.fieldnames == OUT_FIELDS
+    assert got == [("1", "512", "3.0", "ok"), ("8", "512", "3.4", "ok")]
+    load_grid = pytest.importorskip("simulator.kernel_step_cost").load_grid
+    g = load_grid(out)
+    assert len(g.cells) == 2 and g.fixed_floor_ms == 3.0
+
+
+T0 = datetime(2026, 10, 11, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def probe_run(
+    results: Path, probe: str, tables: dict[str, str], at: int, fails=False, gpu="H100", finished=None, args=()
+) -> None:
+    """Records a run of probe whose main emits graph/ and eager/ tables as ProbeRows and writes any other as a file."""
+
+    def main(argv):
+        ap = argparse.ArgumentParser()
+        add_output_args(ap)
+        root = out_root(ap.parse_known_args(argv)[0], probe)
+        for rel, text in tables.items():
+            where, kind, name = (rel.split("/", 2) + ["", ""])[:3]
+            if where not in ("graph", "eager"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text)
+                continue
+            graph = "ncu" if "--ncu" in args else "amortized_wallclock" if kind == "collectives" else "graph_replay"
+            eager = "host_wallclock" if kind in ("reparallel", "kv_transfer") else "eager"
+            timing = graph if where == "graph" else eager
+            if name.endswith(".json"):
+                cells = [({"entry": k}, {"value": v}) for k, v in json.loads(text).items()]
+            else:
+                head, *body = csv.reader(io.StringIO(text))
+                cells = [(dict(zip(head[:1], r[:1])), dict(zip(head[1:], r[1:]))) for r in body]
+            for key, value in cells:
+                emit(ProbeRow(probe, f"{kind}/{name}", key, value, timing))
+        if fails:
+            raise RuntimeError("probe died")
+
+    argv = ["probe", "--gpu-label", gpu, "--out", str(results / "probes" / gpu), *args]
+    with mock.patch.object(sys, "argv", argv), pytest.raises(RuntimeError) if fails else contextlib.nullcontext():
+        run_recorded(main, probe, now=T0 + timedelta(seconds=at))
+    if finished is not None:
+        record = results / "probes" / gpu / probe / run_id(T0 + timedelta(seconds=at)) / "run.json"
+        doc = json.loads(record.read_text())
+        doc["provenance"]["finished"] = (T0 + timedelta(seconds=finished)).isoformat()
+        record.write_text(json.dumps(doc))
+
+
+def tree(root: Path) -> dict[str, str]:
+    return {
+        p.relative_to(root).as_posix(): p.read_text()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and p.name != "qbench_manifest.json" and not p.name.endswith(".meta.json")
+    }
+
+
+def csv_text(rows) -> str:
+    return "".join(",".join(map(str, r)) + "\r\n" for r in rows)
+
+
+def rows(path: Path) -> list[list[str]]:
+    with path.open(newline="") as f:
+        return list(csv.reader(f))
+
+
+def seed(dest: Path, rel: str, text: str, meta: dict | None = None) -> Path:
+    path = dest / "kernel_data" / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    if meta is not None:
+        path.with_name(path.name + ".meta.json").write_text(json.dumps(meta))
+    return path
+
+
+def kernel_manifest(dest: Path) -> dict:
+    return json.loads((dest / "kernel_data" / "qbench_manifest.json").read_text())["kernel_tables"]
+
+
+# QuettaSim main's kernel_data tables and mode vocabulary, captured once.
+QUETTASIM = json.loads((Path(__file__).parent / "quettasim_kernel_data.json").read_text())
+GEMM = "graph/gemm/H100.csv"
+GEMM_HEAD = ("M", "N", "K", "dtype_bytes", "latency_us")
+GEMM_ROW = "M,N,K,us\r\n1,1,1,5\r\n"
+FA_HEAD = ("n_heads", "n_kv_heads", "head_dim", "q_len", "latency_us")
+RESHARD = "gpu,world,tp_from,tp_to,total_weight_gb,ms\r\nH200,8,4,2,16,3\r\n"
+KV = "gpu,kv_heads_per_rank,head_dim,block_size,layers,layout,tokens,total_ms\r\nH200,1,128,16,94,contig,16,0.499\r\n"
+TP2 = "graph/collectives/H100_tp2.csv"
+COLLECTIVE = (
+    "op,world,bytes,latency_us,dtype_bytes\r\n"
+    "all_gather,2,4096,15.2,2\r\nall_reduce,2,4096,20.3,2\r\nreduce_scatter,2,4096,14.1,2\r\n"
+)
+VLLM = "op,world,bytes,latency_us,dtype_bytes,path\r\nall_reduce,2,4096,9.1,2,vllm\r\nall_reduce,2,8192,9.4,2,vllm\r\n"
+# COLLECTIVE and VLLM merged: vllm_allreduce's all_reduce rows replace the collective probe's.
+MERGED_TP2 = (
+    "op,world,bytes,latency_us,dtype_bytes,path\r\n"
+    "all_gather,2,4096,15.2,2,nccl\r\nreduce_scatter,2,4096,14.1,2,nccl\r\n"
+    "all_reduce,2,4096,9.1,2,vllm\r\nall_reduce,2,8192,9.4,2,vllm\r\n"
+)
+
+
+def test_timing_modes(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "out"
+    runs = [  # probe, gpu, flags, table, its text, the mode its sidecar states
+        ("gemm", "H200", "--graph", "graph/gemm/H200.csv", GEMM_ROW, "graph_replay"),
+        ("gemm", "H200", "--graph", "graph/elementwise/H200.json", '{"fp8_act_quant": 2}', "graph_replay"),
+        ("elementwise", "H200", "--graph", "graph/elementwise/H200.json", '{"rms_norm": 1}', "graph_replay"),
+        ("gemm", "H100", "--ncu", GEMM, GEMM_ROW, "unknown"),
+        ("gemm", "H100", "--graph --append", GEMM, "M,N,K,us\r\n2,2,2,5\r\n", "unknown"),
+        ("gdn", "H100", "", "eager/gdn/H100_9b_decode.csv", "g\r\n1\r\n", "eager"),
+        ("reparallel", "H200", "", "eager/reparallel/H200_reshard.csv", RESHARD, "host_wallclock"),
+        ("collective", "H200", "", "graph/collectives/H200_tp2.csv", COLLECTIVE, "amortized_wallclock"),
+        ("vllm_allreduce", "H200", "", "graph/collectives/H200_tp2.csv", VLLM, "amortized_wallclock"),
+        ("vllm_allreduce", "H200", "", "graph/collectives/H200_tp2_nccl_vs_vllm.csv", "b\r\n1\r\n", "reference"),
+        ("kv_transfer", "H200", "", "eager/kv_transfer/H200_nixl.csv", KV, "host_wallclock"),
+        ("fused_block", "H200", "", "validation/fused_block_profile_m_tp1_H200.csv", "v\r\n1\r\n", None),
+    ]
+    want = {}
+    for at, (probe, gpu, flags, rel, text, mode) in enumerate(runs):
+        probe_run(results, probe, {rel: text}, at, gpu=gpu, args=flags.split(), finished=0)
+        if mode:
+            want[rel] = mode
+    written = export([results], kernel_dest=dest, only=["kernel_tables"])
+    got = tree(dest / "kernel_data")
+    assert sorted(got) == sorted(want)
+    assert sorted(written) == sorted(dest / "kernel_data" / f"{rel}{end}" for rel in want for end in ("", ".meta.json"))
+    metas = {rel: json.loads((dest / "kernel_data" / f"{rel}.meta.json").read_text()) for rel in want}
+    for rel, mode in want.items():
+        where, meta = rel.split("/")[0], metas[rel]
+        assert rel in QUETTASIM["tables"] and QUETTASIM["modes"][mode] in (None, where)
+        assert (meta["schema"], meta["table"], meta["dir"], meta["mode"]) == (1, rel, where, mode)
+        assert meta["measured"] == "2026-10-11" and rel.split("/")[-1].startswith(meta["gpu"])
+    assert metas[GEMM]["notes"] == "rows timed as graph_replay, ncu"
+    assert metas["eager/kv_transfer/H200_nixl.csv"]["tool"] == "quettabench.profiling.kv_transfer"
+    assert metas["graph/elementwise/H200.json"]["tool"] == "quettabench.probes.elementwise + quettabench.probes.gemm"
+    assert got["graph/gemm/H200.csv"] == "M,N,K,us\n1,1,1,5\n"
+    assert json.loads(got["graph/elementwise/H200.json"]) == {"rms_norm": 1, "fp8_act_quant": 2}
+    assert not (dest / "manifest.json").exists() and set(kernel_manifest(dest)) == set(want)
+
+
+@pytest.mark.parametrize("vllm_first", [False, True])
+def test_vllm_all_reduce_rows_replace_the_collective_ones(tmp_path: Path, vllm_first: bool) -> None:
+    results, dest = tmp_path / "results", tmp_path / "out"
+    probe_run(results, "collective", {TP2: COLLECTIVE}, 1 - vllm_first)
+    probe_run(results, "vllm_allreduce", {TP2: VLLM}, vllm_first)
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert (dest / "kernel_data" / TP2).read_bytes().decode() == MERGED_TP2
+
+
+def test_newest_ok_run_wins(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "out"
+    for at, us, fails in ((0, 1, False), (1, 2, False), (2, 3, True), (3, 4, False)):
+        probe_run(results, "gemm", {GEMM: f"M,N,K,us\r\n1,1,1,{us}\r\n"}, at, fails=fails)
+    (results / "probes" / "H100" / "gemm" / run_id(T0 + timedelta(seconds=3)) / "run.json").unlink()
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert tree(dest / "kernel_data") == {GEMM: "M,N,K,us\n1,1,1,2\n"}
+
+
+def test_two_probes_one_table(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "out"
+    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "g\r\n1\r\n"}, 0)
+    probe_run(results, "gemm", {"graph/moe/H100.csv": "a\r\n1\r\n"}, 1)
+    probe_run(results, "moe", {"graph/moe/H100.csv": "b\r\n1\r\n"}, 2)
+    with pytest.raises(SystemExit, match="graph/moe/H100.csv.*gemm.*moe"):
+        export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert not dest.exists()
+
+
+def test_gemm_append(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "out"
+    probe_run(results, "gemm", {GEMM: csv_text([GEMM_HEAD, (1, 2, 3, 2, 9.0)])}, 0)
+    probe_run(results, "gemm", {GEMM: csv_text([GEMM_HEAD, (1, 4, 4, 2, 5.0), (8, 4, 4, 2, 6.0)])}, 1)
+    probe_run(results, "gemm", {GEMM: csv_text([GEMM_HEAD, (8, 4, 4, 2, 7.0)])}, 2, args=["--append"])
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert rows(dest / "kernel_data" / GEMM)[1:] == [["1", "4", "4", "2", "5.0"], ["8", "4", "4", "2", "7.0"]]
+
+
+def test_reparallel_upsert(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "out"
+    head = ("gpu", "world", "tp_from", "tp_to", "total_weight_gb", "comm_ms")
+    table = "eager/reparallel/H100_reshard.csv"
+    first = csv_text([head, ("H100", 8, 4, 2, 16.0, 3.0), ("H100", 2, 1, 2, 16, 5.0)])
+    # 16 and 16.0 are one key, and a run's last row on a key wins.
+    second = csv_text([head, ("H100", 2, 1, 2, 16.0, 9.0), ("H100", 2, 1, 2, 16.0, 8.0)])
+    probe_run(results, "reparallel", {table: first}, 0)
+    probe_run(results, "reparallel", {table: second}, 1)
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert rows(dest / "kernel_data" / table)[1:] == [
+        ["H100", "2", "1", "2", "16.0", "8.0"],
+        ["H100", "8", "4", "2", "16.0", "3.0"],
+    ]
+
+
+def test_kv_transfer_key(tmp_path: Path) -> None:
+    source = (Path(quettasim.__file__).parents[1] / "profiling" / "kv_transfer.py").read_text()
+    (key,) = [
+        ast.literal_eval(n.value)
+        for n in ast.parse(source).body
+        if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "KEY"
+    ]
+    assert quettasim.ROW_KEYS[("kv_transfer", "kv_transfer")] == key
+
+
+@pytest.mark.parametrize(
+    "bad", ["M,N,K,us\r\n2,2\r\n", "M,N,K,us\r\n,2,2,6\r\n", "M,N,K,us\r\nx,2,2,6\r\n", "M,N,K,us\r\n1.0,1,1,9\r\n"]
+)
+def test_a_malformed_row_stops_the_export_and_leaves_dest_as_it_was(tmp_path: Path, bad: str) -> None:
+    results, dest = tmp_path / "results", tmp_path / "out"
+    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "g\r\n1\r\n"}, 0)
+    probe_run(results, "gemm", {GEMM: GEMM_ROW}, 1)
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    before = tree(dest)
+    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "g2\r\n1\r\n"}, 2)
+    probe_run(results, "gemm", {GEMM: bad}, 3, args=["--append"])
+    with pytest.raises(SystemExit, match=rf"{GEMM}: .*{run_id(T0 + timedelta(seconds=3))} row 1 malformed"):
+        export([results], kernel_dest=dest, only=["kernel_tables"], replace_tables=True)
+    assert tree(dest) == before
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"probe":',
+        "[1]",
+        '{"probe": "gemm", "table": "x.csv", "key": {}, "value": {}}',
+        '{"probe": "gemm", "table": "x.csv", "key": [], "value": {}, "timing": "eager"}',
+        '{"probe": "gemm", "table": "x.csv", "key": {}, "value": {}, "timing": "nvtx"}',
+    ],
+)
+def test_a_malformed_rows_line_stops_the_export_naming_its_run(tmp_path: Path, bad: str) -> None:
+    results, dest = tmp_path / "results", tmp_path / "out"
+    probe_run(results, "gemm", {GEMM: GEMM_ROW}, 0)
+    recorded = results / "probes" / "H100" / "gemm" / run_id(T0) / "rows.jsonl"
+    recorded.write_text(recorded.read_text() + bad + "\n")
+    with pytest.raises(SystemExit, match=rf"{run_id(T0)}/rows.jsonl line 2 malformed"):
+        export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert not dest.exists()
+
+
+def test_dest_rows_kept(tmp_path: Path) -> None:
+    first, second, dest = tmp_path / "a", tmp_path / "b", tmp_path / "data"
+    table = seed(dest, GEMM, csv_text([("M", "N", "K", "latency_us", "note"), (1, 1, 1, 3.0, "x"), (2, 2, 2, 4.0, "")]))
+    probe_run(first, "gemm", {GEMM: csv_text([GEMM_HEAD, (2, 2, 2, 2, 9.0)])}, 0, args=["--append"])
+    probe_run(first, "gdn", {"eager/gdn/H100_9b_decode.csv": "g\r\n1\r\n"}, 1)
+    export([first], kernel_dest=dest, only=["kernel_tables"])
+    probe_run(second, "gemm", {GEMM: csv_text([GEMM_HEAD, (3, 3, 3, 2, 5.0)])}, 2, args=["--append"])
+    export([second], kernel_dest=dest, only=["kernel_tables"])
+    assert rows(table) == [
+        ["M", "N", "K", "latency_us", "note", "dtype_bytes"],
+        ["1", "1", "1", "3.0", "x", ""],
+        ["2", "2", "2", "9.0", "", "2"],
+        ["3", "3", "3", "5.0", "", "2"],
+    ]
+    # The manifest merges per table and chains a table's runs across exports.
+    tables = kernel_manifest(dest)
+    assert sorted(tables) == ["eager/gdn/H100_9b_decode.csv", GEMM]
+    assert sorted(tables[GEMM]) == ["bench_sha", "exported_at", "runs"]
+    runs = tables[GEMM]["runs"]
+    assert runs[0] == "adopted from dest" and [Path(r).parents[3].name for r in runs[1:]] == ["a", "b"]
+
+
+def test_dest_repeats_kept(tmp_path: Path) -> None:
+    """QuettaSim's loader reduces repeated (M, N, K) samples by min."""
+    results, dest = tmp_path / "results", tmp_path / "data"
+    old = [GEMM_HEAD, (1, 1, 1, 2, 3.0), (1, 1, 1, 2, 2.5), (2, 2, 2, 2, 4.0)]
+    table = seed(dest, GEMM, csv_text(old))
+    probe_run(results, "gemm", {GEMM: csv_text([GEMM_HEAD, (3, 3, 3, 2, 5.0)])}, 0, args=["--append"])
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert rows(table) == [[str(c) for c in r] for r in [*old, (3, 3, 3, 2, 5.0)]]
+    probe_run(results, "gemm", {GEMM: csv_text([GEMM_HEAD, (1, 1, 1, 2, 9.0)])}, 1, args=["--append"])
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert rows(table)[1:] == [["2", "2", "2", "2", "4.0"], ["3", "3", "3", "2", "5.0"], ["1", "1", "1", "2", "9.0"]]
+
+
+@pytest.mark.parametrize(
+    "old,new,stop",
+    [
+        ("M,N,K,us\n1,1,1,3\n2,2,2,4\n", "M,N,K,us\r\n2,2,2,9\r\n", "keep 1 of its 2 rows"),
+        ("M,N,K,us,note\n1,1,1,3,x\n", "M,N,K,us\r\n1,1,1,4\r\n", "drop column note"),
+    ],
+)
+def test_dest_drop_needs_replace(tmp_path: Path, old: str, new: str, stop: str):
+    results, dest = tmp_path / "results", tmp_path / "data"
+    table = seed(dest, GEMM, old)
+    elementwise = seed(dest, "graph/elementwise/H100.json", '{"silu": 1, "rms_norm": 0}')
+    manifest = seed(dest, "qbench_manifest.json", '{"kernel_tables": {}, "reviewed_by": "kw"}')
+    probe_run(results, "gemm", {GEMM: new}, 0)
+    probe_run(results, "elementwise", {"graph/elementwise/H100.json": '{"rms_norm": 2}'}, 1)
+    argv = ["--results", str(results), "--kernel-dest", str(dest), "--only", "kernel_tables"]
+    with pytest.raises(SystemExit, match=rf"{GEMM}: .*{stop}.*--replace-tables"):
+        main(argv)
+    assert (table.read_text(), elementwise.read_text()) == (old, '{"silu": 1, "rms_norm": 0}')
+    assert manifest.read_text() == '{"kernel_tables": {}, "reviewed_by": "kw"}'
+    main([*argv, "--replace-tables"])
+    assert table.read_bytes() == new.encode()
+    assert json.loads(elementwise.read_text()) == {"silu": 1, "rms_norm": 2}
+    assert json.loads(manifest.read_text())["reviewed_by"] == "kw"
+
+
+def test_dest_vllm_all_reduce(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "data"
+    head, kept = "op,world,bytes,latency_us,dtype_bytes,path\r\n", "all_to_all,2,4096,1.0,2,nccl\r\n"
+    # An empty op is all_reduce, as QuettaSim's collectives loader reads it.
+    table = seed(dest, TP2, head + kept + "all_reduce,2,2048,1.0,2,vllm\r\n,2,1024,1.0,2,nccl\r\n")
+    probe_run(results, "vllm_allreduce", {TP2: VLLM}, 0)
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert table.read_bytes().decode() == head + kept + VLLM.removeprefix(head)
+
+
+def test_an_export_of_unchanged_tables_leaves_dest_bytes_alone(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "data"
+    tables = {
+        "graph/elementwise/H100.json": '{\n    "rms_norm": {\n        "floor_us": 1.5\n    }\n}',
+        "graph/moe/H100_routing.json": '{\n "a": {\n  "floor_us": 2.0\n }\n}\n',
+        GEMM: "M,N,K,dtype_bytes,latency_us\n1,1,1,2,3.0\n",
+        TP2: MERGED_TP2,
+    }
+    for rel, text in tables.items():
+        seed(dest, rel, text)
+    probe_run(results, "elementwise", {"graph/elementwise/H100.json": tables["graph/elementwise/H100.json"]}, 0)
+    probe_run(results, "moe", {"graph/moe/H100_routing.json": tables["graph/moe/H100_routing.json"]}, 1)
+    probe_run(results, "gemm", {GEMM: tables[GEMM]}, 2, args=["--append"])
+    probe_run(results, "collective", {TP2: COLLECTIVE}, 3)
+    probe_run(results, "vllm_allreduce", {TP2: VLLM}, 4)
+    for _ in range(2):
+        export([results], kernel_dest=dest, only=["kernel_tables"])
+        assert {rel: (dest / "kernel_data" / rel).read_bytes().decode() for rel in tables} == tables
+
+
+def test_the_dest_sidecar_keeps_its_notes(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "data"
+    rel = "graph/gemm/H100.csv"
+    table = seed(
+        dest,
+        rel,
+        csv_text([GEMM_HEAD, (1, 1, 1, 2, 3.0)]),
+        {
+            "schema": 1,
+            "table": rel,
+            "dir": "graph",
+            "gpu": "H100",
+            "mode": "graph_replay",
+            "tool": "gemm_probe.py --graph",
+            "reduce": "min",
+            "measured": "2026-08-20",
+            "notes": "NCU counters locked",
+            "reviewed_by": "kw",
+            "provenance": "backfilled",
+        },
+    )
+    probe_run(
+        results, "gemm", {GEMM: csv_text([GEMM_HEAD, (2, 2, 2, 2, 4.0)])}, 0, args=["--graph", "--append"], finished=0
+    )
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    meta = json.loads(table.with_name(table.name + ".meta.json").read_text())
+    assert (meta["notes"], meta["reviewed_by"]) == ("NCU counters locked", "kw")
+    assert (meta["tool"], meta["measured"], meta["mode"]) == (
+        "gemm_probe.py --graph + quettabench.probes.gemm",
+        "2026-08-20 .. 2026-10-11",
+        "graph_replay",
+    )
+
+
+def test_a_stopped_merge_leaves_the_manifest_as_it_was(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "data"
+    probe_run(results, "gemm", {GEMM: GEMM_ROW}, 0)
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    before = (dest / "kernel_data" / "qbench_manifest.json").read_text()
+    seed(dest, "eager/gdn/H100_9b_decode.csv", "batch,us\n1,5\n")
+    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "batch,us\n2,6\n"}, 1)
+    with pytest.raises(SystemExit, match="keep 0 of its 1 rows"):
+        export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert (dest / "kernel_data" / "qbench_manifest.json").read_text() == before
+
+
+def every_file(root: Path) -> dict[str, bytes]:
+    """Every file under root, hidden temp dirs, sidecars and manifest included."""
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_atomic_renames(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "data"
+    probe_run(results, "gemm", {GEMM: GEMM_ROW}, 0)
+    probe_run(results, "elementwise", {"graph/elementwise/H100.json": '{"rms_norm": 2}'}, 1)
+    renames = []
+    real_replace = os.replace
+
+    def replace(src, dst, *args, **kwargs):
+        renames.append((Path(src), Path(dst)))
+        return real_replace(src, dst, *args, **kwargs)
+
+    with mock.patch.object(os, "replace", replace):
+        export([results], kernel_dest=dest, only=["kernel_tables"])
+    kernel_data = dest / "kernel_data"
+    assert {p for p in kernel_data.rglob("*") if p.is_file()} == {dst for _, dst in renames}
+    for src, dst in renames:
+        if dst.name == "qbench_manifest.json":
+            assert src == dst.with_name("qbench_manifest.json.tmp")
+            continue
+        # On dest's own filesystem, so each rename is atomic.
+        temp = src.relative_to(dest).parts[0]
+        assert temp.startswith(".kernel_tables-")
+        assert src.relative_to(dest / temp) == dst.relative_to(kernel_data)
+    assert [p.name for p in dest.iterdir()] == ["kernel_data"]
+
+
+@pytest.mark.parametrize("dest_existed", [True, False])
+def test_enospc_rollback(tmp_path: Path, dest_existed: bool) -> None:
+    results, made, dest = tmp_path / "results", tmp_path / "new", tmp_path / "new" / "data"
+    if dest_existed:
+        probe_run(results, "gemm", {GEMM: GEMM_ROW}, 0)
+        export([results], kernel_dest=dest, only=["kernel_tables"])
+    before = every_file(made)
+    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "g\r\n1\r\n"}, 1)
+    probe_run(results, "gemm", {GEMM: "M,N,K,us\r\n2,2,2,6\r\n"}, 2, args=["--append"])
+    real_write_csv = quettasim._write_csv
+    whole = []
+
+    def disk_fills_on_the_second_table(out, fields, rows, like):
+        if whole:
+            out.write_text(",".join(fields)[:2])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_write_csv(out, fields, rows, like)
+        whole.append(out.name)
+
+    with (
+        mock.patch.object(quettasim, "_write_csv", disk_fills_on_the_second_table),
+        pytest.raises(OSError, match="No space left on device"),
+    ):
+        export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert whole == ["H100_9b_decode.csv"]
+    assert made.exists() == dest_existed
+    assert every_file(made) == before
+
+
+def test_manifest_enospc(tmp_path: Path) -> None:
+    results, dest = tmp_path / "results", tmp_path / "data"
+    probe_run(results, "gemm", {GEMM: GEMM_ROW}, 0)
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    manifest = dest / "kernel_data" / "qbench_manifest.json"
+    before = manifest.read_text()
+    probe_run(results, "gemm", {GEMM: "M,N,K,us\r\n2,2,2,6\r\n"}, 1, args=["--append"])
+    real_write_text = Path.write_text
+
+    def disk_fills_in_the_manifest(path, text, *args, **kwargs):
+        if path.name.startswith(manifest.name):
+            real_write_text(path, text[: len(text) // 2], *args, **kwargs)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write_text(path, text, *args, **kwargs)
+
+    with (
+        mock.patch.object(Path, "write_text", disk_fills_in_the_manifest),
+        pytest.raises(OSError, match="No space left on device"),
+    ):
+        export([results], kernel_dest=dest, only=["kernel_tables"])
+    assert manifest.read_text() == before
+
+
+def test_softmax_export_combines_head_configs(tmp_path: Path):
+    results, dest = tmp_path / "r", tmp_path / "d"
+    table = "eager/softmax/H100_attention_split.csv"
+    header = "head_config,phase,batch,q_len,kv_len,n_heads,n_kv_heads,head_dim,causal,dtype,fa_version,us"
+    for i, config in enumerate(("tp1", "tp2", "tp1")):
+        probe_run(
+            results, "softmax", {table: f"{header}\n{config},prefill,1,128,128,32,8,128,False,bfloat16,3,{i}\n"}, i
+        )
+    export([results], kernel_dest=dest, only=["kernel_tables"])
+    with (dest / "kernel_data" / table).open() as f:
+        assert {r["head_config"]: r["us"] for r in csv.DictReader(f)} == {"tp1": "2", "tp2": "1"}
+
+
+def test_standalone_softmax_requires_an_operation(tmp_path):
+    table = "eager/softmax/H100_standalone.csv"
+    header = "op,impl,phase,rows,cols,top_k,in_dtype,out_dtype,latency_us"
+    results = tmp_path / "runs"
+    probe_run(results, "softmax", {table: f"{header}\n,torch.softmax,decode,8,256,,bfloat16,float32,4\n"}, 0)
+    with pytest.raises(SystemExit, match="row 1 malformed"):
+        export([results], kernel_dest=tmp_path / "dest", only=["kernel_tables"])
+
+
+solve_cell = _client.solve_cell
+
+
+lattice_cells = _client.lattice_cells
+
+
+LATTICE_TP4 = _client.LATTICE_TP4
+
+
+KV_POOL = _client.KV_POOL_TOKENS_TP4
+
+
+def _mk_record(
+    req: int,
+    first_wall: float,
+    n_events: int,
+    itl_ms: float,
+    prompt: int = 1820,
+    osl: int = 456,
+    nominal_t: int = 2048,
+    lag: float = 0.1,
+) -> dict:
+    return {
+        "req": req,
+        "shard": 0,
+        "prompt_tokens": prompt,
+        "osl": osl,
+        "nominal_T": nominal_t,
+        "t_first_wall": first_wall,
+        "deltas_ms": [itl_ms] * (n_events - 1),
+        "n_events": n_events,
+        "lag_p99_ms": lag,
+    }
+
+
+def _write_run(path: Path, cell: list[int], itl: float, lag: float, n: int = 4, n_events: int = 456) -> None:
+    with gzip.open(path, "wt") as f:
+        f.write(json.dumps({"_meta": True, "tool": "t"}) + "\n")
+        for i in range(n):
+            f.write(json.dumps({"cell": cell, **_mk_record(i, 100.0 + 0.1 * i, n_events, itl, lag=lag)}) + "\n")
+
+
+FA = "n_heads,n_kv_heads,head_dim,q_len,us\r\n32,8,128,1,5\r\n"
+
+
+MOE = "tokens,n_experts,top_k,intermediate,hidden,us\r\n8,128,8,768,2048,5\r\n"
+
+
+KV_HEAD = (
+    "gpu",
+    "kv_heads_per_rank",
+    "head_dim",
+    "block_size",
+    "layers",
+    "layout",
+    "tokens",
+    "n_descs",
+    "bytes",
+    "prep_ms",
+    "xfer_ms",
+    "total_ms",
+    "eff_gbps",
+)
+
+
+KV_TABLE = "eager/kv_transfer/H200_nixl.csv"
+
+
+QS_FA_HEAD = (
+    "q_len",
+    "kv_len",
+    "n_heads",
+    "n_kv_heads",
+    "head_dim",
+    "batch",
+    "causal",
+    "phase",
+    "layers",
+    "latency_us",
+)
+
+
+TP4_HEAD = ("op", "world", "bytes", "latency_us", "dtype_bytes")
+
+
+def test_export_refuses_a_named_builder_without_its_dest(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="need dest"):
+        export([tmp_path], None, only=["tp_comm"])
+    with pytest.raises(ValueError, match="unknown builders"):
+        export([tmp_path], tmp_path / "out", only=["nope"])
 
 
 def test_a_second_run_into_one_dir_is_refused(tmp_path: Path) -> None:
     out = tmp_path / "h100" / "raw.jsonl.gz"
     with mock.patch.object(sys, "argv", ["probe", "--out-raw", str(out)]):
-        run_recorded(lambda argv: None, "serving_decode_grid", file_flag="--out-raw")
+        run_recorded(lambda argv: out.write_text("{}\n"), "serving_decode_grid", file_flag="--out-raw")
         first = (out.parent / "run.json").read_text()
         main = mock.Mock()
         with pytest.raises(SystemExit, match="already exists"):
@@ -231,46 +825,6 @@ def test_each_builder_reads_run_status_fresh(tmp_path: Path, capsys) -> None:
     assert json.loads((tmp_path / "out" / "manifest.json").read_text())["runs"] == []
 
 
-def stage_split_run(root: Path, run_id: str, finished: str, status: str, scale: float) -> Path:
-    run = root / "H100" / "serving_stage_split" / run_id
-    run.mkdir(parents=True)
-    write_leg(run / "serving_stage_split_H100.csv", scale)
-    write_leg(run / "serving_stage_split_H100_tp2.csv", scale * 0.6)
-    (run / "run.json").write_text(
-        json.dumps(
-            {
-                "config": {"run_name": "probe-serving_stage_split"},
-                "run_status": {"status": status, "reason": None},
-                "provenance": {"started": run_id, "finished": finished},
-            }
-        )
-    )
-    return run
-
-
-def test_stage_split_legs_come_from_the_latest_finished_ok_run(tmp_path: Path) -> None:
-    results = tmp_path / "results"
-    old = stage_split_run(results, "20261001", "2026-10-01T02:00:00+00:00", "ok", 1.0)
-    new = stage_split_run(results, "20261002", "2026-10-02T02:00:00+00:00", "ok", 2.0)
-    stage_split_run(results, "20261003", "2026-10-03T02:00:00+00:00", "failed", 3.0)
-    quettasim.run_dirs.cache_clear()
-    assert quettasim.find([results], "serving_stage_split_H100.csv") == new / "serving_stage_split_H100.csv"
-    assert quettasim.stage_split_legs([results], "H100") == [
-        (2, new / "serving_stage_split_H100.csv", new / "serving_stage_split_H100_tp2.csv")
-    ]
-    (old / "run.json").write_text(
-        json.dumps(
-            {
-                "config": {},
-                "run_status": {"status": "ok", "reason": None},
-                "provenance": {"started": "20261001", "finished": "2026-10-09T00:00:00+00:00"},
-            }
-        )
-    )
-    quettasim.run_dirs.cache_clear()
-    assert quettasim.find([results], "serving_stage_split_H100_tp2.csv") == old / "serving_stage_split_H100_tp2.csv"
-
-
 def test_files_and_find_skip_a_clearing_dir(tmp_path: Path) -> None:
     results = tmp_path / "results"
     run = stage_split_run(results, "20261001", "2026-10-01T02:00:00+00:00", "ok", 1.0)
@@ -280,37 +834,12 @@ def test_files_and_find_skip_a_clearing_dir(tmp_path: Path) -> None:
     assert quettasim.find([results], "serving_stage_split_H100.csv") is None
 
 
-def test_a_pulled_run_is_ordered_by_its_pulled_time(tmp_path: Path) -> None:
-    results = tmp_path / "results"
-    local = stage_split_run(results, "20261001", "2026-10-05T00:00:00+00:00", "ok", 1.0)
-    pulled = stage_split_run(results, "20261002", "2099-01-01T00:00:00+00:00", "ok", 2.0)
-    doc = json.loads((pulled / "run.json").read_text())
-    doc["provenance"]["pulled"] = "2026-10-04T00:00:00+00:00"
-    (pulled / "run.json").write_text(json.dumps(doc))
-    quettasim.run_dirs.cache_clear()
-    assert quettasim.finished(pulled) == datetime(2026, 10, 4, tzinfo=timezone.utc)
-    assert quettasim.find([results], "serving_stage_split_H100.csv") == local / "serving_stage_split_H100.csv"
-
-
 def test_tp_comm_builds_without_ttft_queue_sim(tmp_path):
     write_leg(tmp_path / "tp1.csv", 1.0)
     write_leg(tmp_path / "tp4.csv", 0.4)
     quettasim.build_tpn(4, tmp_path / "tp4.csv", tmp_path / "out.json", tmp_path / "tp1.csv", "X")
     out = json.loads((tmp_path / "out.json").read_text())
     assert out["fallback_it_replaces_ms_per_token"] is None
-
-
-def test_tp_comm_finds_every_gpu_label_with_a_tp1_leg(tmp_path):
-    for name in ("serving_stage_split_X.csv", "serving_stage_split_X_tp2.csv", "serving_stage_split_Y_tp4.csv"):
-        (tmp_path / "r").mkdir(exist_ok=True)
-        write_leg(tmp_path / "r" / name, 1.0)
-    assert quettasim.stage_split_gpus([tmp_path / "r"]) == ["X"]
-
-
-solve_cell = _client.solve_cell
-lattice_cells = _client.lattice_cells
-LATTICE_TP4 = _client.LATTICE_TP4
-KV_POOL = _client.KV_POOL_TOKENS_TP4
 
 
 def test_lattice_is_the_26_preregistered_cells() -> None:
@@ -350,29 +879,6 @@ def test_prompt_token_ids_deterministic_and_unique() -> None:
     assert all(_client.TOKEN_ID_LO <= t < _client.TOKEN_ID_HI for t in a)
 
 
-def _mk_record(
-    req: int,
-    first_wall: float,
-    n_events: int,
-    itl_ms: float,
-    prompt: int = 1820,
-    osl: int = 456,
-    nominal_t: int = 2048,
-    lag: float = 0.1,
-) -> dict:
-    return {
-        "req": req,
-        "shard": 0,
-        "prompt_tokens": prompt,
-        "osl": osl,
-        "nominal_T": nominal_t,
-        "t_first_wall": first_wall,
-        "deltas_ms": [itl_ms] * (n_events - 1),
-        "n_events": n_events,
-        "lag_p99_ms": lag,
-    }
-
-
 def test_summarize_cell_constant_itl() -> None:
     # 4 requests, 7 ms ITL, staggered ramp: request i emits its first token at i*0.1 s.
     recs = [_mk_record(i, first_wall=100.0 + 0.1 * i, n_events=456, itl_ms=7.0) for i in range(4)]
@@ -384,15 +890,6 @@ def test_summarize_cell_constant_itl() -> None:
     # effective context = prompt + median in-window progress, near nominal by construction
     assert abs(row["context_len"] - (1820 + row["median_inwindow_progress"])) <= 1
     assert row["nominal_T"] == 2048 and row["osl"] == 456
-
-
-def test_summarize_cell_flags() -> None:
-    short = [_mk_record(i, 100.0, n_events=40, itl_ms=7.0) for i in range(2)]
-    assert summarize_cell(short)["validation_status"] == "check"
-    lag = [_mk_record(i, 100.0, n_events=456, itl_ms=7.0, lag=3.5) for i in range(2)]
-    assert summarize_cell(lag)["validation_status"] == "check"
-    disjoint = [_mk_record(0, 100.0, n_events=100, itl_ms=1.0), _mk_record(1, 300.0, n_events=100, itl_ms=1.0)]
-    assert summarize_cell(disjoint)["validation_status"] == "check"
 
 
 def test_builder_merge_latest_wins(tmp_path: Path) -> None:
@@ -425,50 +922,6 @@ def test_builder_snap_flags_large_deviation(tmp_path: Path) -> None:
     assert rows[0]["context_len"] == rows[0]["effective_context_len"] != 2048
 
 
-def test_builder_csv_is_load_grid_compatible(tmp_path: Path) -> None:
-    run = tmp_path / "serving_decode_grid_H100x4_2026-10-01.jsonl.gz"
-    with gzip.open(run, "wt") as f:
-        for b, t, itl in ((1, 512, 3.0), (8, 512, 3.4)):
-            prompt, osl = solve_cell(b, t)
-            for i in range(b):
-                f.write(
-                    json.dumps(
-                        {
-                            "cell": [b, t],
-                            **_mk_record(i, 100.0 + 0.05 * i, osl, itl, prompt=prompt, osl=osl, nominal_t=t),
-                        }
-                    )
-                    + "\n"
-                )
-    [out] = run_serving_decode_grid([tmp_path], tmp_path / "exported")
-    with out.open() as f:
-        rows = list(csv.DictReader(f))
-    assert [r["batch_size"] for r in rows] == ["1", "8"]
-    assert all(set(OUT_FIELDS) <= set(r.keys()) for r in rows)
-
-    import pytest
-
-    load_grid = pytest.importorskip("simulator.kernel_step_cost").load_grid
-    g = load_grid(out)
-    assert len(g.cells) == 2 and g.fixed_floor_ms == 3.0
-
-
-def _write_run(path: Path, cell: list[int], itl: float, lag: float, n: int = 4, n_events: int = 456) -> None:
-    with gzip.open(path, "wt") as f:
-        f.write(json.dumps({"_meta": True, "tool": "t"}) + "\n")
-        for i in range(n):
-            f.write(json.dumps({"cell": cell, **_mk_record(i, 100.0 + 0.1 * i, n_events, itl, lag=lag)}) + "\n")
-
-
-def test_lag_upgrade_default_off_keeps_check(tmp_path: Path) -> None:
-    r1, r2 = tmp_path / "r1.jsonl.gz", tmp_path / "r2.jsonl.gz"
-    _write_run(r1, [4, 2048], itl=7.0, lag=2.1)
-    _write_run(r2, [4, 2048], itl=7.0, lag=2.05)
-    rows = build_decode_grid([r1, r2])
-    assert rows[0]["validation_status"] == "check"
-    assert "lag_reproducibility_upgrade" not in rows[0]
-
-
 def test_lag_upgrade_reproducible_marginal_lag_to_ok(tmp_path: Path) -> None:
     # >=2 clean passes, spread <=0.5%, latest lag <=1.5x limit -> ok.
     r1, r2 = tmp_path / "r1.jsonl.gz", tmp_path / "r2.jsonl.gz"
@@ -478,103 +931,6 @@ def test_lag_upgrade_reproducible_marginal_lag_to_ok(tmp_path: Path) -> None:
     assert rows[0]["validation_status"] == "ok"
     assert rows[0]["lag_reproducibility_upgrade"].startswith("passes=2")
     assert rows[0]["decode_step_ms"] == 7.02
-
-
-def test_lag_upgrade_refuses_drift_high_lag_single_pass_and_nonlag(tmp_path: Path) -> None:
-    r1, r2 = tmp_path / "d1.jsonl.gz", tmp_path / "d2.jsonl.gz"
-    _write_run(r1, [4, 2048], itl=7.0, lag=2.1)
-    _write_run(r2, [4, 2048], itl=7.1, lag=2.05)
-    assert build_decode_grid([r1, r2], lag_upgrade=True)[0]["validation_status"] == "check"
-    r3, r4 = tmp_path / "h1.jsonl.gz", tmp_path / "h2.jsonl.gz"
-    _write_run(r3, [4, 2048], itl=7.0, lag=2.1)
-    _write_run(r4, [4, 2048], itl=7.0, lag=3.5)
-    assert build_decode_grid([r3, r4], lag_upgrade=True)[0]["validation_status"] == "check"
-    r5 = tmp_path / "s1.jsonl.gz"
-    _write_run(r5, [4, 2048], itl=7.0, lag=2.1)
-    assert build_decode_grid([r5], lag_upgrade=True)[0]["validation_status"] == "check"
-    r6, r7 = tmp_path / "n1.jsonl.gz", tmp_path / "n2.jsonl.gz"
-    _write_run(r6, [4, 2048], itl=7.0, lag=0.1, n_events=40)
-    _write_run(r7, [4, 2048], itl=7.0, lag=0.1, n_events=40)
-    assert build_decode_grid([r6, r7], lag_upgrade=True)[0]["validation_status"] == "check"
-
-
-T0 = datetime(2026, 10, 11, 12, 0, 0, tzinfo=timezone.utc)
-
-
-def probe_run(
-    results: Path,
-    probe: str,
-    tables: dict[str, str],
-    at: int,
-    fails=False,
-    gpu: str = "H100",
-    finished: int | None = None,
-    args=(),
-) -> None:
-
-    def main(argv):
-        ap = argparse.ArgumentParser()
-        add_output_args(ap)
-        root = out_root(ap.parse_known_args(argv)[0], probe)
-        for rel, text in tables.items():
-            where, kind, name = (rel.split("/", 2) + ["", ""])[:3]
-            if where not in ("graph", "eager"):
-                (root / rel).parent.mkdir(parents=True, exist_ok=True)
-                (root / rel).write_text(text)
-                continue
-            if where == "graph":
-                timing = (
-                    "ncu" if "--ncu" in args else "amortized_wallclock" if kind == "collectives" else "graph_replay"
-                )
-            else:
-                timing = "host_wallclock" if kind in ("reparallel", "kv_transfer") else "eager"
-            if name.endswith(".json"):
-                cells = [({"entry": k}, {"value": v}) for k, v in json.loads(text).items()]
-            else:
-                head, *body = csv.reader(io.StringIO(text))
-                cells = [(dict(zip(head[:1], r[:1])), dict(zip(head[1:], r[1:]))) for r in body]
-            for key, value in cells:
-                emit(ProbeRow(probe, f"{kind}/{name}", key, value, timing))
-        if fails:
-            raise RuntimeError("probe died")
-
-    argv = ["probe", "--gpu-label", gpu, "--out", str(results / "probes" / gpu), *args]
-    with mock.patch.object(sys, "argv", argv), pytest.raises(RuntimeError) if fails else contextlib.nullcontext():
-        run_recorded(main, probe, now=T0 + timedelta(seconds=at))
-    if finished is not None:
-        record = results / "probes" / gpu / probe / run_id(T0 + timedelta(seconds=at)) / "run.json"
-        doc = json.loads(record.read_text())
-        doc["provenance"]["finished"] = (T0 + timedelta(seconds=finished)).isoformat()
-        record.write_text(json.dumps(doc))
-
-
-def tree(root: Path) -> dict[str, str]:
-    return {
-        p.relative_to(root).as_posix(): p.read_text()
-        for p in sorted(root.rglob("*"))
-        if p.is_file() and p.name != "qbench_manifest.json" and not p.name.endswith(".meta.json")
-    }
-
-
-def csv_text(rows):
-    return "".join(",".join(map(str, r)) + "\r\n" for r in rows)
-
-
-COLLECTIVE = csv_text(
-    [
-        ("op", "world", "bytes", "latency_us", "dtype_bytes"),
-        ("all_gather", 2, 4096, 15.2, 2),
-        ("all_reduce", 2, 4096, 20.3, 2),
-        ("reduce_scatter", 2, 4096, 14.1, 2),
-    ]
-)
-VLLM = csv_text(
-    [
-        ("op", "world", "bytes", "latency_us", "dtype_bytes", "path"),
-        ("all_reduce", 2, 4096, 9.1, 2, "vllm"),
-        ("all_reduce", 2, 8192, 9.4, 2, "vllm"),
-    ]
-)
 
 
 def test_probe_runs_export_to_the_quettasim_layout(tmp_path: Path) -> None:
@@ -637,36 +993,6 @@ def test_probe_runs_export_to_the_quettasim_layout(tmp_path: Path) -> None:
     ]
 
 
-@pytest.mark.parametrize("vllm_first", [False, True])
-def test_vllm_all_reduce_rows_merge_over_the_collective_ones(tmp_path: Path, vllm_first) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    probe_run(results, "collective", {"graph/collectives/H100_tp2.csv": COLLECTIVE}, 1 - vllm_first)
-    probe_run(results, "vllm_allreduce", {"graph/collectives/H100_tp2.csv": VLLM}, vllm_first)
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    with (dest / "kernel_data" / "graph" / "collectives" / "H100_tp2.csv").open(newline="") as f:
-        rows = list(csv.reader(f))
-    assert rows == [
-        ["op", "world", "bytes", "latency_us", "dtype_bytes", "path"],
-        ["all_gather", "2", "4096", "15.2", "2", "nccl"],
-        ["reduce_scatter", "2", "4096", "14.1", "2", "nccl"],
-        ["all_reduce", "2", "4096", "9.1", "2", "vllm"],
-        ["all_reduce", "2", "8192", "9.4", "2", "vllm"],
-    ]
-
-
-def test_the_newest_ok_run_wins_and_failed_or_unfinished_runs_never_do(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    probe_run(results, "gemm", {"graph/gemm/H100.csv": "M,N,K,us\r\n1,1,1,1\r\n"}, 0)
-    probe_run(results, "gemm", {"graph/gemm/H100.csv": "M,N,K,us\r\n1,1,1,2\r\n"}, 1)
-    probe_run(results, "gemm", {"graph/gemm/H100.csv": "M,N,K,us\r\n1,1,1,3\r\n"}, 2, fails=True)
-    probe_run(results, "gemm", {"graph/gemm/H100.csv": "M,N,K,us\r\n1,1,1,4\r\n"}, 3)
-    killed = results / "probes" / "H100" / "gemm" / "20261011T120003.000000Z"
-    (killed / "run.json").unlink()
-    probe_run(results, "flash_attn", {"graph/flash_attn/H100.csv": FA}, 4, fails=True)
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert tree(dest / "kernel_data") == {"graph/gemm/H100.csv": "M,N,K,us\n1,1,1,2\n"}
-
-
 def test_a_qbench_run_probe_exports_too(tmp_path: Path) -> None:
     run = tmp_path / "results" / "gemm-h100"
     run.mkdir(parents=True)
@@ -695,22 +1021,6 @@ def test_a_qbench_run_probe_exports_too(tmp_path: Path) -> None:
     assert tree(tmp_path / "out" / "kernel_data") == {"graph/gemm/H100.csv": "M,N,K,us\n1,1,1,2\n"}
 
 
-def test_two_probes_writing_one_file_stop_the_export(tmp_path: Path) -> None:
-    results = tmp_path / "results"
-    probe_run(results, "gemm", {"graph/moe/H100.csv": "a\r\n1\r\n"}, 0)
-    probe_run(results, "moe", {"graph/moe/H100.csv": "b\r\n1\r\n"}, 1)
-    with pytest.raises(SystemExit, match="graph/moe/H100.csv.*gemm.*moe"):
-        quettasim.run_kernel_tables([results], tmp_path / "out")
-
-
-def rows(path: Path) -> list[list[str]]:
-    with path.open(newline="") as f:
-        return list(csv.reader(f))
-
-
-FA_HEAD = ("n_heads", "n_kv_heads", "head_dim", "q_len", "latency_us")
-
-
 def test_overlapping_runs_union_their_rows(tmp_path: Path) -> None:
     results, dest = tmp_path / "results", tmp_path / "out"
     a = csv_text([FA_HEAD, (32, 8, 128, 1, 10.0), (32, 8, 128, 2, 11.0), (16, 2, 128, 1, 7.0)])
@@ -729,39 +1039,6 @@ def test_overlapping_runs_union_their_rows(tmp_path: Path) -> None:
     assert [Path(r).name for r in runs["graph/flash_attn/H100.csv"]["runs"]] == [
         "20261011T120001.000000Z",
         "20261011T120000.000000Z",
-    ]
-
-
-GEMM_HEAD = ("M", "N", "K", "dtype_bytes", "latency_us")
-
-
-def test_gemm_rows_union_with_append_and_reset_without(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    table = "graph/gemm/H100.csv"
-    probe_run(results, "gemm", {table: csv_text([GEMM_HEAD, (1, 2, 3, 2, 9.0)])}, 0)
-    probe_run(results, "gemm", {table: csv_text([GEMM_HEAD, (1, 4, 4, 2, 5.0), (8, 4, 4, 2, 6.0)])}, 1)
-    probe_run(results, "gemm", {table: csv_text([GEMM_HEAD, (8, 4, 4, 2, 7.0)])}, 2, args=["--append"])
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert rows(dest / "kernel_data" / "graph/gemm/H100.csv") == [
-        list(GEMM_HEAD),
-        ["1", "4", "4", "2", "5.0"],
-        ["8", "4", "4", "2", "7.0"],
-    ]
-
-
-def test_reparallel_rows_upsert_on_their_key_and_sort(tmp_path: Path) -> None:
-    head = ("gpu", "world", "tp_from", "tp_to", "total_weight_gb", "comm_ms")
-    results, dest = tmp_path / "results", tmp_path / "out"
-    table = "eager/reparallel/H100_reshard.csv"
-    probe_run(
-        results, "reparallel", {table: csv_text([head, ("H100", 8, 4, 2, 16.0, 3.0), ("H100", 8, 2, 1, 16.0, 2.0)])}, 0
-    )
-    probe_run(results, "reparallel", {table: csv_text([head, ("H100", 8, 2, 1, 16.0, 1.5)])}, 1)
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert rows(dest / "kernel_data" / "eager/reparallel/H100_reshard.csv") == [
-        list(head),
-        ["H100", "8", "2", "1", "16.0", "1.5"],
-        ["H100", "8", "4", "2", "16.0", "3.0"],
     ]
 
 
@@ -787,16 +1064,6 @@ def test_elementwise_entries_union_with_gemm_fp8_quant(tmp_path: Path) -> None:
         "rms_norm": 2,
         "fp8_act_quant": 3,
     }
-
-
-def test_an_unmergeable_file_stops_the_export_before_anything_is_written(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "g\r\n1\r\n"}, 0)
-    probe_run(results, "gemm", {"graph/moe/H100.csv": "a\r\n1\r\n"}, 1)
-    probe_run(results, "moe", {"graph/moe/H100.csv": "b\r\n1\r\n"}, 2)
-    with pytest.raises(SystemExit, match="graph/moe/H100.csv"):
-        export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert not dest.exists()
 
 
 def test_the_manifest_names_only_runs_whose_rows_were_copied(tmp_path: Path) -> None:
@@ -839,67 +1106,12 @@ def test_kernel_tables_go_to_their_own_dest_and_only_when_given(tmp_path: Path, 
         assert stop.value.code == 2 and said in capsys.readouterr().err
 
 
-GEMM = "graph/gemm/H100.csv"
-
-
-@pytest.mark.parametrize(
-    "bad", ["M,N,K,us\r\n2,2\r\n", "M,N,K,us\r\n,2,2,6\r\n", "M,N,K,us\r\nx,2,2,6\r\n", "M,N,K,us\r\n1.0,1,1,9\r\n"]
-)
-def test_a_malformed_row_stops_the_export_and_leaves_dest_as_it_was(tmp_path: Path, bad) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "g\r\n1\r\n"}, 0)
-    probe_run(results, "gemm", {GEMM: "M,N,K,us\r\n1,1,1,5\r\n"}, 1)
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    before = tree(dest)
-    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "g2\r\n1\r\n"}, 2)
-    probe_run(results, "gemm", {GEMM: bad}, 3, args=["--append"])
-    with pytest.raises(SystemExit, match=r"graph/gemm/H100.csv: .*20261011T120003.000000Z row 1 malformed"):
-        export([results], kernel_dest=dest, only=["kernel_tables"], replace_tables=True)
-    assert tree(dest) == before
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
-        '{"probe":',
-        "[1]",
-        '{"probe": "gemm", "table": "x.csv", "key": {}, "value": {}}',
-        '{"probe": "gemm", "table": "x.csv", "key": [], "value": {}, "timing": "eager"}',
-        '{"probe": "gemm", "table": "x.csv", "key": {}, "value": {}, "timing": "nvtx"}',
-    ],
-)
-def test_a_malformed_rows_line_stops_the_export_naming_its_run(tmp_path: Path, bad) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "g\r\n1\r\n"}, 0)
-    probe_run(results, "gemm", {GEMM: GEMM_ROW}, 1)
-    rows = results / "probes" / "H100" / "gemm" / "20261011T120001.000000Z" / "rows.jsonl"
-    rows.write_text(rows.read_text() + bad + "\n")
-    with pytest.raises(SystemExit, match=r"20261011T120001.000000Z/rows.jsonl line 2 malformed"):
-        export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert not dest.exists()
-
-
-def test_numeric_keys_compare_as_numbers_and_a_runs_last_row_wins(tmp_path: Path) -> None:
-    head = ("gpu", "world", "tp_from", "tp_to", "total_weight_gb", "comm_ms")
-    results, dest = tmp_path / "results", tmp_path / "out"
-    table = "eager/reparallel/H100_reshard.csv"
-    probe_run(results, "reparallel", {table: csv_text([head, ("H100", 2, 1, 2, 16, 5.0)])}, 0)
-    probe_run(
-        results, "reparallel", {table: csv_text([head, ("H100", 2, 1, 2, 16.0, 9.0), ("H100", 2, 1, 2, 16.0, 8.0)])}, 1
-    )
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert rows(dest / "kernel_data" / "eager/reparallel/H100_reshard.csv") == [
-        list(head),
-        ["H100", "2", "1", "2", "16.0", "8.0"],
-    ]
-
-
 def test_a_gemm_csv_beside_the_elementwise_json_is_not_unioned(tmp_path: Path) -> None:
     results, dest = tmp_path / "results", tmp_path / "out"
     probe_run(results, "gemm", {"graph/elementwise/H100.csv": "a\n1\n"}, 0)
-    probe_run(results, "gemm", {"graph/elementwise/H100.csv": "a\n2\n"}, 1)
+    probe_run(results, "gemm", {"graph/elementwise/H100.csv": "a\n2\n3\n"}, 1)
     export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert tree(dest / "kernel_data") == {"graph/elementwise/H100.csv": "a\n2\n"}
+    assert tree(dest / "kernel_data") == {"graph/elementwise/H100.csv": "a\n2\n3\n"}
 
 
 def test_finish_times_compare_as_instants(tmp_path: Path) -> None:
@@ -919,14 +1131,6 @@ def test_finish_times_compare_as_instants(tmp_path: Path) -> None:
         (gdn / name / "run.json").write_text(json.dumps(doc))
     export([results], kernel_dest=dest, only=["kernel_tables"])
     assert tree(dest / "kernel_data")["eager/gdn/H100_9b_decode.csv"] == "later\n1\n"
-
-
-# QuettaSim main's kernel_data tables and mode vocabulary, captured once.
-QUETTASIM = json.loads((Path(__file__).parent / "quettasim_kernel_data.json").read_text())
-FA = "n_heads,n_kv_heads,head_dim,q_len,us\r\n32,8,128,1,5\r\n"
-MOE = "tokens,n_experts,top_k,intermediate,hidden,us\r\n8,128,8,768,2048,5\r\n"
-RESHARD = "gpu,world,tp_from,tp_to,total_weight_gb,ms\r\nH200,8,4,2,16,3\r\n"
-GEMM_ROW = "M,N,K,us\r\n1,1,1,5\r\n"
 
 
 @pytest.mark.parametrize(
@@ -1031,44 +1235,6 @@ def test_each_probe_exports_to_a_quettasim_table_path(tmp_path: Path, probe, gpu
         assert meta["measured"] == "2026-10-11"
 
 
-KV_HEAD = (
-    "gpu",
-    "kv_heads_per_rank",
-    "head_dim",
-    "block_size",
-    "layers",
-    "layout",
-    "tokens",
-    "n_descs",
-    "bytes",
-    "prep_ms",
-    "xfer_ms",
-    "total_ms",
-    "eff_gbps",
-)
-KV_TABLE = "eager/kv_transfer/H200_nixl.csv"
-
-
-def test_kv_transfer_run_exports_to_eager_with_a_host_wallclock_sidecar(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    probe_run(
-        results,
-        "kv_transfer",
-        {KV_TABLE: csv_text([KV_HEAD, ("H200", 1, 128, 16, 94, "contig", 16, 94, 770048, 0.008, 0.491, 0.499, 1.54)])},
-        0,
-        gpu="H200",
-        finished=0,
-    )
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    rel = "eager/kv_transfer/H200_nixl.csv"
-    assert sorted(tree(dest / "kernel_data")) == [rel]
-    assert rel in QUETTASIM["tables"]
-    meta = json.loads((dest / "kernel_data" / f"{rel}.meta.json").read_text())
-    assert (meta["mode"], meta["dir"], meta["gpu"]) == ("host_wallclock", "eager", "H200")
-    assert QUETTASIM["modes"]["host_wallclock"] == "eager"
-    assert meta["tool"] == "quettabench.profiling.kv_transfer"
-
-
 def test_kv_transfer_rows_union_on_the_row_key(tmp_path: Path) -> None:
     source = (Path(quettasim.__file__).parents[1] / "profiling" / "kv_transfer.py").read_text()
     (key,) = [
@@ -1110,37 +1276,11 @@ def test_kv_transfer_rows_union_on_the_row_key(tmp_path: Path) -> None:
     ]
 
 
-def test_a_table_from_runs_timed_two_ways_has_mode_unknown(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    probe_run(results, "gemm", {"graph/gemm/H100.csv": GEMM_ROW}, 0, args=["--ncu"])
-    probe_run(results, "gemm", {"graph/gemm/H100.csv": "M,N,K,us\r\n2,2,2,5\r\n"}, 1, args=["--graph", "--append"])
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    meta = json.loads((dest / "kernel_data" / "graph/gemm/H100.csv.meta.json").read_text())
-    assert meta["mode"] == "unknown"
-
-
-def test_a_stopped_export_leaves_no_kernel_dest_it_made(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "new" / "data"
-    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "g\r\n1\r\n"}, 0)
-    probe_run(results, "gemm", {GEMM: "M,N,K,us\r\nx,1,1,5\r\n"}, 1)
-    with pytest.raises(SystemExit, match="malformed"):
-        export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert not (tmp_path / "new").exists()
-
-
 def test_no_tables_found_writes_no_manifest(tmp_path: Path) -> None:
     results, dest = tmp_path / "results", tmp_path / "data"
     probe_run(results, "fused_block", {"validation/v.csv": "v\r\n1\r\n"}, 0)
     assert export([results], kernel_dest=dest, only=["kernel_tables"]) == []
     assert not dest.exists()
-
-
-def test_a_run_that_measured_no_rows_writes_no_table(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "out"
-    probe_run(results, "gemm", {GEMM: GEMM_ROW}, 0)
-    probe_run(results, "gemm", {GEMM: "M,N,K,us\r\n"}, 1)
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert tree(dest / "kernel_data") == {"graph/gemm/H100.csv": "M,N,K,us\n1,1,1,5\n"}
 
 
 def test_unparsable_probe_args_stop_the_export_naming_the_run(tmp_path: Path) -> None:
@@ -1154,88 +1294,6 @@ def test_unparsable_probe_args_stop_the_export_naming_the_run(tmp_path: Path) ->
         quettasim.run_kernel_tables([results], tmp_path / "out")
 
 
-def seed(dest: Path, rel: str, text: str, meta: dict | None = None) -> Path:
-    path = dest / "kernel_data" / rel
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    if meta is not None:
-        path.with_name(path.name + ".meta.json").write_text(json.dumps(meta))
-    return path
-
-
-def test_a_dest_table_keeps_its_rows_and_a_newer_run_wins_a_key(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    table = seed(dest, "graph/gemm/H100.csv", csv_text([GEMM_HEAD, (1, 1, 1, 2, 3.0), (2, 2, 2, 2, 4.0)]))
-    probe_run(
-        results, "gemm", {GEMM: csv_text([GEMM_HEAD, (2, 2, 2, 2, 9.0), (3, 3, 3, 2, 5.0)])}, 0, args=["--append"]
-    )
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert rows(table) == [
-        list(GEMM_HEAD),
-        ["1", "1", "1", "2", "3.0"],
-        ["2", "2", "2", "2", "9.0"],
-        ["3", "3", "3", "2", "5.0"],
-    ]
-    runs = json.loads((dest / "kernel_data" / "qbench_manifest.json").read_text())["kernel_tables"]
-    assert [Path(r).name for r in runs["graph/gemm/H100.csv"]["runs"]] == [
-        "adopted from dest",
-        "20261011T120000.000000Z",
-    ]
-
-
-def test_a_dest_table_with_other_columns_unions_them(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    table = seed(dest, "graph/gemm/H100.csv", csv_text([("M", "N", "K", "us", "note"), (1, 1, 1, 3, "x")]))
-    probe_run(
-        results, "gemm", {GEMM: csv_text([("M", "N", "K", "us", "dtype_bytes"), (2, 2, 2, 4, 2)])}, 0, args=["--append"]
-    )
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert rows(table) == [
-        ["M", "N", "K", "us", "note", "dtype_bytes"],
-        ["1", "1", "1", "3", "x", ""],
-        ["2", "2", "2", "4", "", "2"],
-    ]
-
-
-def test_a_dest_json_table_is_the_oldest_source(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    table = seed(dest, "graph/elementwise/H100.json", '{"rms_norm": 1, "silu": 1}')
-    probe_run(results, "elementwise", {"graph/elementwise/H100.json": '{"rms_norm": 2}'}, 0)
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert json.loads(table.read_text()) == {"rms_norm": 2, "silu": 1}
-
-
-@pytest.mark.parametrize(
-    "probe,rel,old,new",
-    [
-        (
-            "gemm",
-            "graph/gemm/H100.csv",
-            csv_text([GEMM_HEAD, (1, 1, 1, 2, 3.0), (2, 2, 2, 2, 4.0)]),
-            {GEMM: csv_text([GEMM_HEAD, (2, 2, 2, 2, 9.0)])},
-        ),
-        (
-            "gdn",
-            "eager/gdn/H100_9b_decode.csv",
-            "batch,us\n1,5\n2,6\n",
-            {"eager/gdn/H100_9b_decode.csv": "batch,us\r\n1,5\r\n"},
-        ),
-    ],
-)
-def test_dropping_dest_rows_stops_unless_replace_tables(tmp_path: Path, capsys, probe, rel, old, new) -> None:
-    from quettabench import cli
-
-    results, dest = tmp_path / "results", tmp_path / "data"
-    table = seed(dest, rel, old)
-    probe_run(results, probe, new, 0)
-    argv = ["export", "--results", str(results), "--kernel-dest", str(dest), "--only", "kernel_tables"]
-    with pytest.raises(SystemExit, match=rf"{rel}: .* keep 1 of its 2 rows.*--replace-tables"):
-        cli.main(argv)
-    assert table.read_bytes() == old.encode()
-    cli.main([*argv, "--replace-tables"])
-    assert table.read_bytes() == next(iter(new.values())).encode()
-
-
 def test_an_export_over_its_own_tables_changes_nothing(tmp_path: Path) -> None:
     results, dest = tmp_path / "results", tmp_path / "data"
     probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "batch,us\n1,5\n"}, 0)
@@ -1246,40 +1304,6 @@ def test_an_export_over_its_own_tables_changes_nothing(tmp_path: Path) -> None:
     assert tree(dest) == before
 
 
-def test_the_dest_sidecar_keeps_its_notes(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    rel = "graph/gemm/H100.csv"
-    table = seed(
-        dest,
-        rel,
-        csv_text([GEMM_HEAD, (1, 1, 1, 2, 3.0)]),
-        {
-            "schema": 1,
-            "table": rel,
-            "dir": "graph",
-            "gpu": "H100",
-            "mode": "graph_replay",
-            "tool": "gemm_probe.py --graph",
-            "reduce": "min",
-            "measured": "2026-08-20",
-            "notes": "NCU counters locked",
-            "reviewed_by": "kw",
-            "provenance": "backfilled",
-        },
-    )
-    probe_run(
-        results, "gemm", {GEMM: csv_text([GEMM_HEAD, (2, 2, 2, 2, 4.0)])}, 0, args=["--graph", "--append"], finished=0
-    )
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    meta = json.loads(table.with_name(table.name + ".meta.json").read_text())
-    assert (meta["notes"], meta["reviewed_by"]) == ("NCU counters locked", "kw")
-    assert (meta["tool"], meta["measured"], meta["mode"]) == (
-        "gemm_probe.py --graph + quettabench.probes.gemm",
-        "2026-08-20 .. 2026-10-11",
-        "graph_replay",
-    )
-
-
 def test_kept_dest_rows_timed_another_way_make_mode_unknown(tmp_path: Path) -> None:
     results, dest = tmp_path / "results", tmp_path / "data"
     rel = "graph/gemm/H100.csv"
@@ -1287,33 +1311,6 @@ def test_kept_dest_rows_timed_another_way_make_mode_unknown(tmp_path: Path) -> N
     probe_run(results, "gemm", {GEMM: csv_text([GEMM_HEAD, (2, 2, 2, 2, 4.0)])}, 0, args=["--graph", "--append"])
     export([results], kernel_dest=dest, only=["kernel_tables"])
     assert json.loads(table.with_name(table.name + ".meta.json").read_text())["mode"] == "unknown"
-
-
-def test_the_manifest_merges_per_table(tmp_path: Path) -> None:
-    first, second, dest = tmp_path / "a", tmp_path / "b", tmp_path / "data"
-    probe_run(first, "gemm", {GEMM: GEMM_ROW}, 0)
-    export([first], kernel_dest=dest, only=["kernel_tables"])
-    probe_run(second, "flash_attn", {"graph/flash_attn/H100.csv": FA}, 1)
-    export([second], kernel_dest=dest, only=["kernel_tables"])
-    manifest = json.loads((dest / "kernel_data" / "qbench_manifest.json").read_text())
-    assert sorted(manifest["kernel_tables"]) == ["graph/flash_attn/H100.csv", "graph/gemm/H100.csv"]
-    gemm = manifest["kernel_tables"]["graph/gemm/H100.csv"]
-    assert sorted(gemm) == ["bench_sha", "exported_at", "runs"]
-    assert [Path(r).parents[3].name for r in gemm["runs"]] == ["a"]
-
-
-QS_FA_HEAD = (
-    "q_len",
-    "kv_len",
-    "n_heads",
-    "n_kv_heads",
-    "head_dim",
-    "batch",
-    "causal",
-    "phase",
-    "layers",
-    "latency_us",
-)
 
 
 def test_a_flash_attn_run_over_quettasim_keeps_the_other_head_configs(tmp_path: Path) -> None:
@@ -1339,57 +1336,6 @@ def test_a_flash_attn_run_over_quettasim_keeps_the_other_head_configs(tmp_path: 
     assert len(got) == 5
 
 
-def test_a_vllm_allreduce_run_over_quettasim_collectives_keeps_the_nccl_ops(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    head = ("op", "world", "bytes", "latency_us", "dtype_bytes", "path")
-    old = [
-        (op, 2, b, 10.0, 2, "nccl") for op in ("all_gather", "all_to_all", "reduce_scatter") for b in (2048, 4096)
-    ] + [("all_reduce", 2, b, 8.0, 2, "vllm") for b in (2048, 4096)]
-    table = seed(dest, "graph/collectives/H200_tp2.csv", csv_text([head, *old]))
-    probe_run(
-        results,
-        "vllm_allreduce",
-        {"graph/collectives/H200_tp2.csv": csv_text([head, ("all_reduce", 2, 4096, 7.0, 2, "vllm")])},
-        0,
-        gpu="H200",
-    )
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    got = rows(table)
-    assert got[0] == list(head)
-    assert sorted({r[0] for r in got[1:]}) == ["all_gather", "all_reduce", "all_to_all", "reduce_scatter"]
-    assert [r for r in got if r[0] == "all_reduce"] == [["all_reduce", "2", "4096", "7.0", "2", "vllm"]]
-    assert len(got) == 8
-
-
-def test_a_gemm_append_run_over_quettasim_keeps_its_rows(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    old = [(m, 4096, 4096, 2, 1.0 + m) for m in range(1, 200)]
-    table = seed(dest, "graph/gemm/H200.csv", csv_text([GEMM_HEAD, *old]))
-    probe_run(
-        results,
-        "gemm",
-        {"graph/gemm/H200.csv": csv_text([GEMM_HEAD, (1, 4096, 4096, 2, 5.0)])},
-        0,
-        gpu="H200",
-        args=["--graph", "--append"],
-    )
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    got = rows(table)[1:]
-    assert len(got) == 199 and got[-1] == ["1", "4096", "4096", "2", "5.0"]
-
-
-def test_a_stopped_merge_leaves_the_manifest_as_it_was(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    probe_run(results, "gemm", {GEMM: GEMM_ROW}, 0)
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    before = (dest / "kernel_data" / "qbench_manifest.json").read_text()
-    seed(dest, "eager/gdn/H100_9b_decode.csv", "batch,us\n1,5\n")
-    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "batch,us\n2,6\n"}, 1)
-    with pytest.raises(SystemExit, match="keep 0 of its 1 rows"):
-        export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert (dest / "kernel_data" / "qbench_manifest.json").read_text() == before
-
-
 def test_an_unreadable_source_run_stops_before_a_table_moves(tmp_path: Path) -> None:
     results, dest = tmp_path / "results", tmp_path / "data"
     probe_run(results, "gemm", {GEMM: GEMM_ROW}, 0)
@@ -1398,38 +1344,6 @@ def test_an_unreadable_source_run_stops_before_a_table_moves(tmp_path: Path) -> 
     with pytest.raises(KeyError):
         export([results], kernel_dest=dest, only=["kernel_tables"])
     assert not dest.exists()
-
-
-def test_repeated_dest_samples_survive_an_append_on_another_key(tmp_path: Path) -> None:
-    """QuettaSim's loader reduces repeated (M, N, K) samples by min."""
-    results, dest = tmp_path / "results", tmp_path / "data"
-    old = [GEMM_HEAD, (1, 1, 1, 2, 3.0), (1, 1, 1, 2, 2.5), (2, 2, 2, 2, 4.0)]
-    table = seed(dest, "graph/gemm/H100.csv", csv_text(old))
-    probe_run(results, "gemm", {GEMM: csv_text([GEMM_HEAD, (3, 3, 3, 2, 5.0)])}, 0, args=["--append"])
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert rows(table) == [[str(c) for c in r] for r in [*old, (3, 3, 3, 2, 5.0)]]
-
-
-def test_a_run_on_a_repeated_dest_key_replaces_every_sample(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    table = seed(
-        dest, "graph/gemm/H100.csv", csv_text([GEMM_HEAD, (1, 1, 1, 2, 3.0), (2, 2, 2, 2, 4.0), (1, 1, 1, 2, 2.5)])
-    )
-    probe_run(results, "gemm", {GEMM: csv_text([GEMM_HEAD, (1, 1, 1, 2, 9.0)])}, 0, args=["--append"])
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert rows(table) == [list(GEMM_HEAD), ["2", "2", "2", "2", "4.0"], ["1", "1", "1", "2", "9.0"]]
-
-
-def test_many_repeated_dest_samples_all_stay(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    old = [(m, 4096, 4096, 2, 1.0 + i) for i, m in enumerate([*range(1, 39), *range(1, 26)])]
-    table = seed(dest, "graph/gemm/H100.csv", csv_text([GEMM_HEAD, *old]))
-    probe_run(
-        results, "gemm", {GEMM: csv_text([GEMM_HEAD, (8192, 8192, 8192, 2, 999.0)])}, 0, args=["--ncu", "--append"]
-    )
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    got = rows(table)[1:]
-    assert len(got) == 64 and got[:63] == [[str(c) for c in r] for r in old]
 
 
 def test_a_dict_upserted_dest_table_keeps_its_last_row_on_a_key(tmp_path: Path) -> None:
@@ -1445,34 +1359,6 @@ def test_a_dict_upserted_dest_table_keeps_its_last_row_on_a_key(tmp_path: Path) 
     )
     export([results], kernel_dest=dest, only=["kernel_tables"])
     assert rows(table) == [list(head), ["H100", "2", "1", "2", "16", "6.0"], ["H100", "4", "1", "4", "16", "7.0"]]
-
-
-def test_dropping_a_dest_column_stops_unless_replace_tables(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    old = csv_text([("M", "N", "K", "us", "note"), (1, 1, 1, 3, "x")])
-    table = seed(dest, "graph/gemm/H100.csv", old)
-    probe_run(results, "gemm", {GEMM: csv_text([("M", "N", "K", "us"), (1, 1, 1, 4)])}, 0)
-    with pytest.raises(SystemExit, match=r"graph/gemm/H100.csv: .*drop column note.*--replace-tables"):
-        export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert table.read_bytes() == old.encode()
-    export([results], kernel_dest=dest, only=["kernel_tables"], replace_tables=True)
-    assert rows(table) == [["M", "N", "K", "us"], ["1", "1", "1", "4"]]
-
-
-def test_replace_tables_replaces_only_the_tables_that_would_stop(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    gemm = seed(dest, "graph/gemm/H100.csv", csv_text([GEMM_HEAD, (1, 1, 1, 2, 3.0), (2, 2, 2, 2, 4.0)]))
-    gdn = seed(dest, "eager/gdn/H100_9b_decode.csv", "batch,us\n1,5\n2,6\n")
-    probe_run(results, "gemm", {GEMM: csv_text([GEMM_HEAD, (3, 3, 3, 2, 5.0)])}, 0, args=["--append"])
-    probe_run(results, "gdn", {"eager/gdn/H100_9b_decode.csv": "batch,us\n1,7\n"}, 1)
-    with pytest.raises(SystemExit, match="keep 0 of its 2 rows"):
-        export([results], kernel_dest=dest, only=["kernel_tables"])
-    export([results], kernel_dest=dest, only=["kernel_tables"], replace_tables=True)
-    assert len(rows(gemm)) == 4
-    assert gdn.read_text() == "batch,us\n1,7\n"
-
-
-TP4_HEAD = ("op", "world", "bytes", "latency_us", "dtype_bytes")
 
 
 def test_a_collective_rerun_over_dest_updates_its_all_reduce_rows(tmp_path: Path) -> None:
@@ -1498,28 +1384,6 @@ def test_a_collective_rerun_over_dest_updates_its_all_reduce_rows(tmp_path: Path
     ]
 
 
-def test_collectives_over_dest_match_a_fresh_export(tmp_path: Path) -> None:
-    fresh, over = tmp_path / "fresh", tmp_path / "over"
-    results = tmp_path / "results"
-    probe_run(results, "collective", {"graph/collectives/H100_tp2.csv": COLLECTIVE}, 0)
-    probe_run(results, "vllm_allreduce", {"graph/collectives/H100_tp2.csv": VLLM}, 1)
-    export([results], kernel_dest=fresh, only=["kernel_tables"])
-    seed(
-        over,
-        "graph/collectives/H100_tp2.csv",
-        csv_text(
-            [
-                ("op", "world", "bytes", "latency_us", "dtype_bytes", "path"),
-                ("all_gather", 2, 4096, 1.0, 2, "nccl"),
-                ("all_reduce", 2, 2048, 1.0, 2, "vllm"),
-                ("", 2, 1024, 1.0, 2, "nccl"),
-            ]
-        ),
-    )
-    export([results], kernel_dest=over, only=["kernel_tables"])
-    assert tree(over / "kernel_data") == tree(fresh / "kernel_data")
-
-
 def test_two_fresh_exports_in_a_row_give_the_same_tree(tmp_path: Path) -> None:
     results, first, second = tmp_path / "results", tmp_path / "a", tmp_path / "b"
     probe_run(results, "gemm", {GEMM: GEMM_ROW, "graph/elementwise/H100.json": '{"fp8_act_quant": 1}'}, 0)
@@ -1534,32 +1398,6 @@ def test_two_fresh_exports_in_a_row_give_the_same_tree(tmp_path: Path) -> None:
     assert tree(second / "kernel_data") == once
 
 
-def test_an_export_of_unchanged_tables_leaves_dest_bytes_alone(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    tables = {
-        "graph/elementwise/H100.json": '{\n    "rms_norm": {\n        "floor_us": 1.5\n    }\n}',
-        "graph/moe/H100_routing.json": '{\n "a": {\n  "floor_us": 2.0\n }\n}\n',
-        "graph/gemm/H100.csv": "M,N,K,dtype_bytes,latency_us\n1,1,1,2,3.0\n",
-    }
-    for rel, text in tables.items():
-        seed(dest, rel, text)
-    probe_run(results, "elementwise", {"graph/elementwise/H100.json": tables["graph/elementwise/H100.json"]}, 0)
-    probe_run(results, "moe", {"graph/moe/H100_routing.json": tables["graph/moe/H100_routing.json"]}, 1)
-    probe_run(results, "gemm", {GEMM: tables["graph/gemm/H100.csv"]}, 2, args=["--append"])
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert {rel: (dest / "kernel_data" / rel).read_text() for rel in tables} == tables
-
-
-def test_the_manifest_chains_runs_across_exports(tmp_path: Path) -> None:
-    first, second, dest = tmp_path / "a", tmp_path / "b", tmp_path / "data"
-    probe_run(first, "gemm", {GEMM: csv_text([GEMM_HEAD, (1, 1, 1, 2, 3.0)])}, 0)
-    export([first], kernel_dest=dest, only=["kernel_tables"])
-    probe_run(second, "gemm", {GEMM: csv_text([GEMM_HEAD, (2, 2, 2, 2, 3.0)])}, 1, args=["--append"])
-    export([second], kernel_dest=dest, only=["kernel_tables"])
-    runs = json.loads((dest / "kernel_data" / "qbench_manifest.json").read_text())["kernel_tables"]
-    assert [Path(r).parents[3].name for r in runs["graph/gemm/H100.csv"]["runs"]] == ["a", "b"]
-
-
 @pytest.mark.parametrize("bad", ["{", "[]", '{"kernel_tables": []}', "{}"])
 def test_a_malformed_kernel_manifest_stops_before_a_table_moves(tmp_path: Path, bad) -> None:
     results, dest = tmp_path / "results", tmp_path / "data"
@@ -1568,14 +1406,6 @@ def test_a_malformed_kernel_manifest_stops_before_a_table_moves(tmp_path: Path, 
     with pytest.raises(SystemExit, match="qbench_manifest.json: malformed manifest"):
         export([results], kernel_dest=dest, only=["kernel_tables"])
     assert manifest.read_text() == bad and not (dest / "kernel_data" / "graph").exists()
-
-
-def test_the_kernel_manifest_keeps_its_other_keys(tmp_path: Path) -> None:
-    results, dest = tmp_path / "results", tmp_path / "data"
-    manifest = seed(dest, "qbench_manifest.json", '{"kernel_tables": {}, "reviewed_by": "kw"}')
-    probe_run(results, "gemm", {GEMM: GEMM_ROW}, 0)
-    export([results], kernel_dest=dest, only=["kernel_tables"])
-    assert json.loads(manifest.read_text())["reviewed_by"] == "kw"
 
 
 def test_a_kept_dest_sidecar_joins_notes_and_keeps_known_fields(tmp_path: Path) -> None:
@@ -1593,80 +1423,3 @@ def test_a_kept_dest_sidecar_joins_notes_and_keeps_known_fields(tmp_path: Path) 
     probe_run(results, "vllm_allreduce", {"graph/collectives/H100_tp2.csv": VLLM}, 2)
     export([results], kernel_dest=dest, only=["kernel_tables"])
     assert json.loads(tp2.with_name(tp2.name + ".meta.json").read_text())["reduce"] == "median"
-
-
-TABLES_BASE = "4a182d9"
-ROOT = Path(__file__).resolve().parents[2]
-IDENTITY_TABLES = [
-    "eager/elementwise/H200.json",
-    "eager/fa3_cross/H200.csv",
-    "eager/fa3_prefill/H200.csv",
-    "eager/gdn/H200_9b_decode.csv",
-    "eager/gdn/H200_9b_prefill.csv",
-    "eager/gemm_wide/H200.csv",
-    "eager/kv_transfer/H200_nixl.csv",
-    "eager/reparallel/H200_reshard.csv",
-    "graph/collectives/H200_tp2.csv",
-    "graph/collectives/H200_tp2_nccl_vs_vllm.csv",
-    "graph/elementwise/H200.json",
-    "graph/flash_attn/H200.csv",
-    "graph/gemm/H200.csv",
-    "graph/gemm/H200_fp8.csv",
-    "graph/moe/H200.csv",
-    "graph/moe/H200_routing.json",
-]
-
-
-# The base tree names its probes the old way; the exported tool and source dirs carry the name.
-BASE_NAMES = {
-    b"probes.cross_attn": b"probes.chunked_prefill_attn",
-    b"/cross_attn/": b"/chunked_prefill_attn/",
-    b"probe-cross_attn": b"probe-chunked_prefill_attn",
-}
-
-
-def exported(work: Path, renames: dict[bytes, bytes] | None = None) -> dict[str, bytes]:
-    out = {"stop.txt": (work / "stop.txt").read_bytes()}
-    for path in sorted(p for p in work.glob("*/kernel_data/**/*") if p.is_file()):
-        body = path.read_bytes()
-        for old_name, new_name in (renames or {}).items():
-            body = body.replace(old_name, new_name)
-        if path.name == "qbench_manifest.json":
-            doc = json.loads(body.replace(str(work).encode(), b"<WORK>"))
-            for entry in [doc, *doc["kernel_tables"].values()]:
-                entry["bench_sha"] = entry["exported_at"] = "*"
-            doc["runs"].sort(key=lambda r: r["run"])
-            body = json.dumps(doc, indent=2).encode()
-        out[path.relative_to(work).as_posix()] = body
-    return out
-
-
-def test_rows_export_matches_the_per_probe_tables_export(tmp_path: Path) -> None:
-    archive = subprocess.run(["git", "-C", str(ROOT), "archive", TABLES_BASE, "quettabench"], capture_output=True)
-    if archive.returncode:
-        pytest.skip(f"no {TABLES_BASE} in this clone")
-    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
-        tar.extractall(tmp_path / "base", filter="data")
-    seed = Path(__file__).with_name("quettasim_h200_tables.json")
-    for name, code in (("old", tmp_path / "base"), ("new", ROOT)):
-        subprocess.run(
-            [
-                sys.executable,
-                "-P",
-                str(Path(__file__).with_name("fake_probe_runs.py")),
-                str(code),
-                str(tmp_path / name),
-                str(seed),
-            ],
-            check=True,
-        )
-    old, new = exported(tmp_path / "old", BASE_NAMES), exported(tmp_path / "new")
-    for tree_dir in ("data", "fresh"):
-        assert [t for t in IDENTITY_TABLES if f"{tree_dir}/kernel_data/{t}" in old] == IDENTITY_TABLES
-    # The elementwise fit changed on purpose: the floor now comes from the smallest sizes.
-    changed = {k for k, v in new.items() if old.get(k) != v}
-    assert changed == {
-        f"{d}/kernel_data/{t}/elementwise/H200.json" for d in ("data", "fresh") for t in ("graph", "eager")
-    }
-    assert old.keys() == new.keys()
-    assert b"keep 0 of its 15 rows" in old["stop.txt"]

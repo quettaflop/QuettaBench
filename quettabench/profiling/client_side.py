@@ -25,6 +25,8 @@ from engine.sim.disagg import Link
 from kernel_composed.types import FrontendParams
 
 from quettabench.engines import launcher
+from quettabench.engines.drivers import has_streamed_output
+from quettabench.metrics.summary import RequestResult, tpot_ms
 
 _SWEEP_PROMPTS = [128, 256, 512, 1024, 2048]
 _CONC_SWEEP = [1, 2, 5, 10, 20, 40]
@@ -32,7 +34,9 @@ _SAMPLES = 3  # Repeats per point, median taken.
 _DECODE_TOKENS = 64  # Enough output tokens for a stable TPOT.
 
 
-def _stream_once(base_url: str, model: str, prompt: str, out_tokens: int = 8) -> tuple[float, float, int]:
+def _stream_once(base_url: str, model: str, prompt: str, out_tokens: int = 8) -> tuple[float, float | None, int]:
+    """TTFT and TPOT in ms, timed as the completions driver times them, and the server's prompt token count. TPOT is
+    None when the server reported fewer than two output tokens, or no completion_tokens."""
     body = json.dumps(
         {
             "model": model,
@@ -46,28 +50,28 @@ def _stream_once(base_url: str, model: str, prompt: str, out_tokens: int = 8) ->
     req = urllib.request.Request(f"{base_url}/completions", data=body, headers={"Content-Type": "application/json"})
     t0 = time.perf_counter()
     first_at = None
-    n = 0
-    prompt_tokens = 0
+    last_at = t0
+    prompt_tokens = output_tokens = 0
     with launcher.urlopen(req) as r:
         for line in r:
-            if not line.startswith(b"data:") or b"[DONE]" in line:
+            data = line[5:].strip() if line.startswith(b"data:") else b""
+            if data in (b"", b"[DONE]"):
                 continue
-            payload = json.loads(line[5:])
-            usage = payload.get("usage")
-            if usage:  # The final usage-only chunk carries no token.
-                prompt_tokens = int(usage.get("prompt_tokens", 0))
-                continue
+            payload = json.loads(data)
+            if usage := payload.get("usage"):
+                prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                output_tokens = int(usage.get("completion_tokens") or 0)
+            # A chunk with choices is a token event, its text empty or not, as the completions driver counts them.
             if not payload.get("choices"):
                 continue
-            now = time.perf_counter()
+            last_at = time.perf_counter()
             if first_at is None:
-                first_at = now
-            n += 1
-    last = time.perf_counter()
-    assert first_at is not None
-    ttft_ms = (first_at - t0) * 1000.0
-    tpot_ms = ((last - first_at) / max(1, n - 1)) * 1000.0 if n > 1 else 0.0
-    return ttft_ms, tpot_ms, prompt_tokens
+                first_at = last_at
+    if first_at is None:
+        raise ValueError("completion stream contained no choices")
+    # The reply ends at its last chunk with choices; the usage chunk, [DONE] and the close come after.
+    timed = RequestResult(success=True, ttft=first_at - t0, e2el=last_at - t0, output_tokens=output_tokens)
+    return (first_at - t0) * 1000.0, tpot_ms(timed), prompt_tokens
 
 
 def _linfit(xs: list[float], ys: list[float]) -> tuple[float, float]:
@@ -84,7 +88,7 @@ def _linfit(xs: list[float], ys: list[float]) -> tuple[float, float]:
 def _concurrency_sweep(a, cost, model):
     """Herds of unique ~512-token prompts."""
 
-    def herd(c: int) -> list[tuple[float, float, int]]:
+    def herd(c: int) -> list[tuple[float, float | None, int]]:
         prompts = [_prompt(512) for _ in range(c)]
         with ThreadPoolExecutor(max_workers=c) as ex:
             return list(ex.map(lambda pr: _stream_once(a.base_url, a.model, pr), prompts))
@@ -180,16 +184,25 @@ def frontend_probe(a):
         tt, tp_, ptoks = zip(
             *[_stream_once(a.base_url, a.model, _prompt(p), out_tokens=_DECODE_TOKENS) for _ in range(_SAMPLES)]
         )
-        ttft, tpot, ptok = st.median(tt), st.median(tp_), int(st.median(ptoks))
+        ttft, ptok = st.median(tt), int(st.median(ptoks))
+        # A reply without a TPOT stays out of the decode fit.
+        tpots = [t for t in tp_ if t is not None]
+        tpot = st.median(tpots) if tpots else None
         compute_prefill = cost.prefill_step_ms([ptok])
         compute_decode = cost.decode_step_ms([ptok])
         y_ttft.append(ttft - compute_prefill)
         X.append(float(ptok))
-        step_resid.append(tpot - compute_decode)
+        if tpot is not None:
+            step_resid.append(tpot - compute_decode)
+        tpot_text = "n/a" if tpot is None else f"{tpot:6.2f}ms"
         print(
             f"  p={ptok:5d}  ttft={ttft:8.1f}ms (compute {compute_prefill:7.1f})  "
-            f"tpot={tpot:6.2f}ms (compute {compute_decode:5.2f})",
+            f"tpot={tpot_text} (compute {compute_decode:5.2f})",
             flush=True,
+        )
+    if not step_resid:
+        raise RuntimeError(
+            "no sweep reply had a TPOT: each reported fewer than two output tokens, or no completion_tokens"
         )
     intercept, slope = _linfit(X, y_ttft)
     floor, rate_n = max(0.0, intercept), max(0.0, slope)
@@ -337,10 +350,15 @@ def chat_stream(proxy_url: str, model: str, text: str, rid: str, max_tokens: int
     first = None
     with launcher.urlopen(req, timeout=3600) as r:
         for line in r:
-            if line.startswith(b"data:") and first is None and b'"content"' in line:
-                first = time.perf_counter()
+            data = line[5:].strip() if line.startswith(b"data:") else b""
+            if first is None and data not in (b"", b"[DONE]"):
+                choices = json.loads(data).get("choices") or []
+                if choices and has_streamed_output(choices[0]):
+                    first = time.perf_counter()
     t1 = time.perf_counter()
-    return {"rid": rid, "client_ttft_ms": ((first or t1) - t0) * 1e3, "wall_ms": (t1 - t0) * 1e3}
+    # A reply with no output has no first token, not one at the stream's close.
+    ttft_ms = None if first is None else (first - t0) * 1e3
+    return {"rid": rid, "client_ttft_ms": ttft_ms, "wall_ms": (t1 - t0) * 1e3}
 
 
 def _loglines(path: Path) -> list[str]:
@@ -429,8 +447,8 @@ def pd_proxy_overhead_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def pd_proxy_overhead_probe(a) -> list[dict]:
-    """One COLS row per scored request."""
+def pd_proxy_overhead_probe(a, emit=None) -> list[dict]:
+    """One COLS row per scored request; emit, when given, gets each row as it is scored."""
     bw, lat, pdu = (float(x) for x in a.link.split(","))
     sim = SimSide(a.device_yaml, a.model_yaml, a.tp, Link(bw, lat, pdu))
     pr = Prompter(a.tokenizer)
@@ -464,7 +482,7 @@ def pd_proxy_overhead_probe(a) -> list[dict]:
             "sim_d_step_ms": round(sd, 1),
             "sim_pull_ms": round(spull, 1),
             "d_resid_ms": round(d_first - sd - spull, 1),
-            "client_ttft_ms": round(client["client_ttft_ms"], 1),
+            "client_ttft_ms": None if client["client_ttft_ms"] is None else round(client["client_ttft_ms"], 1),
         }
         print(
             f"  {phase:5s} c{concurrency:<3} total={total:>7} new_p={new_p:>7} | P {prefill_ms:8.1f} ms "
@@ -472,6 +490,8 @@ def pd_proxy_overhead_probe(a) -> list[dict]:
             f"(step {sd:5.1f} + pull {spull:5.1f}, resid {r['d_resid_ms']:8.1f})",
             flush=True,
         )
+        if emit is not None:
+            emit(r)
         return r
 
     # Unscored warmup: NIXL handshake and cudagraph paths.
@@ -548,13 +568,17 @@ def pd_proxy_overhead_main(argv=None) -> None:
     a = ap.parse_args(argv)
     if not a.out:
         ap.error("--out is required")
-    rows = pd_proxy_overhead_probe(a)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(COLS))
         w.writeheader()
-        w.writerows(rows)
+
+        def write(row):
+            w.writerow(row)
+            fh.flush()
+
+        rows = pd_proxy_overhead_probe(a, emit=write)
     print(f"\nwrote {out} ({len(rows)} rows)")
 
     print("\nresidual fits (ms = floor + slope * tokens), c1:")

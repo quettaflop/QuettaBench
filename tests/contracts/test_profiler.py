@@ -160,6 +160,8 @@ class Profile(unittest.TestCase):
         self.assertEqual(out["sources_run"], ["cost", "kv_transfer"])
         self.assertIn("cost", out)
         self.assertEqual(out["kv_transfer"]["rows"], [{"gpu": "H200", "total_ms": 1.5}])
+        (self.dir / "run.json").write_text(json.dumps(RUN | {"run_status": {"status": "failed", "reason": "killed"}}))
+        self.assertIn("run_status failed", profiler.profile(self.dir, ["kv_transfer"])["errors"]["kv_transfer"])
 
     def test_kernels_reads_the_armed_trace(self):
         write_run(self.dir, "http://127.0.0.1:9")

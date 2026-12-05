@@ -133,10 +133,9 @@ class GdnProbe(Probe):
         a = self.a
         H, K, V = a.value_heads, a.key_dim, a.value_dim
         if a.ncu:
-            us = ncu_min_op_us(_ncu_decode_inner(B, H, K, V), a.ncu_bin, NCU_REPS)
-            if us is None:
-                print(f"  ncu MISS decode B={B}", flush=True)
-            return us
+            return _timing.ncu_or_miss(
+                f"decode B={B}", lambda: ncu_min_op_us(_ncu_decode_inner(B, H, K, V), a.ncu_bin, NCU_REPS)
+            )
         q, k, v, g, beta = mk(B, 1, H, K, V, self.dev, self.dt)
         state = torch.randn(B, H, V, K, device=self.dev, dtype=torch.float32)
         # Serving runs fused_sigmoid_gating_delta_rule_update; the generic rule is the same math.

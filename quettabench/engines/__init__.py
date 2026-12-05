@@ -3,5 +3,6 @@
 from quettabench.engines import (  # noqa: F401  (registers the adapters)
     drivers,
     quettaserve,
+    sglang,
     vllm,
 )

@@ -1,5 +1,6 @@
 """metrics/results.py: run.json and requests.jsonl through one writer."""
 
+import asyncio
 import dataclasses
 import json
 import subprocess
@@ -59,13 +60,14 @@ class RoundTrip(unittest.TestCase):
     def test_rows_and_run_json(self):
         with tempfile.TemporaryDirectory() as td:
             writer = results.RunWriter(Path(td) / "run1", config(), launch_env={"A": "1"})
-            for i in range(3):
+            for i in range(2):
                 writer.append(result(i, ttft_basis="slot"))
+            writer.append(RequestResult(success=False, error="read timed out", error_kind="timeout", request_index=2))
             run = writer.finish({"n": 3}, status="partial", reason="1 of 3 failed")
             on_disk = json.loads((Path(td) / "run1" / "run.json").read_text())
             rows = [json.loads(line) for line in (Path(td) / "run1" / "requests.jsonl").read_text().splitlines()]
         self.assertEqual(on_disk, json.loads(json.dumps(run)))
-        self.assertEqual(on_disk["schema_version"], 1)
+        self.assertEqual(on_disk["schema_version"], 2)
         self.assertEqual(on_disk["run_status"], {"status": "partial", "reason": "1 of 3 failed"})
         self.assertEqual(on_disk["summary"], {"n": 3})
         self.assertIsNone(on_disk["steps"])
@@ -79,8 +81,17 @@ class RoundTrip(unittest.TestCase):
         )
         self.assertTrue(prov["started"] <= prov["finished"])
         self.assertEqual([r["request_index"] for r in rows], [0, 1, 2])
+        self.assertEqual(
+            [(r["success"], r.get("error_kind")) for r in rows], [(True, None), (True, None), (False, "timeout")]
+        )
         self.assertEqual(rows[0]["ttft_basis"], "slot")
         self.assertEqual(rows[0], results.jsonl_row(result(0, ttft_basis="slot")))
+
+    def test_zero_tpot_written(self):
+        # A tool call the server's parser held and released whole: one output chunk, so e2el ends at the first token.
+        held = RequestResult(success=True, ttft=2.0, e2el=2.0, output_tokens=40, usage_reported=True)
+        row = results.jsonl_row(held)
+        self.assertEqual((row["ttft_ms"], row["tpot_ms"], row["e2el_ms"]), (2000.0, 0.0, 2000.0))
 
     def test_set_fields_and_extra_are_written(self):
         r = result(0, ttft_basis="arrival", accepted_tokens=3)
@@ -145,384 +156,180 @@ class RoundTrip(unittest.TestCase):
             results.RunWriter(None, config()).finish({}, status="done")
 
 
+class LongRows(unittest.TestCase):
+    def test_long_row_json(self):
+        n = 3 * results.ROW_SLICE + 7
+        long = result(0, itl=array("d", [0.0012345 + i * 1e-6 for i in range(n)]), chunk_chars=array("q", [3] * n))
+        long.request_metadata = {"source_model": "m", "nested": {"a": [1, 2]}}
+        self.assertEqual(results.row_line(long, probe="p"), json.dumps(results.jsonl_row(long, probe="p")))
+        self.assertEqual(results.row_line({"x": [1] * n}), json.dumps(results.measured_row({"x": [1] * n})))
+
+    def test_rows_encoded_off_loop_in_order(self):
+        n = 2 * results.ROW_SLICE
+        with tempfile.TemporaryDirectory() as td:
+            writer = results.RunWriter(Path(td) / "run1", config())
+
+            async def go():
+                ticks = 0
+
+                async def tick():
+                    nonlocal ticks
+                    while True:
+                        ticks += 1
+                        await asyncio.sleep(0)
+
+                ticker = asyncio.create_task(tick())
+                for i in range(3):
+                    writer.append(result(i, itl=array("d", [0.001] * n)))
+                r = result(3)
+                writer.append(r)
+                r.input_tokens = 999
+                while writer._pending:
+                    await asyncio.sleep(0)
+                ticker.cancel()
+                return ticks
+
+            ticks = asyncio.run(go())
+
+            # A loop that closes with rows unencoded leaves them to the close.
+            async def leave():
+                writer.append(result(4, itl=array("d", [0.001] * n)))
+
+            asyncio.run(leave())
+            writer.finish({"n": 5})
+            rows = [json.loads(line) for line in (Path(td) / "run1" / "requests.jsonl").read_text().splitlines()]
+        self.assertGreater(ticks, 3)
+        self.assertEqual([r["request_index"] for r in rows], [0, 1, 2, 3, 4])
+        self.assertEqual(rows[3]["input_tokens"], 13)
+        self.assertEqual(len(rows[4]["itl_ms"]), n)
+
+
+# Each case: what redact gets and what it returns.
+REDACT = {
+    "secret names in a mapping": (
+        {"HF_TOKEN": "t", "HF_HOME": "/h", "Password": "p", "NCCL_ALGO": "Ring", "keyless": 1},
+        {"HF_TOKEN": "REDACTED", "HF_HOME": "/h", "Password": "REDACTED", "NCCL_ALGO": "Ring", "keyless": 1},
+    ),
+    "authorization headers in an argv": (
+        ["-H", "Authorization: Bearer sk-1", "--header", "authorization:Bearer sk-2", "-H", "Accept: */*"],
+        ["-H", "Authorization: REDACTED", "--header", "authorization: REDACTED", "-H", "Accept: */*"],
+    ),
+    "a secret-named list or mapping is hidden whole": (
+        {"api_key": ["k1", 2, {"token": "t", "n": 1}], "auth": {"user": "u", "n": 1}, "token": [], "secret": {}},
+        {"api_key": "REDACTED", "auth": "REDACTED", "token": [], "secret": {}},
+    ),
+    "an assignment after a comma": ({"env": "A=1,HF_TOKEN=sk"}, {"env": "A=1,HF_TOKEN=REDACTED"}),
+    "an assignment after a comma in an argv": (["-e", "A=1,HF_TOKEN=sk,B=2"], ["-e", "A=1,HF_TOKEN=REDACTED,B=2"]),
+    "a quoted secret assignment": ({"cmd": "export HF_TOKEN='sk x'"}, {"cmd": "export HF_TOKEN=REDACTED"}),
+    "a quoted secret assignment in an argv": (
+        ["sh", "-c", "export HF_TOKEN='sk x' ; vllm serve m"],
+        ["sh", "-c", "export HF_TOKEN=REDACTED ; vllm serve m"],
+    ),
+    "non-string argv items": (["--port", 8000, "--api-key", 123], ["--port", 8000, "--api-key", "REDACTED"]),
+    "name=value items": (
+        ["-e", "HF_TOKEN=hf_x", "-e", "HF_TOKEN", "-e", "HF_HOME=/h", "engine.extra.vllm.api_key=sk"],
+        ["-e", "HF_TOKEN=REDACTED", "-e", "HF_TOKEN", "-e", "HF_HOME=/h", "engine.extra.vllm.api_key=REDACTED"],
+    ),
+    "flag values in both forms": (
+        ["--api-key", "k1", "--hf-token", "t1", "--x-token=t2", "--max-num-batched-tokens", "4096"],
+        ["--api-key", "REDACTED", "--hf-token", "REDACTED", "--x-token=REDACTED", "--max-num-batched-tokens", "4096"],
+    ),
+    "the value after a bare name": (["login", "password", "hunter2"], ["login", "password", "REDACTED"]),
+    "a bare secret name before a flag": (["-e", "HF_TOKEN", "-e", "X=1"], ["-e", "HF_TOKEN", "-e", "X=1"]),
+    "a header after equals": (
+        ["curl", "--header=Authorization: Bearer sk-live", "-H=Cookie: sid=abc", "--header=Accept: */*"],
+        ["curl", "--header=Authorization: REDACTED", "-H=Cookie: REDACTED", "--header=Accept: */*"],
+    ),
+    "header pairs as lists and tuples": (
+        {"headers": [["Authorization", "Bearer sk-live"], ("Accept", "*/*"), ("Cookie", "sid=abc")]},
+        {"headers": [["Authorization", "REDACTED"], ["Accept", "*/*"], ["Cookie", "REDACTED"]]},
+    ),
+    "a command line in any mapping value": (
+        {"cmd": "x --api-key sk --port 1", "note": "it's  plain -- text", "x": {"a": "--hf-token=t1"}},
+        {"cmd": "x --api-key REDACTED --port 1", "note": "it's  plain -- text", "x": {"a": "--hf-token=REDACTED"}},
+    ),
+    "an unbalanced quote": ({"cmd": "x --api-key 'unbalanced"}, {"cmd": "x --api-key REDACTED"}),
+    "a flag without a leading space": (
+        {"a": "--api-key sk-A", "b": "--api-key=sk-B"},
+        {"a": "--api-key REDACTED", "b": "--api-key=REDACTED"},
+    ),
+    "a header or a newline before a flag": (
+        {"c": "-H 'Authorization: Bearer x'", "d": "x\n--api-key y"},
+        {"c": "-H 'Authorization: REDACTED'", "d": "x --api-key REDACTED"},
+    ),
+    "an argv item holding a command": (
+        ["sh", "-c", "vllm serve --api-key sk-1 --port 1", "-H", "Content-Type: application/json"],
+        ["sh", "-c", "vllm serve --api-key REDACTED --port 1", "-H", "Content-Type: application/json"],
+    ),
+    # In free text only a flag hides the next word: "pass the salt" is no secret.
+    "a bare word in free text": (
+        {"note": "Please - pass the salt", "argv": ["--system-prompt", "You are a pass-through bot"]},
+        {"note": "Please - pass the salt", "argv": ["--system-prompt", "You are a pass-through bot"]},
+    ),
+    "a secret assignment without a flag": (
+        {"a": "HF_TOKEN=sk vllm", "b": "export HF_TOKEN=sk; vllm", "c": "HF_HOME=/h vllm"},
+        {"a": "HF_TOKEN=REDACTED vllm", "b": "export HF_TOKEN=REDACTED ; vllm", "c": "HF_HOME=/h vllm"},
+    ),
+    "a json value in an argv keeps unicode and numbers": (
+        ["--hf-overrides", '{"name": "café", "api_key": "sk", "f": 4.0}', "--x", '{"n":  1}'],
+        ["--hf-overrides", '{"name": "café", "api_key": "REDACTED", "f": 4.0}', "--x", '{"n":  1}'],
+    ),
+    "a json value in a command": (
+        {"cmd": """vllm serve --hf-overrides '{"api_key": "sk"}'"""},
+        {"cmd": """vllm serve --hf-overrides '{"api_key": "REDACTED"}'"""},
+    ),
+    "bearer hides the next word": (["Bearer sk"], ["Bearer REDACTED"]),
+    "authorization hides the next word": (
+        {"cmd": "curl -H authorization sk"},
+        {"cmd": "curl -H authorization REDACTED"},
+    ),
+    "an assignment in a command item keeps the rest": (
+        ["-c", "export HF_TOKEN=sk; vllm", "-c", "OPENAI_API_KEY=sk x", "--api-key=a b"],
+        ["-c", "export HF_TOKEN=REDACTED ; vllm", "-c", "OPENAI_API_KEY=REDACTED x", "--api-key=REDACTED"],
+    ),
+    "an assignment in a quoted command": (
+        {"cmd": "sh -c 'OPENAI_API_KEY=sk python -m x'"},
+        {"cmd": "sh -c 'OPENAI_API_KEY=REDACTED python -m x'"},
+    ),
+    "shell punctuation stays its own token": (
+        {"a": "--api-key sk;echo hi", "b": "--token sk && ls | wc -l & x"},
+        {"a": "--api-key REDACTED ; echo hi", "b": "--token REDACTED && ls | wc -l & x"},
+    ),
+    "a header or json mapping value": (
+        {"header": "Authorization: Bearer sk", "obj": '{"api_key": "sk"}', "list": '["--api-key", "sk"]'},
+        {"header": "Authorization: REDACTED", "obj": '{"api_key": "REDACTED"}', "list": '["--api-key", "REDACTED"]'},
+    ),
+    "json-looking text that is not json": (
+        {"plain": '{"n": 1}', "text": "[draft] notes"},
+        {"plain": '{"n": 1}', "text": "[draft] notes"},
+    ),
+    "url credentials": (
+        {"db": "postgres://user:hunter2@db/x", "cmd": "psql postgres://u:pw@h/x --port 1"},
+        {"db": "postgres://user:REDACTED@db/x", "cmd": "psql postgres://u:REDACTED@h/x --port 1"},
+    ),
+}
+SECRET_NAMES = (
+    "AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY OPENAI_API_KEY GITHUB_PAT GOOGLE_CREDENTIALS_FILE SSH_KEY OAUTH api_key "
+    "apiKey api-keys hf_token hfToken HFToken authToken auth_header auth-key authorization Authorization bearer "
+    "bearer_token x-credential my_pat private_key access_key secret_keys encryption_key signing-key passphrase cookie "
+    "Set-Cookie --pass db_pass dbPass --hf-tok api_ke admin_api_ke ssl_keyfile_pass"
+).split()
+PLAIN_NAMES = (
+    "key key_id --num-keys cache_key cache_keys primary_keys routing_key num_key_value_heads prompt_token_ids "
+    "max_num_batched_tokens maxTokens eos_token eosToken pad_token --pad-token bos_token unk_token sep_token cls_token "
+    "mask_token HF_HOME hf_home PATH path patch_size author passes bypass compass_dir ssl_keyfile hf api"
+).split()
+
+
 class Redaction(unittest.TestCase):
-    def test_an_access_key_id_is_secret(self):
-        self.assertTrue(results.secret("AWS_ACCESS_KEY_ID"))
-        self.assertFalse(results.secret("key_id"))
+    def test_secret_names(self):
+        expected = {**dict.fromkeys(SECRET_NAMES, True), **dict.fromkeys(PLAIN_NAMES, False)}
+        self.assertEqual({n: results.secret(n) for n in expected}, expected)
 
-    def test_secret_keys_are_redacted(self):
-        env = {
-            "HF_TOKEN": "t",
-            "HF_HOME": "/h",
-            "OPENAI_API_KEY": "k",
-            "AWS_SECRET": "s",
-            "NCCL_ALGO": "Ring",
-            "CUDA_VISIBLE_DEVICES": "0,1",
-        }
-        self.assertEqual(
-            results.redact(env),
-            {
-                "HF_TOKEN": "REDACTED",
-                "HF_HOME": "/h",
-                "OPENAI_API_KEY": "REDACTED",
-                "AWS_SECRET": "REDACTED",
-                "NCCL_ALGO": "Ring",
-                "CUDA_VISIBLE_DEVICES": "0,1",
-            },
-        )
-
-    def test_names_match_without_case_and_only_as_words(self):
-        kwargs = {
-            "api_key": "k",
-            "hf_token": "t",
-            "Password": "p",
-            "max_num_batched_tokens": 4096,
-            "kv_cache_dtype": "fp8",
-            "keyless": 1,
-        }
-        self.assertEqual(
-            results.redact(kwargs),
-            {
-                "api_key": "REDACTED",
-                "hf_token": "REDACTED",
-                "Password": "REDACTED",
-                "max_num_batched_tokens": 4096,
-                "kv_cache_dtype": "fp8",
-                "keyless": 1,
-            },
-        )
-
-    def test_word_rules(self):
-        names = {
-            "num_key_value_heads": False,
-            "prompt_token_ids": False,
-            "HF_HOME": False,
-            "hf_home": False,
-            "path": False,
-            "author": False,
-            "GITHUB_PAT": True,
-            "auth_header": True,
-            "GOOGLE_CREDENTIALS_FILE": True,
-            "bearer": True,
-            "x-credential": True,
-            "apiKey": True,
-            "AWS_SECRET_ACCESS_KEY": True,
-        }
-        self.assertEqual({n: results.secret(n) for n in names}, names)
-
-    def test_each_listed_name_is_pinned(self):
-        names = {
-            "api_key": True,
-            "hf_token": True,
-            "HF_HOME": False,
-            "num_key_value_heads": False,
-            "prompt_token_ids": False,
-            "authorization": True,
-            "Authorization": True,
-            "bearer_token": True,
-            "my_pat": True,
-            "PATH": False,
-            "patch_size": False,
-            "authToken": True,
-            "hfToken": True,
-            "HFToken": True,
-            "OAUTH": True,
-            "api-keys": True,
-            "eos_token": False,
-            "pad_token": False,
-            "--pad-token": False,
-            "eosToken": False,
-            "bos_token": False,
-            "unk_token": False,
-            "sep_token": False,
-            "cls_token": False,
-            "mask_token": False,
-            "cache_key": False,
-            "routing_key": False,
-            "maxTokens": False,
-            "max_num_batched_tokens": False,
-        }
-        self.assertEqual({n: results.secret(n) for n in names}, names)
-
-    def test_authorization_header_values_are_redacted(self):
-        argv = [
-            "curl",
-            "-H",
-            "Authorization: Bearer sk-live",
-            "--header",
-            "authorization:Bearer sk-2",
-            "-H",
-            "Content-Type: application/json",
-            "http://h:8000/v1",
-        ]
-        self.assertEqual(
-            results.redact(argv),
-            [
-                "curl",
-                "-H",
-                "Authorization: REDACTED",
-                "--header",
-                "authorization: REDACTED",
-                "-H",
-                "Content-Type: application/json",
-                "http://h:8000/v1",
-            ],
-        )
-        self.assertEqual(
-            results.redact({"headers": {"Authorization": "Bearer sk-live", "Content-Type": "application/json"}}),
-            {"headers": {"Authorization": "REDACTED", "Content-Type": "application/json"}},
-        )
-
-    def test_a_secret_named_list_or_mapping_is_redacted_whole(self):
-        self.assertEqual(
-            results.redact(
-                {"api_key": ["k1", 2, {"token": "t", "n": 1}], "auth": {"user": "u", "n": 1}, "token": [], "secret": {}}
-            ),
-            {"api_key": "REDACTED", "auth": "REDACTED", "token": [], "secret": {}},
-        )
-
-    def test_an_assignment_after_a_comma_is_redacted(self):
-        self.assertEqual(results.redact({"env": "A=1,HF_TOKEN=sk"}), {"env": "A=1,HF_TOKEN=REDACTED"})
-        self.assertEqual(results.redact(["-e", "A=1,HF_TOKEN=sk,B=2"]), ["-e", "A=1,HF_TOKEN=REDACTED,B=2"])
-
-    def test_a_quoted_secret_assignment_is_redacted_whole(self):
-        self.assertEqual(results.redact({"cmd": "export HF_TOKEN='sk x'"}), {"cmd": "export HF_TOKEN=REDACTED"})
-        self.assertEqual(
-            results.redact(["sh", "-c", "export HF_TOKEN='sk x' ; vllm serve m"]),
-            ["sh", "-c", "export HF_TOKEN=REDACTED ; vllm serve m"],
-        )
-
-    def test_an_argv_with_non_string_items(self):
-        self.assertEqual(
-            results.redact(["--port", 8000, "--api-key", 123, "--tp", 2]),
-            ["--port", 8000, "--api-key", "REDACTED", "--tp", 2],
-        )
-
-    def test_name_equals_value_items(self):
-        argv = [
-            "docker",
-            "run",
-            "-e",
-            "HF_TOKEN=hf_x",
-            "-e",
-            "HF_TOKEN",
-            "-e",
-            "HF_HOME=/h",
-            "engine.extra.vllm.api_key=sk",
-        ]
-        self.assertEqual(
-            results.redact(argv),
-            [
-                "docker",
-                "run",
-                "-e",
-                "HF_TOKEN=REDACTED",
-                "-e",
-                "HF_TOKEN",
-                "-e",
-                "HF_HOME=/h",
-                "engine.extra.vllm.api_key=REDACTED",
-            ],
-        )
-
-    def test_argv_values_are_redacted_in_both_forms(self):
-        argv = [
-            "vllm",
-            "serve",
-            "/w",
-            "--api-key",
-            "k1",
-            "--hf-token",
-            "t1",
-            "--x-token=t2",
-            "--max-num-batched-tokens",
-            "4096",
-            "--trust-remote-code",
-        ]
-        self.assertEqual(
-            results.redact(argv),
-            [
-                "vllm",
-                "serve",
-                "/w",
-                "--api-key",
-                "REDACTED",
-                "--hf-token",
-                "REDACTED",
-                "--x-token=REDACTED",
-                "--max-num-batched-tokens",
-                "4096",
-                "--trust-remote-code",
-            ],
-        )
-        self.assertEqual(
-            results.redact({"probe_args": "--gpu A100 --api-key k1"}), {"probe_args": "--gpu A100 --api-key REDACTED"}
-        )
-
-    def test_key_names_are_secret_only_after_a_secret_word(self):
-        names = {
-            "--num-keys": False,
-            "cache_keys": False,
-            "primary_keys": False,
-            "api_key": True,
-            "private_key": True,
-            "access_key": True,
-            "secret_keys": True,
-            "auth-key": True,
-            "OPENAI_API_KEY": True,
-            "key": False,
-        }
-        self.assertEqual({n: results.secret(n) for n in names}, names)
-
-    def test_cookie_and_pass_are_secret_words(self):
-        names = {
-            "cookie": True,
-            "Set-Cookie": True,
-            "--pass": True,
-            "db_pass": True,
-            "dbPass": True,
-            "passes": False,
-            "bypass": False,
-            "compass_dir": False,
-        }
-        self.assertEqual({n: results.secret(n) for n in names}, names)
-
-    def test_the_value_after_a_bare_secret_name_is_hidden(self):
-        self.assertEqual(
-            results.redact(["login", "password", "hunter2", "-v"]), ["login", "password", "REDACTED", "-v"]
-        )
-        self.assertEqual(results.redact(["-e", "HF_TOKEN", "-e", "X=1"]), ["-e", "HF_TOKEN", "-e", "X=1"])
-
-    def test_a_header_after_equals_is_redacted(self):
-        self.assertEqual(
-            results.redact(
-                ["curl", "--header=Authorization: Bearer sk-live", "-H=Cookie: sid=abc", "--header=Accept: */*"]
-            ),
-            ["curl", "--header=Authorization: REDACTED", "-H=Cookie: REDACTED", "--header=Accept: */*"],
-        )
-
-    def test_header_pairs_as_lists_and_tuples(self):
-        got = results.redact(
-            {"headers": [["Authorization", "Bearer sk-live"], ("Accept", "*/*"), ("Cookie", "sid=abc")]}
-        )
-        self.assertEqual(got, {"headers": [["Authorization", "REDACTED"], ["Accept", "*/*"], ["Cookie", "REDACTED"]]})
-
-    def test_a_command_line_in_any_mapping_value_is_redacted(self):
-        doc = {
-            "cmd": "vllm serve /w --api-key sk-live --port 8000",
-            "note": "it's  plain -- text",
-            "launch": {"argv": "x --hf-token=t1"},
-        }
-        self.assertEqual(
-            results.redact(doc),
-            {
-                "cmd": "vllm serve /w --api-key REDACTED --port 8000",
-                "note": "it's  plain -- text",
-                "launch": {"argv": "x --hf-token=REDACTED"},
-            },
-        )
-        self.assertEqual(results.redact({"cmd": "x --api-key 'unbalanced"}), {"cmd": "x --api-key REDACTED"})
-
-    def test_a_command_line_without_a_leading_space_is_redacted(self):
-        doc = {"a": "--api-key sk-A", "b": "--api-key=sk-B", "c": "-H 'Authorization: Bearer x'", "d": "x\n--api-key y"}
-        self.assertEqual(
-            results.redact(doc),
-            {
-                "a": "--api-key REDACTED",
-                "b": "--api-key=REDACTED",
-                "c": "-H 'Authorization: REDACTED'",
-                "d": "x --api-key REDACTED",
-            },
-        )
-
-    def test_an_argv_item_holding_a_command_is_redacted(self):
-        self.assertEqual(
-            results.redact(["sh", "-c", "vllm serve --api-key sk-1 --port 1"]),
-            ["sh", "-c", "vllm serve --api-key REDACTED --port 1"],
-        )
-        self.assertEqual(
-            results.redact(["-H", "Content-Type: application/json"]), ["-H", "Content-Type: application/json"]
-        )
-
-    def test_a_bare_word_in_a_command_line_hides_nothing(self):
-        """In free text only a flag hides the next word: "pass the salt" is no secret."""
-        for text in ("Please - pass the salt", "You are a pass-through bot"):
-            self.assertEqual(results.redact({"note": text}), {"note": text})
-            self.assertEqual(results.redact(["--system-prompt", text]), ["--system-prompt", text])
-        self.assertEqual(
-            results.redact({"cmd": "vllm serve m --api-key x"}), {"cmd": "vllm serve m --api-key REDACTED"}
-        )
-
-    def test_a_secret_assignment_without_a_flag_is_redacted(self):
-        self.assertEqual(results.redact({"cmd": "HF_TOKEN=sk vllm serve m"}), {"cmd": "HF_TOKEN=REDACTED vllm serve m"})
-        self.assertEqual(
-            results.redact({"cmd": "export HF_TOKEN=sk; vllm serve"}), {"cmd": "export HF_TOKEN=REDACTED ; vllm serve"}
-        )
-        self.assertEqual(results.redact({"cmd": "HF_HOME=/h vllm serve m"}), {"cmd": "HF_HOME=/h vllm serve m"})
-
-    def test_a_json_value_in_an_argv_is_redacted_as_json(self):
-        self.assertEqual(
-            results.redact(["vllm", "--hf-overrides", '{"api_key": "sk", "n": 1}']),
-            ["vllm", "--hf-overrides", '{"api_key": "REDACTED", "n": 1}'],
-        )
-        self.assertEqual(
-            results.redact({"cmd": """vllm serve --hf-overrides '{"api_key": "sk"}'"""}),
-            {"cmd": """vllm serve --hf-overrides '{"api_key": "REDACTED"}'"""},
-        )
-        self.assertEqual(results.redact(["--x", '{"n":  1}']), ["--x", '{"n":  1}'])
-
-    def test_bearer_and_authorization_hide_the_next_word_in_a_command(self):
-        self.assertEqual(results.redact(["Bearer sk"]), ["Bearer REDACTED"])
-        self.assertEqual(
-            results.redact({"cmd": "curl -H authorization sk http://h"}),
-            {"cmd": "curl -H authorization REDACTED http://h"},
-        )
-
-    def test_an_assignment_in_a_command_item_keeps_the_rest(self):
-        self.assertEqual(
-            results.redact(["sh", "-c", "export HF_TOKEN=sk; vllm serve m"]),
-            ["sh", "-c", "export HF_TOKEN=REDACTED ; vllm serve m"],
-        )
-        self.assertEqual(
-            results.redact(["sh", "-c", "OPENAI_API_KEY=sk python -m x"]),
-            ["sh", "-c", "OPENAI_API_KEY=REDACTED python -m x"],
-        )
-        self.assertEqual(
-            results.redact({"cmd": "sh -c 'OPENAI_API_KEY=sk python -m x'"}),
-            {"cmd": "sh -c 'OPENAI_API_KEY=REDACTED python -m x'"},
-        )
-        self.assertEqual(results.redact(["--api-key=a b"]), ["--api-key=REDACTED"])
-
-    def test_shell_punctuation_stays_its_own_token(self):
-        self.assertEqual(results.redact({"cmd": "--api-key sk;echo hi"}), {"cmd": "--api-key REDACTED ; echo hi"})
-        self.assertEqual(
-            results.redact({"cmd": "--token sk && ls | wc -l & x"}), {"cmd": "--token REDACTED && ls | wc -l & x"}
-        )
-
-    def test_redacted_json_keeps_unicode_and_numbers(self):
-        self.assertEqual(
-            results.redact(["--hf-overrides", '{"name": "café", "api_key": "sk", "f": 4.0}']),
-            ["--hf-overrides", '{"name": "café", "api_key": "REDACTED", "f": 4.0}'],
-        )
-
-    def test_a_header_or_json_mapping_value_is_redacted(self):
-        doc = {
-            "header": "Authorization: Bearer sk",
-            "obj": '{"api_key": "sk"}',
-            "list": '["--api-key", "sk"]',
-            "plain": '{"n": 1}',
-            "text": "[draft] notes",
-        }
-        self.assertEqual(
-            results.redact(doc),
-            {
-                "header": "Authorization: REDACTED",
-                "obj": '{"api_key": "REDACTED"}',
-                "list": '["--api-key", "REDACTED"]',
-                "plain": '{"n": 1}',
-                "text": "[draft] notes",
-            },
-        )
+    def test_redact(self):
+        for case, (given, redacted) in REDACT.items():
+            with self.subTest(case):
+                self.assertEqual(results.redact(given), redacted)
 
     def test_url_credentials_are_redacted(self):
         self.assertEqual(
@@ -537,11 +344,7 @@ class Redaction(unittest.TestCase):
             {"cmd": "psql postgres://u:REDACTED@h/x --port 1"},
         )
 
-    def test_passphrase_and_ssh_encryption_signing_keys_are_secret(self):
-        names = {"passphrase": True, "SSH_KEY": True, "encryption_key": True, "signing-key": True, "routing_key": False}
-        self.assertEqual({n: results.secret(n) for n in names}, names)
-
-    def test_probe_args_and_extra_cmd_reach_no_run_json(self):
+    def test_secrets_in_probe_args_extra_cmd_and_launch_env_reach_no_run_json(self):
         for args in (
             "--api-key sk-AAA",
             "--api-key=sk-BBB",
@@ -556,7 +359,7 @@ class Redaction(unittest.TestCase):
                 run_name="x",
             )
             with tempfile.TemporaryDirectory() as td:
-                results.RunWriter(td, cfg).finish({})
+                results.RunWriter(td, cfg, launch_env={"HF_TOKEN": "sk-live"}).finish({})
                 self.assertNotIn("sk-", (Path(td) / "run.json").read_text(), args)
 
     def test_extra_vllm_api_key_reaches_no_results_file(self):
@@ -569,12 +372,6 @@ class Redaction(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             results.RunWriter(td, cfg, launch_env=spec.env).finish({})
             self.assertNotIn("sk-live", (Path(td) / "run.json").read_text())
-
-    def test_run_json_never_holds_a_secret_value(self):
-        with tempfile.TemporaryDirectory() as td:
-            writer = results.RunWriter(td, config(), launch_env={"HF_TOKEN": "hf_live_secret"})
-            writer.finish({})
-            self.assertNotIn("hf_live_secret", (Path(td) / "run.json").read_text())
 
 
 CRASH = """
@@ -607,30 +404,24 @@ class Crash(unittest.TestCase):
 
 
 class BenchSha(unittest.TestCase):
-    def test_this_checkout_has_a_sha(self):
+    def test_a_checkout_has_its_sha_and_without_a_repo_the_images_qbench_sha_stands_in(self):
         self.assertRegex(results.bench_sha(), r"^[0-9a-f]{40}$")
-
-    def test_not_a_repo_is_empty(self):
-        with tempfile.TemporaryDirectory() as td:
-            self.assertEqual(results.bench_sha(td), "")
-
-    def test_no_git_is_empty(self):
-        with (
-            mock.patch.object(results.subprocess, "run", side_effect=OSError("no git")),
-            mock.patch.object(results.env_map, "read_env", return_value={}),
-        ):
-            self.assertEqual(results.bench_sha(), "")
-
-    def test_without_a_repo_the_images_qbench_sha_stands_in(self):
         with (
             tempfile.TemporaryDirectory() as td,
             mock.patch.object(results.env_map, "read_env", return_value={"detect.bench_sha": "abc123"}) as read,
         ):
             self.assertEqual(results.bench_sha(td), "abc123")
         read.assert_called_once_with(only=("QBENCH_SHA",))
-        self.assertRegex(results.bench_sha(), r"^[0-9a-f]{40}$")
+
+    def test_without_a_repo_or_git_and_no_image_sha_it_is_empty(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(results.env_map, "read_env", return_value={}):
+            self.assertEqual(results.bench_sha(td), "")
+            with mock.patch.object(results.subprocess, "run", side_effect=OSError("no git")):
+                self.assertEqual(results.bench_sha(), "")
 
     def test_without_git_run_json_records_the_images_qbench_sha(self):
+        results.code_version.cache_clear()
+        self.addCleanup(results.code_version.cache_clear)
         with (
             tempfile.TemporaryDirectory() as td,
             mock.patch.object(results.subprocess, "run", side_effect=OSError("no git")),
@@ -639,6 +430,125 @@ class BenchSha(unittest.TestCase):
             results.RunWriter(Path(td) / "run1", config()).finish({"n": 0})
             doc = json.loads((Path(td) / "run1" / "run.json").read_text())
         self.assertEqual(doc["provenance"]["bench_sha"], "7eea8ff")
+
+
+class BenchDirty(unittest.TestCase):
+    def test_untracked_file_is_dirty(self):
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(["git", "init", "-q", td], check=True)
+            self.assertIs(results.bench_dirty(td), False)
+            Path(td, "new.py").write_text("")
+            self.assertIs(results.bench_dirty(td), True)
+
+    def test_dirty_unknown_without_git(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(results.bench_dirty(td))
+        with mock.patch.object(results.subprocess, "run", side_effect=OSError("no git")):
+            self.assertIsNone(results.bench_dirty())
+
+    def test_run_json_records_bench_dirty(self):
+        results.code_version.cache_clear()
+        self.addCleanup(results.code_version.cache_clear)
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(results, "bench_dirty", return_value=True):
+            results.RunWriter(Path(td) / "run1", config()).finish({})
+            doc = json.loads((Path(td) / "run1" / "run.json").read_text())
+        self.assertIs(doc["provenance"]["bench_dirty"], True)
+
+
+class CodeVersion(unittest.TestCase):
+    def test_source_hash_covers_python_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            package = Path(td)
+            (package / "sub").mkdir()
+            (package / "a.py").write_text("x = 1\n")
+            (package / "sub" / "b.py").write_text("")
+            before = results.source_sha256(package)
+            (package / "notes.txt").write_text("not code")
+            # Editor locks, as a link to nothing or as a file, and a link to nothing are not code either.
+            (package / ".#a.py").symlink_to("kw@host.1234:1700000000")
+            (package / "sub" / ".#b.py").write_text("kw@host.1234:1700000000")
+            (package / "gone.py").symlink_to("moved.py")
+            beside = results.source_sha256(package)
+            (package / "sub" / "b.py").write_text("y = 2\n")
+            edited = results.source_sha256(package)
+        self.assertEqual(before, beside)
+        self.assertNotEqual(before, edited)
+
+
+class RowFill(unittest.TestCase):
+    """fill_rows lands a value known only after the run on every row before run.json is written."""
+
+    def writer(self, td):
+        writer = results.RunWriter(Path(td) / "run1", config())
+        for i in range(3):
+            writer.append(result(i))
+        writer.fill_rows("planned_digest", {0: "a", 2: "c"})
+        return writer
+
+    def test_bad_row_fails_append(self):
+        with tempfile.TemporaryDirectory() as td:
+            writer = results.RunWriter(td, config())
+            with self.assertRaisesRegex(TypeError, "not JSON serializable"):
+                writer.append(result(0), metadata=object())
+            self.assertEqual(writer.finish(None)["run_status"]["status"], "failed")
+
+    def test_stop_reports_storage_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            writer = self.writer(td)
+            with (
+                mock.patch.object(writer, "_apply_fill", side_effect=OSError("disk full")),
+                self.assertRaises(results.RunStopped) as stopped,
+            ):
+                writer.stop({}, "partial", "one failure", 1)
+            status = json.loads((writer.dir / "run.json").read_text())["run_status"]
+            self.assertEqual((stopped.exception.status, str(stopped.exception)), (status["status"], status["reason"]))
+            self.assertEqual(status["status"], "failed")
+            self.assertIn("one failure", status["reason"])
+            self.assertIn("disk full", status["reason"])
+
+    def test_bad_queued_row_skipped(self):
+        async def append(writer):
+            writer.append(result(0), metadata=object())
+            writer.append(result(1))
+            await writer._encoder
+            await asyncio.to_thread(writer._row_pool.submit(lambda: None).result)
+            rows = (writer.dir / "requests.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(r)["request_index"] for r in rows], [1])
+
+        with tempfile.TemporaryDirectory() as td:
+            writer = results.RunWriter(td, config())
+            asyncio.run(append(writer))
+            run = writer.finish({}, status="partial", reason="incomplete sample")
+            self.assertEqual(run["run_status"]["status"], "failed")
+            self.assertIn("not JSON serializable", run["run_status"]["reason"])
+
+    def test_fill_rewrites_line_by_line(self):
+        read_text = Path.read_text
+
+        def never_whole(path, *args, **kw):
+            if path.name == "requests.jsonl":
+                raise AssertionError("requests.jsonl read whole: a long run's file runs to gigabytes")
+            return read_text(path, *args, **kw)
+
+        with tempfile.TemporaryDirectory() as td:
+            writer = self.writer(td)
+            with mock.patch.object(Path, "read_text", never_whole):
+                writer.finish({})
+            rows = [json.loads(x) for x in (Path(td) / "run1" / "requests.jsonl").read_text().splitlines()]
+            status = json.loads((Path(td) / "run1" / "run.json").read_text())["run_status"]
+        self.assertEqual([r.get("planned_digest") for r in rows], ["a", None, "c"])
+        self.assertEqual(status["status"], "ok")
+
+    def test_failed_fill_recorded(self):
+        with tempfile.TemporaryDirectory() as td:
+            writer = self.writer(td)
+            (Path(td) / "run1" / "requests.jsonl.tmp").mkdir()  # the rewrite cannot open its file
+            writer.finish({})
+            status = json.loads((Path(td) / "run1" / "run.json").read_text())["run_status"]
+            rows = (Path(td) / "run1" / "requests.jsonl").read_text().splitlines()
+        self.assertEqual(status["status"], "failed")
+        self.assertIn("requests.jsonl write failed", status["reason"])
+        self.assertEqual(len(rows), 3)  # the rows as streamed, untouched
 
 
 if __name__ == "__main__":

@@ -1,14 +1,14 @@
-"""Offline compare checks: readers, pairing, withhold rules, agreement rows."""
+"""Offline compare checks: pairing, withhold rules, the serving table, agreement rows, xval's reports and the repo
+wiring around compare."""
 
-import ast
 import calendar
 import contextlib
 import importlib
 import io
 import json
-import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,19 +19,1227 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from quettabench import compare
-from quettabench.config import loader
-from quettabench.config.schema import ConfigError, check_ep_legal
+from quettabench import compare, xval
+from quettabench.config import loader, schema
+from quettabench.config.schema import ConfigError
+from quettabench.engines import observe
+from quettabench.engines.checkpoint import CHECKPOINT_RULE
 from quettabench.engines.drivers import BenchDriver
-from quettabench.metrics.results import RunWriter
+from quettabench.metrics.results import RUN_SCHEMA_VERSION, RunWriter
 from quettabench.metrics.step_fit import fit_run
-from quettabench.workloads.base import synth_ids
-from quettabench.workloads.live import RealTrace
-from tests.contracts.helpers import bench_config, bench_run_dir
+from quettabench.metrics.summary import TPOT_RULE, sla_verdict
+from quettabench.modes.serve import goodput_search
+from quettabench.profiling.energy_cost_accuracy import integrate_power
+from quettabench.workloads import arrival, traces
+from quettabench.workloads.base import synth_ids, workload_hash
+from tests.contracts import helpers
+from tests.contracts.helpers import bench_config, bench_run_dir, grid_run_dir
+from tests.contracts.test_launcher import SGLANG_LOG, VLLM_034_LOG
 from tests.golden._harness import FIXTURES, grid_argv, run_grid_cli
 
 REPO = Path(__file__).resolve().parents[2]
+BASELINE = FIXTURES / "baseline_llama.json"
+NOW = calendar.timegm(time.strptime("2026-09-21T14:13:20Z", "%Y-%m-%dT%H:%M:%SZ")) + 2.5 * 86400
+MIX = {
+    "input_tokens": {"p10": 50, "p50": 150, "p90": 300, "mean": 160.0},
+    "output_tokens": {"p10": 10, "p50": 10, "p90": 10, "mean": 10.0},
+    "uncached_prefill_tokens": None,
+    "tool_wait_s": {"p10": 0.0, "p50": 0.2, "p90": 0.5, "mean": 0.25},
+    "session_turns": {"p10": 2, "p50": 2, "p90": 3, "mean": 2.5},
+}
 QB = REPO / "quettabench"
+
+
+def golden_sides():
+    return compare.read_bench_log(FIXTURES / "bench_loop.log"), compare.read_baseline(BASELINE)
+
+
+def edit_run(run_dir, values):
+    """Set run.json fields by dotted path, as an older or a later writer left them."""
+    path = Path(run_dir) / "run.json"
+    doc = json.loads(path.read_text())
+    for dotted, value in values.items():
+        *parents, leaf = dotted.split(".")
+        node = doc
+        for key in parents:
+            node = node.setdefault(key, {})
+        node[leaf] = value
+    path.write_text(json.dumps(doc))
+    return run_dir
+
+
+def run(argv, env=None):
+    out = io.StringIO()
+    with mock.patch.dict(os.environ, env or {}, clear=True), contextlib.redirect_stdout(out):
+        compare.main([str(a) for a in argv])
+    return out.getvalue()
+
+
+class PairGates(unittest.TestCase):
+    def test_unrankable_side_withholds_all(self):
+        partial = "run status partial: 1 of 8 requests failed"
+        more_output = {**MIX, "output_tokens": {**MIX["output_tokens"], "mean": 12.0}}
+        cases = {
+            "workload": ({"workload_hash": "a"}, {"workload_hash": "b"}, "WORKLOAD MISMATCH engine=a vllm=b"),
+            "serving": ({}, {"serving_style": "disagg:1p1d"}, "SERVING MISMATCH engine=aggregated vllm=disagg:1p1d"),
+            "run": ({"not_comparable": partial}, {}, f"NOT COMPARABLE engine: {partial}"),
+            "mix": ({"workload_mix": MIX}, {"workload_mix": more_output}, "MIX DIFF output_tokens mean: 10 vs 12"),
+        }
+        for tag, (ours_edit, theirs_edit, line) in cases.items():
+            with self.subTest(tag):
+                ours, theirs = golden_sides()
+                ours.header.update(ours_edit)
+                theirs.header.update(theirs_edit)
+                report = compare.pair(ours, theirs, now=NOW)
+                self.assertTrue(report.rows and all(tag in r["withheld"] and r["ratio"] is None for r in report.rows))
+                self.assertIn(f"{line}; ratios withheld", compare.render(report))
+        ours, theirs = golden_sides()
+        ours.header["workload_hash"] = "a"  # a baseline that recorded none joins on cells alone
+        self.assertFalse(compare.pair(ours, theirs, now=NOW).workload_mismatch)
+
+    def test_not_comparable_reason(self):
+        def trace(**fields):
+            return {"summary": {"trace": fields}}
+
+        for doc, why in (
+            ({"run_status": {"status": "ok"}}, None),
+            ({"run_status": {"status": "partial", "reason": "1 of 8 failed"}}, "run status partial: 1 of 8 failed"),
+            (trace(comparable=False, not_comparable="trace t@0123 is retired"), "trace t@0123 is retired"),
+            (trace(manifest={"file": "t", "comparable": False}), "t is not the file data/MANIFEST.json lists"),
+            (trace(manifest={"file": "u", "listed": False}), "u is not listed in data/MANIFEST.json"),
+        ):
+            with self.subTest(why):
+                self.assertEqual(compare.not_comparable(doc), why)
+
+    def test_eval_pos_mismatch(self):
+        a = compare.row(128, 1, 1, 10, group="slope", kv="fp16", measured=False, ms_at_eval=10, eval_pos=32)
+        b = {**a, "ms_at_eval": 12, "eval_pos": 96}
+        report = compare.pair(*golden_sides(), now=NOW)
+        self.assertEqual(compare.pair_row(a, b, report)["withheld"], ["eval_pos"])
+        self.assertEqual(compare.pair_row(a, {**b, "eval_pos": 32}, report)["withheld"], [])
+
+    def test_comm_bound_cell_withheld(self):
+        bound = [compare.comm_bound_bs(model) for model in ("DeepSeek-V4-Flash-0731", "Llama-3.1-8B-Instruct")]
+        self.assertEqual(bound, [64, None])
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(compare, "CONFIGS", Path(td)):
+            (Path(td) / "runs").mkdir()
+            run = Path(td) / "runs/r.yaml"
+            run.write_text("engine: {}\n")
+            (run.parent / "z.yaml").write_text("model: m")
+            (Path(td) / "models").mkdir()
+            (Path(td) / "models/m.yaml").write_text("name: m\ncompare: {comm_bound_bs: 64}")
+            self.assertEqual(compare.comm_bound_bs("m"), 64)
+            run.write_text("engine: {tp: [\n")
+            with self.assertRaisesRegex(ConfigError, r"runs/r\.yaml: not valid yaml"):
+                compare.comm_bound_bs("m")
+        ours, theirs = golden_sides()
+        theirs.header["comm_bound_bs"] = 64
+        rows = {(r["ctx"], r["bs"]): r for r in compare.pair(ours, theirs, now=NOW).rows}
+        self.assertEqual((rows[(4096, 64)]["withheld"], rows[(4096, 64)]["ratio"]), (["comm"], None))
+        self.assertEqual(rows[(4096, 8)]["withheld"], ["kv"])
+
+    def test_mix_tolerance(self):
+        near = {**MIX, "input_tokens": {**MIX["input_tokens"], "p50": 157.5}}  # 5% of 157.5 is 7.9: within
+        far = {**MIX, "input_tokens": {**MIX["input_tokens"], "p50": 165}, "tool_wait_s": None}
+        self.assertEqual(compare.mix_diff(MIX, near), [])
+        self.assertEqual(compare.mix_diff(MIX, far), ["input_tokens p50: 150 vs 165", "tool_wait_s: in one run only"])
+        self.assertEqual(compare.mix_diff(None, None), [])
+        # Recorded waits off, the realized wait is the client's turnaround: 1.6 against 2.0 ms is 20% apart but noise.
+        # Recorded waits on, 1.0 against 1.2 s is past both the 5% and the 50 ms floor.
+        for p50s, diff in (((0.0016, 0.002), []), ((1.0, 1.2), ["tool_wait_s p50: 1 vs 1.2"])):
+            a, b = ({**MIX, "tool_wait_s": {**MIX["tool_wait_s"], "p50": p50}} for p50 in p50s)
+            self.assertEqual(compare.mix_diff(a, b), diff)
+
+    def test_workload_hash_ignores_order(self):
+        reqs = [{"prompt_token_ids": [i, i + 1], "prompt_len": 2, "output_length": 128 + i} for i in range(12)]
+        h = workload_hash(reqs)
+        self.assertEqual(h, workload_hash(list(reversed(reqs))))
+        self.assertNotEqual(h, workload_hash(reqs[:-1]))
+        self.assertNotEqual(h, workload_hash([{**reqs[0], "output_length": 1}, *reqs[1:]]))
+
+    def test_method_mismatch_forced_by_flag_or_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            argv = [FIXTURES / "bench_criterion.log", BASELINE, "--json", Path(td) / "r.json"]
+            self.assertIn("ratios are withheld", run(argv))
+            for forced in (run(argv + ["--allow-method-mismatch"]), run(argv, {"QBENCH_ALLOW_METHOD_MISMATCH": "1"})):
+                self.assertNotIn("ratios are withheld", forced)
+                self.assertIn("1.04x", forced)
+
+    def test_engine_facts_from_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            argv = [FIXTURES / "bench_loop.log", BASELINE, "--json", Path(td) / "r.json"]
+            text = run(argv, {"NCCL_ALGO": "Ring", "QBENCH_QUANT": "nvfp4"})
+        self.assertIn("NCCL MISMATCH engine=Ring/None vllm=auto/auto", text)
+        self.assertIn("QUANT MISMATCH engine=nvfp4 vllm=float16; ratios withheld", text)
+
+
+class GridRuns(unittest.TestCase):
+    def test_grid_settings_diff(self):
+        with tempfile.TemporaryDirectory() as td:
+            stock = grid_run_dir(Path(td) / "stock")
+            pinned = shutil.copytree(stock, Path(td) / "pinned")
+            edit_run(pinned, {"config.engine.settings": "matched", "config.engine.kv_cache_tokens": 819200})
+            engine = json.loads((stock / "run.json").read_text())["config"]["engine"]
+            older = {k: v for k, v in engine.items() if k not in ("settings", "kv_cache_tokens")}
+            edit_run(stock, {"config.engine": older})  # from before engine.settings: what a stock grid ran
+            same = compare.pair(compare.read_run(stock), compare.read_run(stock), now=NOW)
+            report = compare.pair(compare.read_run(pinned), compare.read_run(stock), now=NOW)
+        self.assertEqual((same.settings_diff, same.comparable), ([], True))
+        self.assertEqual(
+            report.settings_diff, ["engine.settings 'matched' vs 'stock'", "engine.kv_cache_tokens 819200 vs None"]
+        )
+        self.assertTrue(report.rows and all("settings" in r["withheld"] and r["ratio"] is None for r in report.rows))
+        self.assertIn("SETTINGS DIFF engine.settings 'matched' vs 'stock'; ratios withheld", compare.render(report))
+
+    def test_grid_layer_cut(self):
+        with tempfile.TemporaryDirectory() as td:
+            # A CPU grid run names no GPU, and run dirs rank only on the GPU each recorded.
+            full = edit_run(grid_run_dir(Path(td) / "full"), {"provenance.gpu": "NVIDIA H100"})
+            cut = shutil.copytree(full, Path(td) / "cut")
+            edit_run(cut, {"config.engine.layers": 1})
+            for depth, compatible in ((None, False), (1, True), (2, False)):
+                with self.subTest(depth=depth):
+                    edit_run(full, {"config.engine.layers": depth})
+                    report = compare.pair_paths(cut, full, {}, allow=True)
+                    self.assertTrue(report.rows)
+                    self.assertEqual(report.comparable, compatible)
+                    self.assertEqual(all(r["ratio"] is not None for r in report.rows), compatible)
+                    self.assertEqual(bool(report.settings_diff), not compatible)
+
+    def test_grid_setup_diff(self):
+        with tempfile.TemporaryDirectory() as td:
+            ours = edit_run(grid_run_dir(Path(td) / "ours"), {"provenance.gpu": "NVIDIA H100"})
+            doc = json.loads((ours / "run.json").read_text())
+            weights, max_len = doc["provenance"]["weights_revision"], doc["config"]["engine"]["max_model_len"]
+            cases = {
+                "the same": ({}, []),
+                "another GPU": ({"provenance.gpu": "NVIDIA B200"}, ["gpu 'NVIDIA B200' vs 'NVIDIA H100'"]),
+                "no GPU": ({"provenance.gpu": ""}, ["gpu '' vs 'NVIDIA H100'"]),
+                "no weights": ({"provenance.weights_revision": None}, [f"weights_revision None vs {weights!r}"]),
+                "another setup": (
+                    {"config.engine.max_model_len": 4096, "config.mode.temperature": 0.7},
+                    [f"engine.max_model_len: 4096 vs {max_len!r}", "mode.temperature: 0.7 vs 0.0"],
+                ),
+            }
+            for case, (edit, reasons) in cases.items():
+                with self.subTest(case):
+                    theirs = edit_run(shutil.copytree(ours, Path(td) / case), edit)
+                    report = compare.pair_paths(ours, theirs, {}, allow=True)
+                    self.assertEqual(report.setup_diff, reasons)
+                    self.assertTrue(report.rows)
+                    self.assertEqual(all(r["ratio"] is None for r in report.rows), bool(reasons))
+                    text = compare.render(report)
+                    self.assertTrue(all(f"SETUP DIFF {why}; ratios withheld" in text for why in reasons))
+
+    def test_xval_grid_setup_diff(self):
+        def cfg(name, engine, grid):
+            return SimpleNamespace(run_name=name, engine=SimpleNamespace(name=engine), mode=SimpleNamespace(grid=grid))
+
+        with tempfile.TemporaryDirectory() as td:
+            vllm = edit_run(grid_run_dir(Path(td) / "g-vllm"), {"provenance.gpu": "NVIDIA H100"})
+            bench = edit_run(shutil.copytree(vllm, Path(td) / "g-quettaserve"), {"provenance.engine": "quettaserve"})
+            point = xval.Point("g", (cfg("g-vllm", "vllm", "llama"), cfg("g-quettaserve", "quettaserve", "llama")))
+            for edit, complete in (({"config.engine.name": "quettaserve"}, True), ({"provenance.gpu": "B200"}, False)):
+                with self.subTest(edit):
+                    edit_run(bench, edit)
+                    text, report, done = point.report(td, {"compare.allow_method_mismatch": True})
+                    self.assertEqual(done, complete, text)
+                    self.assertEqual("SETUP DIFF gpu 'NVIDIA H100' vs 'B200'" in text, not complete)
+
+    def test_grid_prompt_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            synthetic = grid_run_dir(Path(td) / "synthetic")
+            runs = {}
+            for name, sha in (("a", "1" * 64), ("old", None)):
+                runs[name] = shutil.copytree(synthetic, Path(td) / name)
+                corpus = {"config.workload.prompt_mode": "corpus", "config.workload.source": f"/corpus/{name}.txt"}
+                edit_run(runs[name], {**corpus, "provenance.trace_sha256": sha})
+            same = compare.pair(compare.read_run(synthetic), compare.read_run(synthetic), now=NOW)
+            files = compare.pair(compare.read_run(runs["a"]), compare.read_run(runs["old"]), now=NOW)
+        self.assertTrue(same.comparable)
+        self.assertTrue(files.rows and all(r["ratio"] is None for r in files.rows))
+        text = compare.render(files)
+        self.assertIn("NOT COMPARABLE engine: its prompts come from /corpus/a.txt (sha256 111111111111)", text)
+        self.assertIn("NOT COMPARABLE vllm: its prompts come from /corpus/old.txt (no sha256 recorded)", text)
+
+
+class LatencyRuleGate(unittest.TestCase):
+    def test_rule_diff_fields(self):
+        chunk = {"summary.serve.ttft_rule": "first_output_chunk"}
+        older = {"schema_version": 1, "summary.serve.tpot_rule": None}
+        cases = {
+            "one rule set, a section missing": ({}, {"summary.steady": None}, []),
+            "percentile method": ({}, {"summary.serve.percentile_method": "linear"}, ["serve.percentile_method"]),
+            "tpot rule": ({}, {"summary.serve.tpot_rule": "mean chunk gap"}, ["serve.tpot_rule"]),
+            "older schema": ({}, older, ["schema_version", "serve.tpot_rule"]),
+            "first token": (chunk, {"summary.serve.ttft_rule": "first_choices_chunk"}, ["serve.ttft_rule"]),
+            # A run.json from before ttft_rule was recorded may have read chat TTFT at the role chunk.
+            "first token unstated": (chunk, {}, ["serve.ttft_rule"]),
+        }
+        for case, (ours, theirs, fields) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as td:
+                a, b = (compare.read_run(edit_run(serving_run(td, n), e)) for n, e in (("a", ours), ("b", theirs)))
+                self.assertEqual([d.partition(":")[0] for d in compare.pair(a, b, now=NOW).rule_diff], fields)
+        self.assertEqual(compare.pair(*golden_sides(), now=NOW).rule_diff, [])
+
+    def test_rule_diff_forced(self):
+        with tempfile.TemporaryDirectory() as td:
+            a = compare.read_run(serving_run(td, "a"))
+            b = compare.read_run(edit_run(serving_run(td, "b"), {"summary.serve.tpot_rule": None}))
+        line = "RULE DIFF serve.tpot_rule: '(e2el - ttft) / (n - 1)' vs unstated"
+        self.assertIn(f"{line}; ratios withheld", compare.render(compare.pair(a, b, now=NOW)))
+        forced = compare.pair(a, b, allow_method_mismatch=True, now=NOW)
+        self.assertIn(f"{line}; forced by allow_method_mismatch", compare.render(forced))
+
+
+def startup_log(text, adapter="vllm"):
+    """observe.log_settings' record of a startup log, as a launched server's run.json holds it."""
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "server.log"
+        path.write_text(text)
+        return observe.log_settings(path, adapter)
+
+
+def observed_run(port=8000, version="0.34.0", env=None, kv=819200, spec="None", weights="dba1be0"):
+    log = {**startup_log(VLLM_034_LOG), "kv_cache_tokens": [kv], "speculative_config": spec}
+    process = {"argv": ["vllm", "serve", "m", "--port", str(port), "--tp", "8"], "env": env or {"VLLM_X": "1"}}
+    seen = {"version": version, "models": ["m"], "process": process, "log": log}
+    return {
+        "config": {"engine": {"name": "vllm"}},
+        "provenance": {"server_observed": seen, "weights_revision": weights},
+        "summary": {},
+    }
+
+
+class ServerParity(unittest.TestCase):
+    def test_parity_ignores_launch_noise(self):
+        a = observed_run(port=8000, env={"VLLM_X": "1", "PWD": "/a", "SSH_TTY": "/dev/pts/1"})
+        b = observed_run(port=8001, env={"VLLM_X": "1", "PWD": "/b"}, kv=819264)
+        for doc, token in ((a, "qbench-668107162b5ac704"), (b, "qbench-391048b418058c4f")):
+            doc["provenance"]["server_observed"]["process"]["argv"] += ["--served-model-name", "m", token]
+        b["provenance"]["server_observed"]["log"]["kv_pool_fit"] = {"pinned": 12800, "measured": 13093}
+        b["provenance"]["server_observed"]["log"]["max_concurrency"] = [{"tokens_per_request": 131072, "x": 6.2505}]
+        self.assertEqual(compare.server_parity(a, b), [])
+
+    def test_parity_kv_pool_one_percent(self):
+        self.assertEqual(
+            compare.server_parity(observed_run(kv=9900), observed_run(kv=10000)), ["kv_cache_tokens: [9900] vs [10000]"]
+        )
+
+    def test_parity_ignores_host(self):
+        a, b = observed_run(), observed_run()
+        b["provenance"]["server_observed"]["process"]["argv"] += ["--host", "127.0.0.1"]
+        self.assertEqual(compare.server_parity(a, b), [])
+        b["provenance"]["server_observed"]["process"]["argv"] += ["--max-num-seqs", "64"]
+        self.assertEqual([d.partition(":")[0] for d in compare.server_parity(a, b)], ["argv"])
+
+    def test_every_difference_is_named(self):
+        a = observed_run()
+        env = {"VLLM_X": "2", "TORCHINDUCTOR_MAX_AUTOTUNE": "1", "TRITON_CACHE_DIR": "/b", "HF_HUB_CACHE": "/b"}
+        b = observed_run(version="0.34.1", env=env, kv=1000, spec="SpeculativeConfig(method='dspark')")
+        b["provenance"]["server_observed"]["log"]["tensor_parallel_size"] = None
+        self.assertEqual(
+            compare.server_parity(a, b),
+            [
+                "env TORCHINDUCTOR_MAX_AUTOTUNE: not observed in one run",
+                "env VLLM_X: '1' vs '2'",
+                "kv_cache_tokens: [819200] vs [1000]",
+                "speculative_config: 'None' vs \"SpeculativeConfig(method='dspark')\"",
+                "tensor_parallel_size: not observed in one run",
+                "version: '0.34.0' vs '0.34.1'",
+            ],
+        )
+        self.assertEqual(
+            compare.server_parity(a, {"provenance": {}}),
+            ["server not observed in theirs (a run made before server_observed)"],
+        )
+
+    def test_parity_unlogged_settings(self):
+        # vLLM 0.34 prints no expert-parallel switch, so two read logs without it agree.
+        a, b = observed_run(), observed_run()
+        self.assertEqual(compare.server_parity(a, b), [])
+        b["provenance"]["server_observed"]["log"]["expert_parallel"] = False
+        self.assertEqual(compare.server_parity(a, b), ["expert_parallel: not observed in one run"])
+        # Both engines print their KV pool at every start, so a read log without it was misread.
+        for doc in (a, b):
+            doc["provenance"]["server_observed"]["log"].update(kv_cache_tokens=None, expert_parallel=None)
+        self.assertEqual(compare.server_parity(a, b), ["kv_cache_tokens: not observed in both runs"])
+        # Logs not read at all leave every setting unknown, which still counts.
+        for doc in (a, b):
+            doc["provenance"]["server_observed"]["log"] = {"why": "no server log: qbench did not start the server"}
+        self.assertIn("expert_parallel: not observed in both runs", compare.server_parity(a, b))
+
+    def test_the_servers_flag_exits_1_on_a_difference(self):
+        with tempfile.TemporaryDirectory() as td:
+            for name, doc in (("a", observed_run()), ("b", observed_run(port=9)), ("c", observed_run(weights="x"))):
+                Path(td, name).mkdir()
+                Path(td, name, "run.json").write_text(json.dumps(doc))
+            for other, code, text in (
+                ("b", 0, "SERVER PARITY same server\n"),
+                ("c", 1, "SERVER DIFF weights_revision: 'dba1be0' vs 'x'\n"),
+            ):
+                with self.subTest(text), contextlib.redirect_stdout(io.StringIO()) as out:
+                    with self.assertRaises(SystemExit) as stop:
+                        compare.main([str(Path(td, "a")), str(Path(td, other)), "--servers"])
+                    self.assertEqual((stop.exception.code, out.getvalue()), (code, text))
+
+
+def serving_run(
+    root, name, engine="vllm", plan="p1", ttft=100.0, tok_s=1000.0, spec="None", concurrency=8, valid=True, **provenance
+):
+    """A serve run dir with a steady window, as serve writes one."""
+    latency = {"ttft_ms": {"50": ttft, "90": 2 * ttft, "99": 3 * ttft}, "tpot_ms": {"50": 20.0, "90": 30.0, "99": 40.0}}
+    rates = {"output_token_throughput": tok_s, "request_throughput": 2.0, "sessions_per_hour": 100.0}
+    shape = {"chunk_gap_ms": {"50": 20.0, "99": 50.0}, "interactivity_p90_tok_s": 33.3, "workload_mix": MIX}
+    steady = {"valid": True, "percentile_method": "nearest", **latency, **rates, **shape}
+    doc = observed_run(spec=spec)
+    doc["provenance"].update(engine=engine, engine_version="1.0")
+    doc["provenance"].update({"gpu": "RTX PRO 6000", "finished": "2026-11-19T00:00:00+00:00", **provenance})
+    server = {"name": engine, "tp": 8, "port": 8000, "extra": {engine: {"x": 1}}}
+    doc["config"] = {"engine": server, "mode": {"mode": "serve", "concurrency": concurrency}}
+    window = steady if valid else {"valid": False, "reason": "8 sessions for 4 agents"}
+    serve = {"percentile_method": "nearest", "tpot_rule": TPOT_RULE}
+    doc["summary"] = {"percentile_method": "linear", "serve": serve, "steady": window, "workload": {"plan_hash": plan}}
+    doc.update(schema_version=RUN_SCHEMA_VERSION, run_status={"status": "ok", "reason": None})
+    (Path(root) / name).mkdir(parents=True)
+    (Path(root) / name / "run.json").write_text(json.dumps(doc))
+    rows = [{"success": True, "session_id": f"{i}#0", "turn_index": 0, "input_tokens": 100 + i} for i in range(3)]
+    (Path(root) / name / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return Path(root) / name
+
+
+def docker_run(run_dir, image, edits):
+    """A serve run dir as a container launch leaves it: no /proc view of the server, its argv in engine.json."""
+    spec = {"container_id": run_dir.name, "image": image, "launch_spec": {"server_argv": ["vllm", "serve", "model"]}}
+    (run_dir / "engine.json").write_text(json.dumps(spec))
+    docker = {"provenance.server_env": "docker -e", "provenance.server_observed.process": {"why": "container"}}
+    return edit_run(run_dir, {**docker, **edits})
+
+
+def serving(*dirs, allow_method_mismatch=False):
+    return compare.ServingComparison.of([compare.ServeRun.read(d) for d in dirs], allow_method_mismatch)
+
+
+class ServingTable(unittest.TestCase):
+    def test_ratio_direction(self):
+        with tempfile.TemporaryDirectory() as td:
+            table = serving(serving_run(td, "v"), serving_run(td, "s", "sglang", ttft=80.0, tok_s=1200.0))
+        rows = {r["metric"]: r for r in table.rows}
+        self.assertEqual((table.window, table.withheld), ("steady", {"vllm": [], "sglang": []}))
+        self.assertAlmostEqual(rows["TTFT p50 ms"]["vs_first"][0], 1.25)
+        self.assertAlmostEqual(rows["output tok/s"]["vs_first"][0], 1.2)
+        self.assertIn("ratios: times better than vllm", table.render())
+
+    def test_withhold_reasons(self):
+        cases = {
+            "plan p1 vs p2: not the same requests": {"plan": "p2"},
+            "setup mode.concurrency: 8 vs 16": {"concurrency": 16},
+            "gpu 'RTX PRO 6000' vs 'H200'": {"gpu": "H200"},
+            "weights_revision 'dba1be0' vs 'x'": {"weights_revision": "x"},
+            "server ran speculative_config 'off' vs 'on'": {"spec": "MTP"},
+        }
+        for reason, kw in cases.items():
+            with self.subTest(reason), tempfile.TemporaryDirectory() as td:
+                table = serving(serving_run(td, "v"), serving_run(td, "s", "sglang", **kw))
+                self.assertEqual(table.withheld["sglang"], [reason])
+                self.assertTrue(all(r["vs_first"] == [None] for r in table.rows))
+                self.assertIn(f"WITHHELD sglang: {reason}", table.render())
+
+    def test_setup_diff_defaults(self):
+        a = {"engine": {"name": "vllm", "tp": 8, "image": "v", "extra": {"vllm": {"x": 1}}}, "run_name": "a"}
+        b = {"engine": {"name": "sglang", "tp": 4, "image": "s", "extra": {"sglang": {"y": 2}}}, "run_name": "b"}
+        self.assertEqual(compare.setup_diff(a, b), ["engine.tp: 8 vs 4"])
+        # A run.json from before mode.pin_sampling ran at its default; mode.stall_abort_s only decides when to give up.
+        self.assertEqual(compare.setup_diff({}, {"mode": {"pin_sampling": False, "stall_abort_s": 60.0}}), [])
+        self.assertEqual(compare.setup_diff({}, {"mode": {"pin_sampling": True}}), ["mode.pin_sampling: False vs True"])
+
+    def test_missing_evidence_incomplete(self):
+        log = "provenance.server_observed.log."
+        fields = ("summary.workload.plan_hash", "provenance.weights_revision", "provenance.gpu")
+        for field in (*fields, log + "speculative_config", log + "chunked_prefill"):
+            with self.subTest(field), tempfile.TemporaryDirectory() as td:
+                a, b = serving_run(td, "a"), serving_run(td, "b", "sglang")
+                for path in (a, b):
+                    edit_run(path, {field: None})
+                self.assertFalse(serving(a, b).complete)
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serving_run(td, "a"), serving_run(td, "b", "sglang")
+            edit_run(b, {"provenance.server_observed.process.env.OMP_NUM_THREADS": "3"})
+            self.assertTrue(any("OMP_NUM_THREADS" in line for line in serving(a, b).withheld["sglang"]))
+
+    def test_missing_window_incomplete(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serving_run(td, "a"), serving_run(td, "b")
+            edit_run(b, {"summary.steady.withheld": {"ttft_ms": "loop lag"}, "summary.steady.ttft_ms": None})
+            self.assertFalse(serving(a, b).complete)
+            edit_run(b, {"summary.steady": None})
+            self.assertFalse(serving(a, b).complete)
+
+    def test_docker_server_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serving_run(td, "a"), serving_run(td, "b")
+            for i, p in enumerate((a, b)):
+                hardware = {"config.hardware": {"launcher": "docker", "visible_devices": str(i), "hf_home": str(p)}}
+                docker_run(p, "engine@sha256:" + "a" * 64, {**hardware, "provenance.launch_env": {"HF_HOME": str(p)}})
+            self.assertTrue(serving(a, b).complete)
+            (b / "engine.json").unlink()
+            self.assertFalse(serving(a, b).complete)
+
+    def test_docker_process_from_launch(self):
+        launch = {"container_id": "c1", "image": "engine@sha256:" + "a" * 64}
+        launch["launch_spec"] = {"server_argv": ["vllm", "serve", "model"]}
+        process = {"argv": ["vllm", "serve", "model"], "env": {"HF_HOME": "/hf"}, "image": launch["image"]}
+        for observed in (None, {}):
+            with self.subTest(observed=observed), tempfile.TemporaryDirectory() as td:
+                run_dir = serving_run(td, "a")
+                edit_run(run_dir, {"provenance.server_env": "docker -e", "provenance.launch_env": {"HF_HOME": "/hf"}})
+                doc = json.loads((run_dir / "run.json").read_text())
+                if observed is None:
+                    del doc["provenance"]["server_observed"]
+                else:
+                    doc["provenance"]["server_observed"] = observed
+                (run_dir / "run.json").write_text(json.dumps(doc))
+                (run_dir / "engine.json").write_text(json.dumps(launch))
+                run = compare.ServeRun.read(run_dir).run
+                self.assertEqual(run["provenance"]["server_observed"], {"process": process})
+                self.assertEqual(compare.server_facts(run)["argv"], ["vllm", "serve", "model"])
+
+    def test_cut_record_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serving_run(td, "a"), serving_run(td, "b", "sglang")
+            with open(b / "requests.jsonl", "a") as rows:
+                rows.write('{"success": true, "session_id": "9#0", "turn_ind')
+            with self.assertRaisesRegex(ConfigError, f"{b / 'requests.jsonl'}:4 is not JSON"):
+                serving(a, b)
+            (b / "run.json").write_text('{"config": {"engine": {"name": "sg')
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                compare.main([str(b), str(a), "--json", str(Path(td) / "report.json")])
+        self.assertEqual(str(stop.exception), f"{b / 'run.json'} is not JSON")
+
+    def test_serve_pair_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serving_run(td, "a"), serving_run(td, "b", weights_revision="x")
+            text = run([a, b, "--json", Path(td) / "report.json"])
+            report = json.loads((Path(td) / "report.json").read_text())
+        self.assertEqual([r["label"] for r in report["serving"]["runs"]], ["b", "a"])
+        self.assertTrue(text.startswith("SERVER DIFF weights_revision: 'dba1be0' vs 'x'\nSERVING window steady"), text)
+        for grid_line in ("ratios are withheld", "WARNING: baseline older", "vLLM 2026-11-19"):
+            self.assertNotIn(grid_line, text)
+
+    def test_mutable_docker_tag(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serving_run(td, "a"), serving_run(td, "b")
+            tag = "example/vllm:latest"
+            build = f"image {tag} sha256:" + "a" * 64
+            for p in (a, b):
+                docker_run(p, tag, {"provenance.launch_env": {}, "provenance.engine_build": build})
+            for digest, expected in (("a" * 64, True), ("b" * 64, False), ("abc", False), (None, False)):
+                with self.subTest(digest=digest):
+                    build = f"image {tag} sha256:{digest}" if digest else None
+                    edit_run(b, {"provenance.engine_build": build})
+                    self.assertEqual(serving(a, b).complete, expected)
+            edit_run(a, {"provenance.engine_build": None})
+            self.assertFalse(serving(a, b).complete)
+
+    def test_process_env_absences(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serving_run(td, "a"), serving_run(td, "b", "sglang")
+            edit_run(
+                a, {"provenance.inherited_env": {"NCCL_ALGO": "Tree"}, "provenance.server_observed.process.env": {}}
+            )
+            for actual, expected in (({"NCCL_ALGO": "Tree"}, False), ({}, True)):
+                edit_run(b, {"provenance.server_observed.process.env": actual})
+                self.assertEqual(serving(a, b).complete, expected)
+            edit_run(a, {"provenance.server_observed.process.env": None})
+            (a / "engine.json").write_text(json.dumps({"launch_spec": {"env_drop": ["NCCL_ALGO"]}}))
+            self.assertTrue(serving(a, b).complete)
+            edit_run(a, {"provenance.launch_env": {"NCCL_ALGO": "Ring"}})
+            self.assertFalse(serving(a, b).complete)
+
+    def test_window_metrics_required(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serving_run(td, "a"), serving_run(td, "b", "sglang")
+            bad = {"ttft_ms.90": None, "tpot_ms.99": None, "request_throughput": "x", "output_token_throughput": True}
+            bad.update(sessions_per_hour=float("nan"), interactivity_p90_tok_s=float("inf"))
+            for key, value in bad.items():
+                with self.subTest(key=key):
+                    original = (b / "run.json").read_bytes()
+                    edit_run(b, {"summary.steady." + key: value})
+                    self.assertFalse(serving(a, b).complete)
+                    (b / "run.json").write_bytes(original)
+            edit_run(b, {"summary.steady.chunk_gap_ms": None})
+            self.assertTrue(serving(a, b).complete)
+            for path in (a, b):
+                edit_run(path, {"summary.steady": {"valid": True, "percentile_method": "nearest"}})
+            self.assertFalse(serving(a, b).complete)
+
+    def test_single_token_workload(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serving_run(td, "a"), serving_run(td, "b", "sglang")
+            steady = {"tpot_ms": None, "interactivity_p90_tok_s": None, "start_s": 1, "end_s": 3, "requests_inside": 1}
+            row = {"success": True, "turn_index": 0, "input_tokens": 10, "itl_ms": []}
+            rows = [
+                {**row, "session_id": str(s), "output_tokens": n, "sent_at_ms": s, "completed_at_ms": s + 5}
+                for n, s in ((8, 0), (1, 1500))
+            ]
+            for path in (a, b):
+                edit_run(path, {f"summary.steady.{k}": v for k, v in steady.items()})
+                (path / "requests.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.assertTrue(serving(a, b).complete)
+            edit_run(a, {"summary.steady.ttft_ms.50": 0.0})
+            self.assertEqual(serving(a, b).rows[0]["values"][0], 0.0)
+            rows[-1]["output_tokens"] = 2
+            (b / "requests.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.assertFalse(serving(a, b).complete)
+
+    def test_whole_serve_window(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b = serving_run(td, "a"), serving_run(td, "b", "sglang")
+            for path in (a, b):
+                file = path / "run.json"
+                doc = json.loads(file.read_text())
+                del doc["summary"]["steady"]
+                doc["summary"]["serve"].update(
+                    n=3, ttft_ms={"p50": 0.0, "p90": 2, "p99": 3}, tpot_ms=None, tok_s=3.0, req_s=3.0
+                )
+                file.write_text(json.dumps(doc))
+                rows = [dict(row, output_tokens=1) for row in compare.read_rows(path)]
+                (path / "requests.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+            table = serving(a, b)
+            self.assertTrue(table.complete)
+            self.assertEqual((table.rows[0]["values"], table.rows[0]["vs_first"]), ([0.0, 0.0], [None]))
+            edit_run(b, {"summary.serve.n": 4})
+            self.assertFalse(serving(a, b).complete)
+            edit_run(b, {"summary.serve.n": 3, "summary.serve.ttft_ms.p90": None})
+            self.assertFalse(serving(a, b).complete)
+
+    def test_forced_serving_rule_diff(self):
+        with tempfile.TemporaryDirectory() as td:
+            runs = serving_run(td, "base"), serving_run(td, "changed"), serving_run(td, "other", plan="p2")
+            edit_run(runs[1], {"summary.serve.percentile_method": "linear"})
+            strict, forced = serving(*runs), serving(*runs, allow_method_mismatch=True)
+        diff = "serve.percentile_method: 'nearest' vs 'linear'"
+        self.assertEqual(strict.withheld["changed"], [f"rule {diff}"])
+        self.assertTrue(all(r["vs_first"] == [None, None] for r in strict.rows))
+        self.assertTrue(all(r["vs_first"] == [1.0, None] for r in forced.rows))
+        self.assertEqual(forced.withheld["other"], ["plan p1 vs p2: not the same requests"])
+        self.assertIn(f"RULE DIFF {diff}; forced by allow_method_mismatch (base vs changed)\n", forced.render())
+        self.assertEqual(forced.to_json()["forced_rules"], {"changed": [diff]})
+
+    def test_chunk_gap_same_engine_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            across = serving(serving_run(td, "v"), serving_run(td, "s", "sglang"))
+            within = serving(serving_run(td, "v2"), serving_run(td, "v3", ttft=80.0))
+        gap = {r["metric"]: r for r in across.rows}["chunk gap p50 ms"]
+        self.assertEqual((gap["values"], gap["vs_first"]), ([20.0, 20.0], [None]))
+        self.assertIn(f"NOTE {compare.CHUNK_GAP_ACROSS_ENGINES}", across.render())
+        self.assertEqual({r["metric"]: r for r in within.rows}["chunk gap p50 ms"]["vs_first"], [1.0])
+
+    def test_uncached_prefill_same_engine_only(self):
+        def uncached(d, p50):
+            served = {"p10": 1, "p50": p50, "p90": 9000, "mean": float(p50)}
+            return edit_run(d, {"summary.steady.workload_mix.uncached_prefill_tokens": served})
+
+        with tempfile.TemporaryDirectory() as td:
+            across = serving(uncached(serving_run(td, "v"), 762), uncached(serving_run(td, "s", "sglang"), 699))
+            within = serving(uncached(serving_run(td, "v2"), 762), uncached(serving_run(td, "v3"), 699))
+        self.assertEqual(across.withheld["sglang"], [])
+        self.assertIn("mix uncached_prefill_tokens p50: 762 vs 699", within.withheld["v3"])
+
+    def test_invalid_window_has_no_numbers(self):
+        with tempfile.TemporaryDirectory() as td:
+            table = serving(serving_run(td, "v"), serving_run(td, "s", "sglang", valid=False))
+        self.assertEqual(table.invalid, {"sglang": "8 sessions for 4 agents"})
+        self.assertTrue(all(r["values"][1] is None and r["vs_first"] == [None] for r in table.rows))
+
+    def test_sglang_env_diff(self):
+        log = startup_log(SGLANG_LOG, "sglang")
+        envs = {"SGLANG_ENABLE_TORCH_COMPILE": "0", "SGL_KERNEL_ENABLE_FP8": "1"}, {"SGLANG_ENABLE_TORCH_COMPILE": "1"}
+        with tempfile.TemporaryDirectory() as td:
+            runs = []
+            for name, env in zip("ab", envs):
+                seen = {"provenance.server_observed.process.env": env, "provenance.server_observed.log": log}
+                runs.append(edit_run(serving_run(td, name, "sglang"), seen))
+            table = serving(*runs)
+        diffs = ["SGLANG_ENABLE_TORCH_COMPILE: '0' vs '1'", "SGL_KERNEL_ENABLE_FP8: not observed in one run"]
+        self.assertEqual(table.withheld["b"], [f"server env {d}" for d in diffs])
+        self.assertTrue(all(r["vs_first"] == [None] for r in table.rows))
+
+
+def logged_run(root, name, engine, log_text):
+    """A serve run whose startup log observe.log_settings read, as a launched server's is."""
+    log = Path(root) / f"{name}.log"
+    log.write_text(log_text)
+    return edit_run(
+        serving_run(root, name, engine), {"provenance.server_observed.log": observe.log_settings(log, engine)}
+    )
+
+
+class EffectiveSetup(unittest.TestCase):
+    VLLM = (
+        "non-default args: {'max_num_seqs': 64, 'max_num_batched_tokens': 8192, 'model_tag': 'm', 'model': 'm'}\n"
+        "Initializing a V1 LLM engine (v0.31.0) with config: model='m', speculative_config=None, "
+        "tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1, enable_prefix_caching=True, "
+        "chunked_prefill_enabled=True\nChunked prefill is enabled with max_num_batched_tokens=8192.\n"
+        "GPU KV cache size: 1,234,567 tokens\n"
+        "compilation_config={'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 32, 64], 'max_cudagraph_capture_size': 64}\n"
+    )
+    SGLANG = (
+        "server_args={'model_path': 'm', 'tp_size': 8, 'pp_size': 1, 'dp_size': 1, 'ep_size': 1, "
+        "'chunked_prefill_size': 8192, 'disable_radix_cache': False, 'speculative_algorithm': None}\n"
+        "max_total_num_tokens=1200000, chunked_prefill_size=8192, max_running_requests=64\n"
+        "Capture target decode CUDA graph end. bs=[1, 2, 4, 8, 16, 32, 64]\n"
+    )
+
+    def test_two_engines_must_run_one_setup(self):
+        vllm_spec = ("speculative_config=None", "speculative_config=SpeculativeConfig(method='eagle')")
+        sglang_spec = ("'speculative_algorithm': None", "'speculative_algorithm': 'EAGLE'")
+        offloads = ("'model': 'm'}", "'model': 'm', 'kv_offloading_size': 64.0}")
+        hicache = ("'dp_size': 1,", "'dp_size': 1, 'enable_hierarchical_cache': True,")
+        fewer_slots = ("max_running_requests=64", "max_running_requests=48")
+        fewer_graphs = ("bs=[1, 2, 4, 8, 16, 32, 64]", "bs=[1, 2, 4, 8, 16, 32]")
+        smaller_pool = ("max_total_num_tokens=1200000", "max_total_num_tokens=1100000")
+        kv_pool = "server KV pool 1234567 vs 1100000 tokens, over 5% apart: pin both with engine.kv_cache_tokens"
+        cases = {
+            "one setup": (None, None, []),
+            "data parallel": (None, ("'dp_size': 1", "'dp_size': 2"), ["server ran data_parallel_size 1 vs 2"]),
+            "spec on one": (None, sglang_spec, ["server ran speculative_config 'off' vs 'on'"]),
+            "spec on both": (vllm_spec, sglang_spec, [compare.SPEC_ACROSS_ENGINES]),
+            "max running": (None, fewer_slots, ["server ran max_running 64 vs 48"]),
+            "graph batch": (None, fewer_graphs, ["server ran graph_max_batch 64 vs 32"]),
+            "kv pool": (None, smaller_pool, [kv_pool]),
+            "cpu kv tier on one": (offloads, None, ["server ran cpu_kv_tier True vs False"]),
+            "cpu kv tier on both": (offloads, hicache, [compare.CPU_KV_ACROSS_ENGINES]),
+        }
+        for case, (vllm_edit, sglang_edit, reasons) in cases.items():
+            edits = zip((self.VLLM, self.SGLANG), (vllm_edit, sglang_edit))
+            vllm, sglang = (log.replace(*edit) if edit else log for log, edit in edits)
+            with self.subTest(case), tempfile.TemporaryDirectory() as td:
+                table = serving(logged_run(td, "v", "vllm", vllm), logged_run(td, "s", "sglang", sglang))
+                self.assertEqual(table.withheld["sglang"], reasons)
+
+    def test_runtime_env_and_unread_log(self):
+        paths = ("TORCHINDUCTOR_CACHE_DIR", "TORCH_HOME", "NCCL_DEBUG_FILE", "PYTORCH_KERNEL_CACHE_PATH")
+        env = {"CUDA_HOME": "/x/cu13", "NCCL_ALGO": "ring", "TMPDIR": "/t", **dict.fromkeys(paths, "/c")}
+        ran = {"config.engine.env": env, "provenance.server_observed.process.env": env}
+        unread = {"provenance.server_observed.log": {"why": "no server log: qbench did not start the server"}}
+        unseen = "server setup not observed in s (no startup log, as for an attached server)"
+        for edit, reason in ((ran, "engine.env NCCL_ALGO None vs 'ring'"), (unread, unseen)):
+            with self.subTest(reason), tempfile.TemporaryDirectory() as td:
+                ours = edit_run(logged_run(td, "s", "sglang", self.SGLANG), edit)
+                self.assertEqual(serving(logged_run(td, "v", "vllm", self.VLLM), ours).withheld["sglang"], [reason])
+
+    def test_prompt_lengths_match(self):
+        def rows(run_dir, *entries):
+            # An entry is (session, prompt tokens, success[, planned digest]); one plan salts a session alike in each
+            # run, unless the entry names another digest.
+            records = (
+                dict(success=ok, session_id=s, turn_index=0, input_tokens=n, planned_digest=(*d, f"plan-{s}")[0])
+                for s, n, ok, *d in entries
+            )
+            (run_dir / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+
+        cases = {
+            "same": ([("a", 10, True), ("b", 20, True)], [("b", 20, True), ("a", 10, True), ("c", 5, True)], []),
+            "templated": ([("a", 10, True), ("b", 20, True)], [("a", 10, True), ("b", 23, True)], ["[20] vs [23]"]),
+            "salted differently": ([("a", 10, True, "a-run1")], [("a", 12, True, "a-run2")], ["set workload.salt_run"]),
+            "failed rows do not join": ([("a", 10, True)], [("a", 12, False)], ["no completed request of one run"]),
+        }
+        for case, (ref, ours, reasons) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as td:
+                v, sg = logged_run(td, "v", "vllm", self.VLLM), logged_run(td, "s", "sglang", self.SGLANG)
+                rows(v, *ref)
+                rows(sg, *ours)
+                withheld = serving(v, sg).withheld["sglang"]
+                self.assertEqual(len(withheld), len(reasons))
+                for why, fragment in zip(withheld, reasons):
+                    self.assertIn(fragment, why)
+
+    def test_cudagraph_off_needs_no_capture(self):
+        eager_vllm = self.VLLM.replace(
+            "'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 32, 64], 'max_cudagraph_capture_size': 64",
+            "'cudagraph_capture_sizes': [], 'max_decode_cudagraph_capture_requests': 512",
+        )
+        eager_sglang = self.SGLANG.replace("Capture target decode CUDA graph end. bs=[1, 2, 4, 8, 16, 32, 64]\n", "")
+        captured = "server captured CUDA graphs [1, 2, 4, 8, 16, 32, 64] in {}, whose engine.cudagraph is false"
+        cases = {
+            "neither captured": (eager_vllm, eager_sglang, []),
+            "vLLM captured": (self.VLLM, eager_sglang, ["server ran graph_max_batch 64 vs 0", captured.format("v")]),
+            "both captured": (self.VLLM, self.SGLANG, [captured.format("v"), captured.format("s")]),
+        }
+        for case, (vllm, sglang, reasons) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as td:
+                runs = [logged_run(td, "v", "vllm", vllm), logged_run(td, "s", "sglang", sglang)]
+                for run_dir in runs:
+                    edit_run(run_dir, {"config.engine.cudagraph": False})
+                self.assertEqual(serving(*runs).withheld["sglang"], reasons)
+
+    def test_output_lengths_match(self):
+        def single_turn(root, name, engine, log, lengths, **mode):
+            run_dir = logged_run(root, name, engine, log)
+            serve = {"n": 4, "percentile_method": "linear", "tpot_rule": TPOT_RULE, "tok_s": 1e3, "req_s": 4.0}
+            serve.update(
+                ttft_ms={"p50": 50.0, "p90": 60.0, "p99": 70.0}, tpot_ms={"p50": 10.0, "p90": 11.0, "p99": 12.0}
+            )
+            summary = {"percentile_method": "linear", "serve": serve, "workload": {"plan_hash": "p1"}}
+            pool = {"provenance.server_observed.log.kv_cache_tokens": [1200000]}
+            edit_run(run_dir, {"summary": summary, "config.mode": {"mode": "serve", "concurrency": 8, **mode}, **pool})
+            rows = [
+                {"success": True, "request_index": i, "input_tokens": 100 + i}
+                | ({} if length is None else {"output_tokens": length})
+                for i, length in enumerate(lengths)
+            ]
+            (run_dir / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            return run_dir
+
+        unrecorded = "output tokens: none recorded for a request both runs completed, and unpinned in v, s"
+        cases = {
+            "one engine stopped early": ([256] * 4, [64] * 4, {}, ["p50: 256 vs 64", "mean: 256 vs 64"]),
+            "within 5%": ([100] * 4, [104] * 4, {}, []),
+            "unrecorded and unpinned": ([None] * 4, [None] * 4, {}, [unrecorded]),
+            "unrecorded but pinned": ([None] * 4, [None] * 4, {"exact_output_length": True}, []),
+        }
+        for case, (ours, theirs, mode, reasons) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as td:
+                v = single_turn(td, "v", "vllm", self.VLLM, ours, **mode)
+                sg = single_turn(td, "s", "sglang", self.SGLANG, theirs, **mode)
+                withheld = serving(v, sg).withheld["sglang"]
+                self.assertEqual(len(withheld), len(reasons), withheld)
+                for why, fragment in zip(withheld, reasons):
+                    self.assertTrue(why.startswith("mix output tokens") and fragment in why, why)
+
+
+def logit_row(i, argmax, gap, logprob, ties=None):
+    logits = {"argmax": argmax, "top2_gap": gap, "logprob": logprob}
+    return {"request_index": i, "logits": logits if ties is None else {**logits, "near_tie_tokens": ties}}
+
+
+REF = [logit_row(0, [5, 6, 7, 8], [2.0, 0.05, 1.0, 3.0], [-0.1, -0.2, -0.3, -0.4], {"1": [6, 9]})]
+
+
+class Agreement(unittest.TestCase):
+    def test_flip_inside_near_tie(self):
+        gaps = [0, 0, 0, 0]
+        near = [logit_row(0, [5, 9, 7, 8], gaps, [-0.1, -0.25, -0.3, -0.4])]
+        hard = [logit_row(0, [5, 6, 9, 8], gaps, [-0.1, -0.2, -0.3, -0.9])]
+        # One bf16 step is a near tie, one past it is not.
+        step = [logit_row(0, [5, 6], [0.125, 0.126], [-0.1, -0.2], {"0": [5, 9], "1": [6, 9]})]
+        close, distant = [logit_row(0, [0], [0.05], [-0.7])], [logit_row(0, [2], [1.0], [-0.7])]
+        # The reference kept no tie tokens for its close position 0; position 1 is no tie.
+        untold = [logit_row(0, [1, 1], [0.0, 2.0], [-0.5, -0.5])]
+        cases = {
+            "identical": (REF, REF, "PASS"),
+            "inside the tie": (near, REF, "PASS"),
+            "a hard flip": (hard, REF, "FAIL"),
+            "one bf16 step": ([logit_row(0, [9, 6], [0, 0], [-0.1, -0.2])], step, "PASS"),
+            "past one bf16 step": ([logit_row(0, [5, 9], [0, 0], [-0.1, -0.2])], step, "FAIL"),
+            "a close top two with no tie set": (distant, close, "WITHHELD"),
+            "a winner outside the tie set": (distant, [logit_row(0, [0], [0.05], [-0.7], {"0": [0, 1]})], "FAIL"),
+            "a winner inside the tie set": (distant, [logit_row(0, [0], [0.05], [-0.7], {"0": [0, 1, 2]})], "PASS"),
+            "an unresolved flip beside a hard one": ([logit_row(0, [2, 2], [0, 0], [-0.5, -0.5])], untold, "FAIL"),
+            "another prompt": ([logit_row(1, [5, 6, 7, 8], gaps, [-0.1, -0.2, -0.3, -0.4])], REF, "WITHHELD"),
+            "fewer positions": ([logit_row(0, [5, 6], [0, 0], [-0.1, -0.2])], REF, "WITHHELD"),
+        }
+        for case, (ours, ref, verdict) in cases.items():
+            with self.subTest(case):
+                self.assertEqual(compare.logit(ours, ref)[-1]["verdict"], verdict)
+        self.assertEqual(compare.logit(near, REF)[-1]["near_tie_flips"], 1)
+        rows = compare.logit(hard, REF)
+        self.assertAlmostEqual(rows[-1]["delta_max"], 0.5)
+        text = compare.render_agreement(rows)
+        self.assertEqual(text[0], "DISAGREE req 0 pos=2 reference_gap=1.0000 reference=7 ours=9")
+        self.assertEqual(text[-1], "FIDELITY verdict=FAIL hard_disagreements=1")
+
+    def test_delta_p95_linear(self):
+        ours = [logit_row(0, [5, 6, 7, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -10.4])]
+        self.assertAlmostEqual(compare.logit(ours, REF)[-1]["delta_p95"], 8.5)
+
+    def test_band_worst_floor(self):
+        one_flip = [logit_row(0, [5, 9, 7, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -0.4])]
+        two_flips = [logit_row(0, [1, 9, 7, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -0.4])]
+        short = [logit_row(0, [5, 6], [0, 0], [-0.1, -0.2])]
+        for case, rows, floors, verdict in (
+            ("inside the worst floor", one_flip, [REF, two_flips], "PASS"),
+            ("above the floor", two_flips, [one_flip], "FAIL"),
+            ("a floor at other positions", one_flip, [short], "WITHHELD"),
+        ):
+            with self.subTest(case):
+                self.assertEqual(compare.band_counts(rows, REF, floors)["verdict"], verdict)
+        row = compare.band_counts(one_flip, REF, [REF, two_flips])
+        line = "BAND verdict=PASS flips=1 floor=2 floor_flips=0,2 positions=4"
+        self.assertEqual(compare.render_agreement([row]), [line])
+
+    def test_band_per_cell(self):
+        def grid(first, second):
+            return [
+                {**logit_row(i, ids, [0.0, 0.0], [-0.7, -0.7]), "cell": {"ctx": 3, "bs": bs, "tp": 1}}
+                for i, (bs, ids) in enumerate(((1, first), (2, second), (2, [0, 0])))
+            ]
+
+        row = compare.band_counts(grid([1, 1], [0, 0]), grid([0, 0], [0, 0]), [grid([0, 0], [1, 1])])
+        self.assertEqual((row["flips"], row["floor"], row["verdict"]), (2, 2, "FAIL"))
+        self.assertIn("BAND cell=3x1 flips=2 floor=0", compare.render_agreement([row]))
+
+
+class FidelityCoverage(unittest.TestCase):
+    """compare's verdicts on run dirs: every prompt and position present, the run's own plan, one checkpoint."""
+
+    PARENT, CHILD = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def run_dir(self, name, prompts=("first", "second"), positions=2, status="ok", version="test", *,
+                plan=("first", "second"), engine="vllm", dtype="bfloat16", observed=None, checkpoint=PARENT,
+                layers=None, derivation=None, rule=CHECKPOINT_RULE, extra=None, provenance=None,
+                edit=None):  # fmt: skip
+        path = self.root / name
+        path.mkdir()
+        started = f"2026-11-28T00:00:00.{len(list(self.root.iterdir())):06d}+00:00"
+        scored = {"scored_checkpoint": checkpoint, "scored_checkpoint_rule": rule, "scored_derivation": derivation}
+        prov = {"started": started, "finished": "2026-11-29T00:00:00+00:00", "engine_version": version, **scored}
+        cfg = {"name": engine, "tp": 1, "dtype": dtype, "layers": layers, "extra": extra or {}}
+        grid = {"events": [], "score_plan": {"3x2": list(plan)}, "score_dtype": observed or dtype}
+        run = {
+            "config": {"engine": cfg, "grid": {"cells": [[3, 2]]}, "mode": {"return_outputs": "logits"}},
+            "provenance": prov | (provenance or {}),
+            "run_status": {"status": status},
+            "summary": {"grid": grid},
+        }
+        (path / "run.json").write_text(json.dumps(run))
+        scores = {"argmax": [1] * positions, "top2_gap": [1.0] * positions, "logprob": [-0.5] * positions}
+        if engine == "reference":
+            scores["cuda_matmul_precision"] = "ieee"
+        cell = {"ctx": 3, "bs": 2, "tp": 1, "phase": "logits"}
+        rows = [{"success": True, "sent_digest": p, "cell": cell, "logits": dict(scores)} for p in prompts]
+        if edit:
+            edit(rows)
+        (path / "requests.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return str(path)
+
+    def verdicts(self, args, exit_code):
+        out = self.root / "report.json"
+        with mock.patch("builtins.print"):
+            try:
+                compare.main([*args, "--json", str(out)])
+                code = 0
+            except SystemExit as stop:
+                code = stop.code
+        self.assertEqual(code, exit_code)
+        return [r["verdict"] for r in json.loads(out.read_text())["agreement"] if "verdict" in r]
+
+    def anchor(self, name="anchor", **kw):
+        return self.run_dir(name, engine="reference", dtype="float32", **kw)
+
+    def test_full_evidence_passes(self):
+        cut = {"parent": self.PARENT, "child": self.CHILD, "layers": 13}
+        ours = self.run_dir("ours", dtype="auto", observed="bfloat16", checkpoint=self.CHILD, derivation=cut)
+        floor = self.run_dir("floor", engine="reference", layers=13)
+        self.assertEqual(self.verdicts([ours, self.anchor(layers=13), "--floor", floor], 0), ["PASS", "PASS"])
+        clone = ["first", "first"]  # a plan that repeats its prompt scores it twice
+        runs = [self.run_dir("clone", clone, plan=clone), self.anchor("clone-anchor", prompts=clone, plan=clone)]
+        floor = self.run_dir("clone-floor", clone, plan=clone, engine="reference")
+        self.assertEqual(self.verdicts([*runs, "--floor", floor], 0), ["PASS", "PASS"])
+
+    def test_incomplete_run_withheld(self):
+        good = self.run_dir("good")
+        cases = {
+            "a position short": {"positions": 1},
+            "a prompt short": {"prompts": ["first"]},
+            "failed": {"status": "failed"},
+            "no engine version": {"version": None},
+            "out of plan order": {"prompts": ["second", "first"]},
+            "a negative top-two gap": {"edit": lambda rows: rows[0]["logits"].update(top2_gap=[-1.0, 1.0])},
+            "a positive log probability": {"edit": lambda rows: rows[0]["logits"].update(logprob=[1.0, -0.5])},
+            "before the checkpoint allow-list": {"rule": None},
+            "load_format pt": {"extra": {"vllm": {"load_format": "pt"}}},
+            "no verified checkpoint": {"checkpoint": None},
+            "no start time": {"provenance": {"started": None}},
+        }
+        for case, kw in cases.items():
+            bad = self.run_dir(case, **kw)
+            for pair in ([bad, good], [good, bad]):
+                with self.subTest(case, first=pair[0]):
+                    self.assertEqual(self.verdicts(pair, 1), ["WITHHELD"])
+        legacy = str(self.root / "before the checkpoint allow-list")
+        self.verdicts([legacy, good], 1)
+        reason = json.loads((self.root / "report.json").read_text())["agreement"][0]["reason"]
+        self.assertEqual(reason, f"{legacy}: scored before the checkpoint allow-list; rescore")
+
+    def test_anchor_rules(self):
+        ours, anchor, floor = self.run_dir("ours"), self.anchor(), self.run_dir("floor", engine="reference")
+        cut = {"parent": self.PARENT, "child": self.PARENT, "layers": 13}
+        copied = str(shutil.copytree(anchor, self.root / "archive"))
+        cases = {
+            "an unresolved candidate dtype": (self.run_dir("auto", dtype="auto"), anchor, ["PASS", "WITHHELD"]),
+            "a bfloat16 anchor": (ours, self.run_dir("bf16", engine="reference"), ["PASS", "WITHHELD"]),
+            "an anchor without a checkpoint": (ours, self.anchor("legacy", checkpoint=None), ["WITHHELD", "WITHHELD"]),
+            "the anchor as the candidate": (anchor, anchor, ["WITHHELD", "WITHHELD"]),
+            "an archived copy of the anchor": (copied, anchor, ["WITHHELD", "WITHHELD"]),
+            "a cut without its own lineage": (
+                self.run_dir("cut", checkpoint=self.CHILD, derivation=cut),
+                self.anchor("cut-anchor", layers=13),
+                ["WITHHELD", "WITHHELD"],
+            ),
+        }
+        for case, (candidate, reference, verdicts) in cases.items():
+            with self.subTest(case):
+                self.assertEqual(self.verdicts([candidate, reference, "--floor", floor], 1), verdicts)
+
+    def test_floor_rules(self):
+        ours, anchor, first = self.run_dir("ours"), self.anchor(), self.run_dir("first", engine="reference")
+        tf32 = {"TORCH_ALLOW_TF32_CUBLAS_OVERRIDE": "1"}
+        cases = {
+            "a vllm floor": {"engine": "vllm"},
+            "another checkpoint": {"checkpoint": self.CHILD},
+            "another dtype": {"dtype": "float16"},
+            "another layer cut": {"layers": 4},
+            "another reference version": {"version": "other"},
+            "other prompts": {"prompts": ["first", "third"]},
+            "before the checkpoint allow-list": {"rule": None},
+            "tf32 on the last prompt": {"edit": lambda rows: rows[-1]["logits"].update(cuda_matmul_precision="tf32")},
+            "tf32 forced by the environment": {"provenance": {"inherited_env": tf32}},
+        }
+        for case, kw in cases.items():
+            floor = self.run_dir(case, **{"engine": "reference", **kw})
+            with self.subTest(case):
+                args = [ours, anchor, "--floor", first, "--floor", floor]
+                self.assertEqual(self.verdicts(args, 1), ["PASS", "WITHHELD"])
+
+    def test_band_exit_code(self):
+        def flipped(rows):
+            rows[0]["logits"].update(argmax=[2, 1])
+
+        ours, anchor = self.run_dir("ours", edit=flipped), self.anchor()
+        floor = self.run_dir("floor", engine="reference", edit=flipped)
+        self.assertEqual(self.verdicts([ours, anchor], 1), ["FAIL"])
+        self.assertEqual(self.verdicts([ours, anchor, "--floor", floor], 0), ["FAIL", "PASS"])
+
+
+# A matched run needs a server qbench launches, and none is started here; cpu keeps the GPU checks out of it.
+XVAL_SETS = ["hardware.backend=cpu"]
+ENGINES = ["vllm", "sglang"]
+POINT = "xval-concurrency8-graph_max_batch64"
+
+
+def xval_yaml(root: Path) -> Path:
+    """A copy of the xval run yaml with one matrix point, in a configs/ tree that links the repo's other configs."""
+    runs = root / "configs" / "runs"
+    runs.mkdir(parents=True)
+    for entry in (REPO / "configs").iterdir():
+        if entry.name != "runs":
+            (root / "configs" / entry.name).symlink_to(entry)
+    text = (REPO / "configs" / "runs" / "xval-llama-terminalbench.yaml").read_text()
+    path = runs / "xval.yaml"
+    path.write_text(text + "matrix:\n  mode.concurrency+engine.graph_max_batch:\n  - [8, 64]\n")
+    return path
+
+
+class Xval(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.yaml = xval_yaml(Path(root.name))
+        store = Path(root.name, "store")
+        self.sidecar = helpers.publish_trace(store, "terminalbench89", helpers.agent_sessions(sessions=8))
+        env = {"QBENCH_TRACE_ROOT": str(store), "XDG_CACHE_HOME": str(Path(root.name, "cache"))}
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def argv(self, *extra):
+        sets = [a for s in XVAL_SETS for a in ("--set", s)]
+        return [str(self.yaml), "--engines", ",".join(ENGINES), "--allow-unverified", *sets, *map(str, extra)]
+
+    def archive_named_run(self, root, engine, concurrency=8):
+        pin = {"config.trace": self.sidecar, "config.workload": {"trace": f"terminalbench89@{self.sidecar['sha256']}"}}
+        name = f"xval-{engine}-concurrency{concurrency}-graph_max_batch64"
+        run_dir = serving_run(root, name, engine, concurrency=concurrency)
+        # What xval asks of a serve point, as the runs it makes record it.
+        shape = {
+            "config.mode.pin_sampling": True,
+            "config.engine.settings": "matched",
+            "config.engine.graph_max_batch": 64,
+        }
+        return edit_run(run_dir, {**pin, **shape, "provenance.trace_sha256": self.sidecar["sha256"]}) / "run.json"
+
+    def test_documented_h200_command(self):
+        doc = (REPO / "docs" / "xval.md").read_text()
+        command = doc.split(f"qbench xval configs/runs/xval-llama-terminalbench.yaml --engines {','.join(ENGINES)}")[1]
+        command = command.split("```")[0].replace("\\\n", " ").replace("<local Llama-3.1-8B-Instruct dir>", "/llama")
+        for name, value in (("$C", "/cache"), ("$V", "/venv-vllm"), ("$S", "/venv-sglang")):
+            command = command.replace(name, value)
+        argv = shlex.split(command)
+        envs = [item for item in argv if ":engine.env=" in item]
+        self.assertEqual([e.partition(":")[0] for e in envs], ENGINES)
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(xval.main(self.argv("--results-dir", td, "--dry-run", *argv)), 0)
+        knob = envs[1].replace("{", "{TORCHINDUCTOR_MAX_AUTOTUNE: 1, ", 1)
+        sets = xval.EngineSets.parse([*XVAL_SETS, envs[0], knob], ENGINES)
+        with self.assertRaisesRegex(ConfigError, "engine.env: runtime settings differ"):
+            xval.plan_points(self.yaml, ENGINES, sets, True)
+
+    def test_engine_prefix_scope(self):
+        sets = xval.EngineSets.parse(["mode.warmup=1", "sglang:engine.image=s:1", "vllm:engine.port=9"], ENGINES)
+        self.assertEqual(sets.shared, ("mode.warmup=1",))
+        self.assertEqual(sets.scoped, {"vllm": ["engine.port=9"], "sglang": ["engine.image=s:1"]})
+        for item in ("sglang:mode.concurrency=4", "engine.name=vllm", "trtllm:engine.port=1"):
+            with self.subTest(item), self.assertRaises(ConfigError):
+                xval.EngineSets.parse([item], ENGINES)
+
+    def test_loose_serve_point_refused(self):
+        unset = "mode.concurrency+engine.graph_max_batch=[[8, null]]"
+        for item, why in (
+            ("mode.pin_sampling=false", "needs mode.pin_sampling=true"),
+            ("engine.settings=stock", "needs engine.settings=matched"),
+            (unset, "needs engine.graph_max_batch"),
+            ("workload.salt_run=null", "needs workload.salt_run set"),
+        ):
+            sets = xval.EngineSets.parse([*XVAL_SETS, item], ENGINES)
+            with self.subTest(item), self.assertRaisesRegex(ConfigError, why):
+                xval.plan_points(self.yaml, ENGINES, sets, True)
+        eager = xval.EngineSets.parse([*XVAL_SETS, unset, "engine.cudagraph=false"], ENGINES)
+        self.assertEqual(len(xval.plan_points(self.yaml, ENGINES, eager, True)), 1)
+
+    def test_preflight_stops_before_runs(self):
+        for item, why in (
+            ("mode.concurrency+engine.graph_max_batch=[[8, 100]]", "graph_max_batch=100"),
+            ("engine.instrumentation=torch", "instrumentation=torch"),
+            (None, "already holds a run"),
+        ):
+            with self.subTest(why), tempfile.TemporaryDirectory() as td:
+                if item is None:
+                    serving_run(td, "xval-sglang-concurrency8-graph_max_batch64", "sglang")
+                argv = self.argv("--results-dir", td, *(["--set", item] if item else []))
+                with mock.patch.object(xval.runner, "run_one") as runs, self.assertRaises(SystemExit) as stop:
+                    xval.main(argv)
+                runs.assert_not_called()
+                self.assertIn(why, str(stop.exception.code))
+
+    def test_failed_run_exit_code(self):
+        # The runner goes on past a failed run and prints it as it fails (tests/contracts/test_runner.py KeepGoing),
+        # so one engine failing still leaves the next one its run.
+        names = [f"xval-{e}-concurrency8-graph_max_batch64" for e in ENGINES]
+        stopped = [xval.runner.Failed(names[0], "failed", "TimeoutError: server never healthy", 1)]
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(xval.runner, "run_configs", return_value=stopped) as runs,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = xval.main(self.argv("--results-dir", td))
+        self.assertEqual(([c.run_name for c in runs.call_args.args[0]], code), (names, 1))
+
+    def test_report_only_missing_run(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"QBENCH_TRACE_ROOT": ""}):
+            self.archive_named_run(td, "vllm")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(xval.main(self.argv("--report-only", "--results-dir", td)), 1)
+            report = json.loads((Path(td) / "compare" / f"xval-{POINT}.json").read_text())
+        self.assertEqual(report["missing"], ["xval-sglang-concurrency8-graph_max_batch64"])
+
+    def test_runtime_gate(self):
+        for key in ("sglang:engine.env.OMP_NUM_THREADS=9", "mode.goodput_sweep=true"):
+            with self.subTest(key), self.assertRaises(ConfigError):
+                xval.plan_points(self.yaml, ENGINES, xval.EngineSets.parse([*XVAL_SETS, key], ENGINES), True)
+
+    def test_report_only_stored_traces(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = [self.archive_named_run(td, engine) for engine in ENGINES]
+            with (
+                mock.patch.dict(os.environ, {"QBENCH_TRACE_ROOT": ""}),
+                mock.patch.object(traces.TraceSource, "from_root", side_effect=AssertionError("read a trace root")),
+                mock.patch.object(xval.Point, "preflight", side_effect=AssertionError("built a launch")),
+                mock.patch.object(xval.runner, "run_configs", side_effect=AssertionError("ran")),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(xval.main(self.argv("--report-only", "--results-dir", td)), 0)
+                report = json.loads((Path(td) / "compare" / f"xval-{POINT}.json").read_text())
+                # A run whose run.json records another trace is not this yaml's run.
+                other = dict(self.sidecar, name="other", file="other.jsonl")
+                edit_run(paths[1].parent, {"config.trace": other})
+                with self.assertRaises(SystemExit) as stop:
+                    xval.main(self.argv("--report-only", "--results-dir", td))
+        self.assertIn("SERVING window steady", out.getvalue())
+        self.assertEqual(report["engines"], ENGINES)
+        # Both runs record what xval asks of a serve point and share their setup, so nothing is withheld.
+        self.assertEqual(report["serving"]["withheld"], {"vllm": [], "sglang": []})
+        self.assertIn(f"replayed other@{self.sidecar['sha256']}, not terminalbench89", str(stop.exception.code))
+
+    def test_report_only_foreign_runs(self):
+        for run, edit, why in (
+            (1, {"config.mode.temperature": 0.5}, "runs on disk differ in their shared setup: mode.temperature"),
+            (0, {"config.mode.pin_sampling": False}, "runs on disk: a serve point needs mode.pin_sampling=true"),
+        ):
+            with self.subTest(why), tempfile.TemporaryDirectory() as td:
+                edit_run([self.archive_named_run(td, engine) for engine in ENGINES][run].parent, edit)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(xval.main(self.argv("--report-only", "--results-dir", td)), 1)
+                self.assertIn(why, json.loads((Path(td) / "compare" / f"xval-{POINT}.json").read_text())["withheld"])
+
+    def test_report_only_cut_record(self):
+        self.yaml.write_text(self.yaml.read_text() + "  - [16, 64]\n")
+        for name in ("requests.jsonl", "run.json"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                for engine, concurrency in ((e, c) for e in ENGINES for c in (8, 16)):
+                    self.archive_named_run(td, engine, concurrency)
+                cut = Path(td) / "xval-sglang-concurrency8-graph_max_batch64" / name
+                with open(cut, "a") as record:
+                    record.write('{"success": tr')
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(xval.main(self.argv("--report-only", "--results-dir", td)), 1)
+                points = [POINT, POINT.replace("8", "16", 1)]
+                reports = [json.loads((Path(td) / "compare" / f"xval-{p}.json").read_text()) for p in points]
+                self.assertTrue(reports[0]["withheld"].startswith(str(cut)))
+                self.assertIn("serving", reports[1])
+                self.assertIn(f"XVAL {POINT}: withheld: {cut}", out.getvalue())
+
+    def test_report_only_trace_mismatch(self):
+        for wrong in ({"config.workload.trace": "terminalbench89@" + "0" * 64}, {"provenance.trace_sha256": "0" * 64}):
+            with self.subTest(wrong), tempfile.TemporaryDirectory() as td:
+                run_dir = edit_run(self.archive_named_run(td, "vllm").parent, wrong)
+                with self.assertRaisesRegex(ConfigError, "disagrees with its recorded sidecar"):
+                    xval.stored_traces(td)("", "terminalbench89", run_dir.name)
+        # An archive from before run.json recorded the sidecar cannot be held to the pin it asks for.
+        with tempfile.TemporaryDirectory() as td:
+            edit_run(self.archive_named_run(td, "vllm").parent, {"config.trace": None})
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                xval.main(self.argv("--report-only", "--results-dir", td))
+        self.assertIn("has no trace sidecar to verify terminalbench89", str(stop.exception.code))
+
+    def test_report_only_engine_slot(self):
+        for prov, config, accepted in (
+            ("vllm", "vllm", False),
+            ("sglang", "vllm", False),
+            (None, "sglang", True),
+            ("sglang", None, True),
+            (None, None, False),
+        ):
+            with self.subTest(prov=prov, config=config), tempfile.TemporaryDirectory() as td:
+                self.archive_named_run(td, "vllm")
+                path = self.archive_named_run(td, "sglang").parent
+                edit_run(path, {"provenance.engine": prov, "config.engine.name": config})
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(xval.main(self.argv("--report-only", "--results-dir", td)), int(not accepted))
+                report = json.loads((Path(td) / "compare" / f"xval-{POINT}.json").read_text())
+                if not accepted:
+                    self.assertIn("engine", str(report["withheld"]))
+                    self.assertNotIn("serving", report)
+
+    def test_one_trace_resolution(self):
+        # The alias moves after its first read: a second read would give the engines two versions.
+        real, reads = traces.TraceSource.resolve, []
+
+        def moving(source, spec):
+            reads.append(spec)
+            sidecar = real(source, spec)
+            return sidecar if len(reads) == 1 else dict(sidecar, sha256="0" * 64)
+
+        with mock.patch.object(traces.TraceSource, "resolve", moving):
+            (point,) = xval.plan_points(self.yaml, ENGINES, xval.EngineSets.parse(XVAL_SETS, ENGINES), True)
+        self.assertEqual(reads, ["terminalbench89"])
+        self.assertEqual(len({cfg.trace["sha256"] for cfg in point.configs}), 1)
 
 
 def _scripts(suffix):
@@ -56,18 +1264,7 @@ def synth_requests(count, ctx, seed=0):
     ]
 
 
-def load_trace(path):
-    return [r.to_dict() for r in RealTrace.from_jsonl(path).requests()]
-
-
 class CompareScripts(unittest.TestCase):
-    def test_python_scripts_parse(self):
-        # Parse only: importing would pull in vllm, which CI lacks.
-        scripts = _scripts(".py")
-        self.assertTrue(scripts, "no python scripts under quettabench or analysis")
-        for script in scripts:
-            ast.parse(script.read_text(), filename=str(script))
-
     def test_no_shell_entry_points_left(self):
         self.assertEqual(_scripts(".sh"), [])
 
@@ -84,18 +1281,6 @@ class CompareScripts(unittest.TestCase):
             _config("llama", "engine.dtype=bfloat16", env={"QBENCH_BACKEND": "tpu"}).hardware.backend, "tpu"
         )
 
-    def test_pp_wired_in_grid_and_device_count(self):
-        # pipeline_parallel_size comes from QBENCH_PP or the workload's pp.
-        src = (QB / "config" / "env_map.py").read_text() + (QB / "engines" / "vllm.py").read_text()
-        self.assertIn("pipeline_parallel_size", src)
-        self.assertIn("QBENCH_PP", src)
-        self.assertIn('"pp": e.pp', (QB / "modes" / "serve.py").read_text())
-        self.assertIn('f"META {k}={v}"', (QB / "metrics" / "results.py").read_text())
-        ds = _config("deepseek").engine
-        self.assertEqual(ds.tp * ds.pp, 8)
-        ds = _config("deepseek", env={"QBENCH_PP": "2"}).engine
-        self.assertEqual(ds.tp * ds.pp, 16)
-
     def test_link_profile_detection(self):
         # A caller override wins; non-cuda backends take the no-pins nvlink profile.
         self.assertEqual(_config("llama", env={"QBENCH_LINK_PROFILE": "pcie"}).hardware.link_profile, "pcie")
@@ -103,13 +1288,7 @@ class CompareScripts(unittest.TestCase):
             _config("llama", "engine.dtype=bfloat16", env={"QBENCH_BACKEND": "tpu"}).hardware.link_profile, "nvlink"
         )
 
-    def test_provision_defaults(self):
-        self.assertEqual(_config("llama").hardware.provision["cache_root"], "/workspace/.qbench-cache")
-
     def test_goodput_search_and_verdict(self):
-        from quettabench.metrics.summary import sla_verdict
-        from quettabench.modes.serve import goodput_search
-
         gen = goodput_search(start=1.0)
         speeds, speed = [], next(gen)
         try:
@@ -129,8 +1308,7 @@ class CompareScripts(unittest.TestCase):
         self.assertIn("GOODPUT_SUMMARY", (QB / "metrics" / "results.py").read_text())
 
     def test_injected_arrivals(self):
-        from quettabench.workloads import arrival
-        from quettabench.workloads.base import workload_hash
+        from quettabench.workloads import arrival  # another test drops it from sys.modules
 
         importlib.reload(arrival)
         self.assertIsNone(arrival.parse_arrival("trace", 8))
@@ -150,94 +1328,33 @@ class CompareScripts(unittest.TestCase):
         self.assertNotEqual(h0, workload_hash(reqs))
 
     def test_energy_integration(self):
-        from quettabench.profiling.energy_cost_accuracy import integrate_power
-
         self.assertEqual(integrate_power([100.0, 100.0, 100.0], 1.0), 300.0)
         self.assertEqual(integrate_power([], 1.0), 0.0)
         self.assertIn("ENERGY_SUMMARY", (QB / "profiler.py").read_text())
 
-    def test_cost_math(self):
-        from quettabench.profiling.energy_cost_accuracy import cost_per_m_tokens
-
-        # 2 GPUs at $3.60/hr for 30 min producing 1M tokens: $3.60, $3.60/M.
-        usd, per_m = cost_per_m_tokens(3.6, 2, 1800.0, 1_000_000)
-        self.assertAlmostEqual(usd, 3.6)
-        self.assertAlmostEqual(per_m, 3.6)
-        self.assertIn("COST_SUMMARY", (QB / "profiler.py").read_text())
-
-    def test_gsm8k_answer_parse(self):
-        from quettabench.profiling.energy_cost_accuracy import gsm8k_answer as f
-
-        self.assertEqual(f("Natalia sold 48 clips. #### 72"), "72")
-        self.assertEqual(f("so the total is $1,234."), "1234")
-        self.assertEqual(f("the answer is 3.5 apples"), "3.5")
-        self.assertIsNone(f("no numbers here"))
-        # ACCURACY_SUMMARY prints from the profile's accuracy section, not SPEC_DECODE_SUMMARY's records.
-        self.assertIn("ACCURACY_SUMMARY", (QB / "profiler.py").read_text())
-
     def test_serving_style_contract(self):
-        sys.path.insert(0, str(REPO))
-        try:
-            from quettabench.config import schema
-
-            self.assertEqual(schema.parse_serving_style("aggregated"), {"mode": "aggregated"})
-            self.assertEqual(schema.parse_serving_style(None), {"mode": "aggregated"})
-            self.assertEqual(schema.parse_serving_style("disagg:2p2d"), {"mode": "disagg", "prefill": 2, "decode": 2})
-            self.assertEqual(schema.parse_serving_style("ep8dp2"), {"mode": "ep_dp", "ep": 8, "dp": 2})
-            self.assertEqual(schema.parse_serving_style("afd:2a6f"), {"mode": "afd", "attn": 2, "ffn": 6})
-            for bad in (
-                "disagg:0p1d",
-                "disagg:2p",
-                "ep8",
-                "wideEP",
-                "disagg:xp1d",
-                "ep0dp2",
-                "ep8dp0",
-                "afd:0a1f",
-                "afd:2a",
-                "afd:2f6a",
-            ):
-                with self.assertRaises(ValueError):
-                    schema.parse_serving_style(bad)
-            schema.check_ep_legal(8, 256)
+        self.assertEqual(schema.parse_serving_style("aggregated"), {"mode": "aggregated"})
+        self.assertEqual(schema.parse_serving_style(None), {"mode": "aggregated"})
+        self.assertEqual(schema.parse_serving_style("disagg:2p2d"), {"mode": "disagg", "prefill": 2, "decode": 2})
+        self.assertEqual(schema.parse_serving_style("ep8dp2"), {"mode": "ep_dp", "ep": 8, "dp": 2})
+        self.assertEqual(schema.parse_serving_style("afd:2a6f"), {"mode": "afd", "attn": 2, "ffn": 6})
+        for bad in "disagg:0p1d disagg:2p ep8 wideEP disagg:xp1d ep0dp2 ep8dp0 afd:0a1f afd:2a afd:2f6a".split():
             with self.assertRaises(ValueError):
-                schema.check_ep_legal(7, 256)
-            self.assertFalse(schema.serving_style_compatible("disagg:1p1d", "aggregated"))
-            self.assertFalse(schema.serving_style_compatible("afd:1a1f", "aggregated"))
-            self.assertFalse(schema.serving_style_compatible("afd:1a1f", "disagg:1p1d"))
-            # Pools are sized in GPUs: afd needs attn + ffn, not tp * pp.
-            engine = SimpleNamespace(serving_style="afd:2a6f", tp=4, pp=1)
-            self.assertEqual(schema.device_count(engine), 8)
-            engine = SimpleNamespace(serving_style="disagg:2p2d", tp=8, pp=1)
-            self.assertEqual(schema.device_count(engine), 4)
-            engine = SimpleNamespace(serving_style="aggregated", tp=4, pp=2)
-            self.assertEqual(schema.device_count(engine), 8)
-            self.assertTrue(schema.serving_style_compatible("aggregated", "aggregated"))
-        finally:
-            sys.path.pop(0)
-
-    def test_glm53_workload_contract(self):
-        # GLM-5.3 is MLA + DSA, so kv_bytes_per_token uses the latent formula.
-        e = _config("glm53").engine
-        layers, kv_lora_rank, rope, bf16 = 78, 512, 64, 2
-        self.assertEqual(e.kv_bytes_per_token, layers * (kv_lora_rank + rope) * bf16)
-        self.assertEqual((e.quant, e.tp * e.pp, e.ep), ("fp8", 8, True))
-        self.assertFalse(e.verified, "bring-up gate: runs need ALLOW_UNVERIFIED=1")
-        check_ep_legal(e.tp, 256)
-
-    def test_glm53flash_workload_contract(self):
-        # Hybrid: only the 11 sparse-MLA layers hold per-token KV, so kv_bytes_per_token is mandatory.
-        e = _config("glm53flash").engine
-        mla_layers, kv_lora_rank, rope, bf16 = 11, 512, 0, 2
-        self.assertEqual(e.kv_bytes_per_token, mla_layers * (kv_lora_rank + rope) * bf16)
-        self.assertEqual((e.quant, e.tp, e.ep), ("fp8", 4, True))
-        self.assertFalse(e.verified, "bring-up gate: runs need ALLOW_UNVERIFIED=1")
-        check_ep_legal(e.tp, 288)
-
-    def test_grid_run_supports_moe_bringup(self):
-        src = (QB / "cli.py").read_text() + (QB / "engines" / "vllm.py").read_text()
-        self.assertIn("enable_expert_parallel", src)
-        self.assertIn("allow-unverified", src)
+                schema.parse_serving_style(bad)
+        schema.check_ep_legal(8, 256)
+        with self.assertRaises(ValueError):
+            schema.check_ep_legal(7, 256)
+        self.assertFalse(schema.serving_style_compatible("disagg:1p1d", "aggregated"))
+        self.assertFalse(schema.serving_style_compatible("afd:1a1f", "aggregated"))
+        self.assertFalse(schema.serving_style_compatible("afd:1a1f", "disagg:1p1d"))
+        # Pools are sized in GPUs: afd needs attn + ffn, not tp * pp.
+        engine = SimpleNamespace(serving_style="afd:2a6f", tp=4, pp=1)
+        self.assertEqual(schema.device_count(engine), 8)
+        engine = SimpleNamespace(serving_style="disagg:2p2d", tp=8, pp=1)
+        self.assertEqual(schema.device_count(engine), 4)
+        engine = SimpleNamespace(serving_style="aggregated", tp=4, pp=2)
+        self.assertEqual(schema.device_count(engine), 8)
+        self.assertTrue(schema.serving_style_compatible("aggregated", "aggregated"))
 
     def _bench(self, workload, stub_body, sets=(), env=None):
         with tempfile.TemporaryDirectory() as td:
@@ -298,7 +1415,7 @@ class CompareScripts(unittest.TestCase):
         self.assertIn("FAIL", out.stderr)
 
     QWEN_LINE = (
-        'echo "LOOP ctx=${QW_BENCH_PROMPT} bs=${QW_BATCH} kv=bf16'
+        'echo "LOOP ctx=${QW_BENCH_PROMPT} bs=${QW_BATCH} tp=${QW_WORLD} kv=bf16'
         ' ms_per_step=1.000 gdn=${QS_KERNELS} mode=${QW_MODE} k=100"'
     )
 
@@ -315,25 +1432,6 @@ class CompareScripts(unittest.TestCase):
         out, _ = self._bench("llama", "exit 0")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("no quettaserve: block", out.stderr)
-
-
-class EngineBenchContract(unittest.TestCase):
-    """Every QuettaServe bench cell needs a vLLM cell, or the table drops the row."""
-
-    def test_llama_grid_covers_the_batch_bench_cells(self):
-        grid = {tuple(c) for c in _config("llama").grid.cells}
-        expected = {(ctx, bs) for ctx in (100, 1024, 4096) for bs in (1, 8, 16, 32, 64)}
-        self.assertTrue(expected <= grid, f"missing cells: {sorted(expected - grid)}")
-
-    def test_llama_single_grid_covers_the_tp_bench_cells(self):
-        grid = {tuple(c) for c in _config("llama-tp1").grid.cells}
-        expected = {(ctx, 1) for ctx in (100, 1024, 4096, 8192)}
-        self.assertTrue(expected <= grid, f"missing cells: {sorted(expected - grid)}")
-
-    def test_deepseek_grid_covers_the_batch_bench_cells(self):
-        grid = {tuple(c) for c in _config("deepseek").grid.cells}
-        expected = {(ctx, bs) for ctx in (1024, 8192, 16384) for bs in (1, 4, 16, 64)}
-        self.assertEqual(grid, expected, f"grid drift: {sorted(grid ^ expected)}")
 
 
 class TableParity(unittest.TestCase):
@@ -381,11 +1479,6 @@ class TableParity(unittest.TestCase):
         self.assertEqual(out.returncode, expect_rc, out.stderr)
         return out.stdout
 
-    def test_loop_bench_gets_a_ratio(self):
-        out = self._table("LOOP ctx=1024 bs=1 kv=fp16 ms_per_step=10.000 k=100\n")
-        self.assertIn("0.50x", out)
-        self.assertNotIn("withheld", out)
-
     def test_quant_mismatch_flags_and_withholds(self):
         # nvfp4 engine vs bf16 baseline: flagged QUANT, withheld.
         out = self._table(
@@ -413,14 +1506,6 @@ class TableParity(unittest.TestCase):
         )
         self.assertIn("0.50x", out2)
 
-    def test_eager_loop_row_is_grouped_and_flagged(self):
-        # Eager rows keep the ratio but get their own group and an EAGER flag.
-        out = self._table("LOOP ctx=1024 bs=1 kv=fp16 ms_per_step=10.000 gdn=Vllm mode=eager\n")
-        self.assertIn("decode_loop_eager", out)
-        self.assertIn("EAGER", out)
-        self.assertIn("0.50x", out)
-        self.assertIn("engine gdn kernel(s): Vllm", out)
-
     def test_graph_loop_row_has_no_eager_flag(self):
         out = self._table("LOOP ctx=1024 bs=1 kv=fp16 ms_per_step=10.000 gdn=Tiled mode=graph\n")
         self.assertNotIn("EAGER", out)
@@ -432,35 +1517,11 @@ class TableParity(unittest.TestCase):
         self.assertIn('"eager" if kernels == "exact" else "graph"', text)
         self.assertIn("mode={mode}", text)
 
-    def test_per_step_bench_gets_no_ratio(self):
-        out = self._table("decode_batch_paged/1024x1\n                        time:   [9.9 ms 10.0 ms 10.1 ms]\n")
-        self.assertIn("withheld", out)
-        self.assertNotIn("0.50x", out)
-
-    def test_kv_mismatch_is_flagged(self):
-        out = self._table("LOOP ctx=1024 bs=1 kv=nvfp4 ms_per_step=10.000 k=100\n")
-        self.assertIn("KV nvfp4/fp16", out)
-
-    def test_deepseek_kv_difference_is_flagged(self):
-        # bf16 engine vs fp8 baseline: KV flagged, ratio withheld.
-        out = self._table("LOOP ctx=1024 bs=1 kv=bf16 ms_per_step=10.000 k=100\n", kv="fp8")
-        self.assertIn("KV bf16/fp8", out)
-        self.assertNotIn("0.50x", out)
-        self.assertIn("--", out)
-
     BB = (
         "[batch_bench] world=1 bs=1 max_seq=1636 layers=all prompt=1024 "
         "steps=92: median {ms} ms/step, mean 10.100, best 9.900 "
         "-> 100.0 tok/s (median)\n"
     )
-
-    def test_stock_deepseek_bench_line_gets_kv_flag_and_withheld_ratio(self):
-        # batch_bench line: unstated KV is ?, ratio withheld.
-        out = self._table(self.BB.format(ms="10.000"), kv="fp8")
-        self.assertNotIn("0.50x", out)
-        self.assertIn("KV ?/fp8", out)
-        self.assertIn("batch_bench", out)
-        self.assertIn("--", out)
 
     def test_loop_line_supersedes_the_bench_summary(self):
         out = self._table(self.BB.format(ms="20.000") + "LOOP ctx=1024 bs=1 kv=fp16 ms_per_step=10.000 k=100\n")
@@ -473,11 +1534,6 @@ class TableParity(unittest.TestCase):
         self.assertIn("truncated", out)
         self.assertNotIn("10.000", out)
         self.assertNotIn("synchronized step", out)
-
-    def test_h200_grid_is_the_table(self):
-        grid = {tuple(c) for c in _config("llama-big").grid.cells}
-        expected = {(c, b) for c in (1024, 8192, 16384) for b in (1, 4, 16, 64)}
-        self.assertEqual(grid, expected)
 
     def test_duplicate_cells_keep_the_last_measurement(self):
         out = self._table(
@@ -498,9 +1554,6 @@ class TableParity(unittest.TestCase):
 
     def test_comm_bound_cell_is_flagged(self):
         # comm_bound_bs comes from the workload record (deepseek sets 64).
-        import sys
-        import time
-
         base = {
             "recorded_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "gpu": "test",
@@ -540,54 +1593,8 @@ class TableParity(unittest.TestCase):
                 cwd=REPO,
             )
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("COMM", out.stdout)
-
-    def test_no_comm_flag_without_workload_comm_bound(self):
-        # Absent comm_bound_bs means never comm-bound.
-        import sys
-        import time
-
-        base = {
-            "recorded_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "gpu": "test",
-            "vllm": "0",
-            "mode": "FULL",
-            "model": "Llama-3.1-8B-Instruct",
-            "dtype": "float16",
-            "grid": "g",
-            "method": "slope",
-            "kv_cache_dtype": "float16",
-            "nccl_algo": "allreduce:tree;allgather:ring",
-            "nccl_proto": "Simple",
-            "points": [
-                {"ctx": 1024, "bs": 64, "tp": 1, "ms_per_step": 5.0, "tok_s": 12800.0, "r2": 1.0, "kv": "float16"}
-            ],
-        }
-        bench_text = "LOOP ctx=1024 bs=64 kv=fp16 ms_per_step=10.000 k=100\n"
-        with tempfile.TemporaryDirectory() as td:
-            bench = Path(td) / "bench.log"
-            cache = Path(td) / "base.json"
-            bench.write_text(bench_text)
-            cache.write_text(json.dumps(base))
-            out = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "quettabench.cli",
-                    "compare",
-                    str(bench),
-                    str(cache),
-                    "--json",
-                    str(Path(td) / "compare.json"),
-                ],
-                capture_output=True,
-                text=True,
-                env=os.environ,
-                cwd=REPO,
-            )
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertNotIn("COMM", out.stdout)
-        self.assertIn("0.50x", out.stdout)
+        self.assertRegex(out.stdout, r"(?m)^decode_loop +1024 +64 .* COMM$")
+        self.assertIn("COMM = collective-bound (bs>=64)", out.stdout)
 
     def test_grid_prompt_modes(self):
         # clone reproduces the engine's synthetic prompt so both sides route alike.
@@ -598,72 +1605,12 @@ class TableParity(unittest.TestCase):
             self.assertIn(mode, src)
         self.assertIn('return_outputs: str = "none"', src)
 
-    def test_cache_records_prompt_mode(self):
-        self.assertIn("prompt_mode", (QB / "compare.py").read_text())
-
     def test_corpus_mode_requires_an_explicit_corpus(self):
         # No experimental text ships in the repo; corpus mode takes QBENCH_CORPUS.
-        self.assertIn("QBENCH_CORPUS", (QB / "modes" / "serve.py").read_text())
-
-    def test_hash_canonicalization(self):
-        # The gate hashes the completed set, so completion order must not move the hash.
-        import random
-
-        from quettabench.workloads.base import workload_hash
-
-        reqs = synth_requests(24, 64, seed=5)
-        for i, r in enumerate(reqs):
-            r["arrival_ts"] = round(0.25 * i, 6)
-        h = workload_hash(reqs)
-        shuffled = list(reqs)
-        random.Random(7).shuffle(shuffled)
-        self.assertNotEqual([r["order"] for r in shuffled], [r["order"] for r in reqs])
-        self.assertEqual(h, workload_hash(shuffled))
-        prompt_mut = [dict(r) for r in reqs]
-        ids = list(prompt_mut[3]["prompt_token_ids"])
-        ids[0] += 1
-        prompt_mut[3]["prompt_token_ids"] = ids
-        self.assertNotEqual(h, workload_hash(prompt_mut))
-        arrival_mut = [dict(r) for r in reqs]
-        arrival_mut[3]["arrival_ts"] = arrival_mut[3]["arrival_ts"] + 0.5
-        self.assertNotEqual(h, workload_hash(arrival_mut))
-
-    def test_workload_identity_hash(self):
-        from quettabench.workloads.base import workload_hash
-
-        reqs = synth_requests(12, 64, seed=2)
-        for i, r in enumerate(reqs):
-            r["output_length"] = 128 + i
-        h = workload_hash(reqs)
-        self.assertEqual(h, workload_hash(list(reversed(reqs))), "hash must be order-independent")
-        self.assertNotEqual(h, workload_hash(reqs[:-1]), "dropping a request must change the hash")
-        altered = [dict(r) for r in reqs]
-        altered[0] = {**altered[0], "output_length": altered[0]["output_length"] + 1}
-        self.assertNotEqual(h, workload_hash(altered), "changing requested output must change the hash")
-
-    def test_chat_requests_hash_their_messages(self):
-        from quettabench.workloads.base import Request, workload_hash
-
-        def chat(text, reply="r"):
-            return [
-                Request(
-                    [],
-                    0,
-                    output_length=8,
-                    messages=[{"role": "user", "content": text}, {"role": "assistant", "content": reply}],
-                )
-            ]
-
-        self.assertNotEqual(workload_hash(chat("a")), workload_hash(chat("b")))
-        # Assistant content is the engine's reply in a live session, so it does not count.
-        # A recorded reply is sent, so it is hashed; a live reply (the run writes the engine's answer there) is not.
-        self.assertNotEqual(workload_hash(chat("a", "x")), workload_hash(chat("a", "y")))
-        self.assertEqual(
-            workload_hash(chat("a", "x"), live_replies=True), workload_hash(chat("a", "y"), live_replies=True)
-        )
-        ids = [Request([1, 2, 3], 3, output_length=8)]
-        with_messages = [Request([1, 2, 3], 3, output_length=8, messages=chat("a")[0].messages)]
-        self.assertEqual(workload_hash(ids), workload_hash(with_messages))
+        sets = ["mode.grid=smoke", "workload.prompt_mode=corpus", "mode.return_outputs=text"]
+        run = run_grid_cli(grid_argv("llama", *(a for s in sets for a in ("--set", s))), {})
+        why = "prompt_mode=corpus needs QBENCH_CORPUS pointing at a text file"
+        self.assertIn(f"FAILED llama (aborted): {why}", run["stdout"])
 
     def test_serving_emits_verdicts(self):
         schema = (QB / "config" / "schema.py").read_text()
@@ -674,73 +1621,6 @@ class TableParity(unittest.TestCase):
             self.assertIn(tag, lines)
         self.assertIn("FIDELITY", (QB / "compare.py").read_text())
 
-    def test_burst_recovery_and_acceptance(self):
-        from quettabench.metrics.summary import acceptance, burst_recovery
-
-        self.assertEqual(acceptance([1, 2, 3, 4], [1, 2, 9, 4]), (2, 0.5))
-        self.assertEqual(acceptance([], [])[0], 0)
-        recs = (
-            [{"arrival_s": t, "ttft_ms": 100.0} for t in range(0, 5)]
-            + [{"arrival_s": t, "ttft_ms": 9000.0} for t in range(5, 10)]
-            + [{"arrival_s": t, "ttft_ms": 100.0} for t in range(15, 20)]
-        )
-        rec_s, peak = burst_recovery(recs, sla_ttft_ms=1000.0, window_s=5.0)
-        self.assertEqual(peak, 9000.0)
-        self.assertIsNotNone(rec_s)
-        self.assertGreater(rec_s, 0)
-        never = [{"arrival_s": t, "ttft_ms": 9000.0} for t in range(0, 10)]
-        self.assertIsNone(burst_recovery(never, 1000.0, 5.0)[0])
-
-    def test_r2_tokenize_and_output_ids_survive_load(self):
-        from quettabench.workloads import tokenize as trace_tokenize
-
-        importlib.reload(trace_tokenize)
-        recs = [
-            {
-                "model": "DS",
-                "session_id": "s0",
-                "turns": [{"turn_index": 0, "prompt_text": "ab", "reasoning_text": "c", "content_text": "d"}],
-            }
-        ]
-        reqs = trace_tokenize.r2_to_requests(recs, encode=lambda s: [ord(ch) for ch in s])
-        self.assertEqual(reqs[0]["prompt_token_ids"], [97, 98])
-        self.assertEqual(reqs[0]["output_token_ids"], [99, 100])
-        self.assertEqual(reqs[0]["output_length"], 2)
-        self.assertEqual(reqs[0]["source"], "DS")
-        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
-            for r in reqs:
-                fh.write(json.dumps(r) + "\n")
-            p = fh.name
-        loaded = load_trace(p)
-        os.unlink(p)
-        self.assertEqual(loaded[0]["output_token_ids"], [99, 100])
-
-    def test_trace_shapes_parse(self):
-
-        from quettabench.workloads.grid import take
-
-        tf = tempfile.mktemp()
-        open(tf, "w").write(
-            json.dumps({"prompt_token_ids": [1, 2, 3, 4, 5]})
-            + "\n"
-            + json.dumps({"prompt_len": 40})
-            + "\n"
-            + json.dumps({"input_length": 64, "output_length": 128})
-            + "\n"
-        )
-        tr = load_trace(tf)
-        self.assertEqual([r["prompt_len"] for r in tr], [5, 40, 64])
-        self.assertEqual(tr[2]["output_length"], 128)
-        prompts, cycled = take(tr, 6, 20)
-        self.assertTrue(all(len(p) == 20 for p in prompts))
-        self.assertTrue(cycled)
-        os.remove(tf)
-
-    def test_grid_knows_the_trace_mode(self):
-        src = (QB / "workloads" / "grid.py").read_text() + (QB / "config" / "env_map.py").read_text()
-        self.assertIn('"trace"', src)
-        self.assertIn("QBENCH_TRACE", src)
-
     def test_baseline_age_ignores_local_timezone(self):
         out = self._table(
             "LOOP ctx=1024 bs=1 kv=fp16 ms_per_step=10.000 k=100\n",
@@ -750,98 +1630,21 @@ class TableParity(unittest.TestCase):
 
 
 class ConfigTree(unittest.TestCase):
-    def test_grid_sizes_and_step_points(self):
-        self.assertEqual(len(_config("llama").grid.cells), 15)
-        self.assertEqual(len(_config("deepseek").grid.cells), 12)
-        self.assertEqual(len(_config("qwen3").grid.cells), 16)
-        self.assertEqual(_config("llama").grid.step_points, (60, 230, 400))
-
     def test_decode_batch_run_cells(self):
         grid = _config("decode_batch_llama").grid
         self.assertEqual(grid.cells, tuple((20000, bs) for bs in (1, 2, 4, 8, 11, 16, 24)))
         self.assertEqual(grid.cells_over_maxlen, ())
 
-    def test_qwen3_resolves_dense_hybrid_kv(self):
-        e = _config("qwen3").engine
-        # Hybrid stack: KV lives only in the 16 full-attention layers.
-        self.assertEqual(
-            (e.tp, e.kv_bytes_per_token, e.dtype, e.ep, e.verified), (4, 16 * 2 * 4 * 256 * 2, "bfloat16", False, False)
-        )
-
-    def test_pcie_pins_the_collective(self):
-        coll = _config("llama", "hardware.link_profile=pcie").hardware.collective
-        self.assertEqual(
-            set(coll),
-            {
-                "NCCL_ALGO",
-                "NCCL_PROTO",
-                "NCCL_P2P_LEVEL",
-                "NCCL_IB_DISABLE",
-                "NCCL_SOCKET_IFNAME",
-                "LLMSRV_NO_NVLS",
-                "LLMSRV_TWOSHOT_MIN_BYTES",
-            },
-        )
-        self.assertEqual(
-            (coll["NCCL_ALGO"], coll["NCCL_PROTO"], coll["NCCL_P2P_LEVEL"]),
-            ("allreduce:tree;allgather:ring", "Simple", "SYS"),
-        )
-
-    def test_nvlink_exports_only_ib(self):
-        # nvlink: pins come back empty so NCCL keeps NVLS/LL128; only IB stays off.
-        coll = _config("llama", "hardware.link_profile=nvlink").hardware.collective
-        self.assertEqual({k: v for k, v in coll.items() if v}, {"NCCL_IB_DISABLE": "1"})
-
     def test_unknown_link_profile_is_refused(self):
         with self.assertRaisesRegex(ConfigError, "unknown link profile 'tcp'"):
             _config("llama", "hardware.link_profile=tcp")
 
-    def test_max_seq_headroom(self):
-        h = _config("llama").hardware
-        self.assertEqual((h.timing_steps, h.max_seq_headroom), (100, 28))
-
 
 class TraceWorkloads(unittest.TestCase):
-    def test_load_trace_carries_arrivals_and_sessions(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "t.jsonl"
-            p.write_text(
-                json.dumps({"input_length": 8, "output_length": 4, "timestamp": 2000, "session_id": "s1"})
-                + "\n"
-                + json.dumps({"prompt_token_ids": [5, 6, 7], "output_length": 2, "arrival_ts": 3.5})
-                + "\n"
-            )
-            reqs = load_trace(str(p))
-        self.assertEqual(reqs[0]["arrival_ts"], 2.0)
-        self.assertEqual(reqs[0]["session_id"], "s1")
-        self.assertEqual(reqs[0]["output_length"], 4)
-        self.assertEqual(reqs[1]["prompt_token_ids"], [5, 6, 7])
-        self.assertEqual(reqs[1]["arrival_ts"], 3.5)
-        self.assertEqual(reqs[1]["output_length"], 2)
-
     def test_serve_helpers_are_gpu_free(self):
-        # The serving procedure must import without vLLM (CI has no GPU stack).
-        from quettabench.metrics.summary import summarize_serve
-        from quettabench.modes import serve  # noqa: F401
-        from quettabench.workloads.arrival import rebase_arrivals
-
-        self.assertEqual(rebase_arrivals([10.0, 11.0, 14.0], speed=2.0), [0.0, 0.5, 2.0])
-        self.assertEqual(rebase_arrivals([None, None], speed=1.0), [0.0, 0.0])
-        s = summarize_serve(
-            [
-                {"ttft_ms": 10.0, "tpot_ms": 5.0, "out_tokens": 3},
-                {"ttft_ms": 30.0, "tpot_ms": None, "out_tokens": 1},
-                {"ttft_ms": 20.0, "tpot_ms": 7.0, "out_tokens": 3},
-            ],
-            wall_s=2.0,
-            method="nearest",
-        )
-        self.assertEqual(s["n"], 3)
-        self.assertEqual(s["ttft_ms"]["p50"], 20.0)
-        self.assertEqual(s["ttft_ms"]["p99"], 30.0)
-        self.assertEqual(s["tpot_ms"]["p50"], 5.0)
-        self.assertEqual(s["tpot_ms"]["p90"], 7.0)
-        self.assertAlmostEqual(s["tok_s"], 3.5)
+        # This module imports the serving procedure at its top, without vLLM.
+        self.assertEqual(arrival.rebase_arrivals([10.0, 11.0, 14.0], speed=2.0), [0.0, 0.5, 2.0])
+        self.assertEqual(arrival.rebase_arrivals([None, None], speed=1.0), [0.0, 0.0])
 
 
 def text_run(out):
@@ -861,11 +1664,7 @@ def text_run(out):
     return compare.read_rows(out)
 
 
-def logit_row(i, argmax, gap, logprob):
-    return {"request_index": i, "logits": {"argmax": argmax, "top2_gap": gap, "logprob": logprob}}
-
-
-REF = [logit_row(0, [5, 6, 7, 8], [2.0, 0.05, 1.0, 3.0], [-0.1, -0.2, -0.3, -0.4])]
+REF_WITHOUT_TIES = [logit_row(0, [5, 6, 7, 8], [2.0, 0.05, 1.0, 3.0], [-0.1, -0.2, -0.3, -0.4])]
 
 
 class Greedy(unittest.TestCase):
@@ -900,51 +1699,9 @@ class Greedy(unittest.TestCase):
 
 class Logit(unittest.TestCase):
     def test_identical_logits_pass(self):
-        rows = compare.logit(REF, REF)
+        rows = compare.logit(REF_WITHOUT_TIES, REF_WITHOUT_TIES)
         self.assertEqual(rows[-1]["verdict"], "PASS")
         self.assertEqual(rows[-1]["delta_max"], 0.0)
-
-    def test_near_tie_flip_passes_and_hard_flip_fails(self):
-        near = [logit_row(0, [5, 9, 7, 8], [0, 0, 0, 0], [-0.1, -0.25, -0.3, -0.4])]
-        rows = compare.logit(near, REF)
-        self.assertEqual((rows[-1]["near_tie_flips"], rows[-1]["verdict"]), (1, "PASS"))
-        hard = [logit_row(0, [5, 6, 9, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -0.9])]
-        rows = compare.logit(hard, REF)
-        self.assertEqual(rows[-1]["verdict"], "FAIL")
-        self.assertAlmostEqual(rows[-1]["delta_max"], 0.5)
-        text = compare.render_agreement(rows)
-        self.assertEqual(text[0], "DISAGREE req 0 pos=2 reference_gap=1.0000 reference=7 ours=9")
-        self.assertEqual(text[-1], "FIDELITY verdict=FAIL hard_disagreements=1")
-
-    def test_one_bf16_step_is_a_near_tie(self):
-        ref = [logit_row(0, [5, 6], [0.125, 0.126], [-0.1, -0.2])]
-        rows = compare.logit([logit_row(0, [9, 6], [0, 0], [-0.1, -0.2])], ref)
-        self.assertEqual((rows[-1]["near_tie_flips"], rows[-1]["verdict"]), (1, "PASS"))
-        rows = compare.logit([logit_row(0, [5, 9], [0, 0], [-0.1, -0.2])], ref)
-        self.assertEqual(rows[-1]["verdict"], "FAIL")
-
-
-class Band(unittest.TestCase):
-    ONE_FLIP = [logit_row(0, [5, 9, 7, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -0.4])]
-    TWO_FLIPS = [logit_row(0, [1, 9, 7, 8], [0, 0, 0, 0], [-0.1, -0.2, -0.3, -0.4])]
-
-    def test_inside_the_worst_floor_run_passes(self):
-        row = compare.band(self.ONE_FLIP, REF, [REF, self.TWO_FLIPS])
-        self.assertEqual((row["flips"], row["floor_flips"], row["verdict"]), (1, [0, 2], "PASS"))
-        self.assertEqual(
-            compare.render_agreement([row]), ["BAND verdict=PASS flips=1 floor=2 floor_runs=0,2 positions=4"]
-        )
-
-    def test_above_the_floor_fails(self):
-        row = compare.band(self.TWO_FLIPS, REF, [self.ONE_FLIP])
-        self.assertEqual(row["verdict"], "FAIL")
-
-    def test_different_position_counts_are_withheld(self):
-        short = [logit_row(0, [5, 6], [0, 0], [-0.1, -0.2])]
-        self.assertEqual(compare.band(self.ONE_FLIP, REF, [short])["verdict"], "WITHHELD")
-
-
-NOW = calendar.timegm(time.strptime("2026-09-21T14:13:20Z", "%Y-%m-%dT%H:%M:%SZ")) + 2.5 * 86400
 
 
 def golden_pair(log="bench_loop.log", **kw):
@@ -953,25 +1710,7 @@ def golden_pair(log="bench_loop.log", **kw):
     )
 
 
-def by_cell(report):
-    return {(r["ctx"], r["bs"]): r for r in report.rows}
-
-
 class GoldenRows(unittest.TestCase):
-    def test_loop_log_reasons(self):
-        report = golden_pair()
-        rows = by_cell(report)
-        self.assertEqual(rows[(100, 1)]["withheld"], ["kv"])
-        self.assertEqual(rows[(4096, 8)]["withheld"], ["kv"])
-        # LOW R2, RAW and EAGER are flags only: the ratio stays.
-        for cell, flag in (((1024, 16), "LOW R2"), ((4096, 64), "RAW"), ((100, 8), "EAGER")):
-            self.assertIn(flag, rows[cell]["flags"])
-            self.assertEqual(rows[cell]["withheld"], [])
-            self.assertIsNotNone(rows[cell]["ratio"])
-        self.assertEqual(report.ours_only, [(2048, 4, 2), (8192, 1, 1)])
-        self.assertEqual(report.tps_without_theirs, [2])
-        self.assertAlmostEqual(report.age_days, 2.5)
-
     def test_criterion_log_withholds_on_method(self):
         report = golden_pair("bench_criterion.log")
         self.assertFalse(report.comparable)
@@ -996,136 +1735,11 @@ class WorkloadGate(unittest.TestCase):
         ours.header["workload_hash"], theirs.header["workload_hash"] = ours_hash, theirs_hash
         return ours, theirs
 
-    def test_different_hashes_withhold_every_row(self):
-        report = compare.pair(*self.sides("aaaa", "bbbb"), now=NOW)
-        self.assertTrue(report.workload_mismatch)
-        self.assertTrue(all("workload" in r["withheld"] and r["ratio"] is None for r in report.rows))
-        self.assertIn("WORKLOAD MISMATCH engine=aaaa vllm=bbbb", compare.render(report))
-
     def test_one_missing_hash_joins_on_cells_alone(self):
         for hashes in (("aaaa", None), (None, "bbbb"), ("aaaa", "aaaa")):
             report = compare.pair(*self.sides(*hashes), now=NOW)
             self.assertFalse(report.workload_mismatch)
             self.assertEqual(compare.render(report), compare.render(golden_pair()))
-
-
-class NotComparableGate(unittest.TestCase):
-    def test_a_partial_run_or_an_unlisted_file_withholds_every_ratio_and_says_why(self):
-        partial = {"run_status": {"status": "partial", "reason": "1 of 8 requests failed"}}
-        loose = {"summary": {"trace": {"manifest": {"file": "data/t.jsonl", "comparable": False}}}}
-        self.assertEqual(compare.not_comparable(partial), "run status partial: 1 of 8 requests failed")
-        self.assertEqual(compare.not_comparable(loose), "data/t.jsonl is not the file data/MANIFEST.json lists")
-        unlisted = {"summary": {"trace": {"manifest": {"file": "data/u.jsonl", "listed": False, "comparable": False}}}}
-        self.assertEqual(compare.not_comparable(unlisted), "data/u.jsonl is not listed in data/MANIFEST.json")
-        self.assertIsNone(compare.not_comparable({"run_status": {"status": "ok"}}))
-        ours = compare.read_bench_log(FIXTURES / "bench_loop.log")
-        theirs = compare.read_baseline(BASELINE)
-        ours.header["not_comparable"] = compare.not_comparable(partial)
-        report = compare.pair(ours, theirs, now=NOW)
-        self.assertFalse(report.comparable)
-        self.assertTrue(report.rows and all("run" in r["withheld"] and r["ratio"] is None for r in report.rows))
-        self.assertIn(
-            "NOT COMPARABLE engine: run status partial: 1 of 8 requests failed; ratios withheld", compare.render(report)
-        )
-
-
-def observed_run(port=8000, version="0.31.0", env=None, kv=1234567, spec="None", weights="dba1be0"):
-    log = dict.fromkeys(compare.SERVER_LOG_KEYS, 1)
-    log.update(kv_cache_tokens=[kv], speculative_config=spec)
-    process = {"argv": ["vllm", "serve", "m", "--port", str(port), "--tp", "8"], "env": env or {"VLLM_X": "1"}}
-    seen = {"version": version, "models": ["m"], "process": process, "log": log}
-    return {"provenance": {"server_observed": seen, "weights_revision": weights}, "summary": {}}
-
-
-MIX = {
-    "input_tokens": {"p10": 50, "p50": 150, "p90": 300, "mean": 160.0},
-    "output_tokens": {"p10": 10, "p50": 10, "p90": 10, "mean": 10.0},
-    "uncached_prefill_tokens": None,
-    "tool_wait_s": {"p10": 0.0, "p50": 0.2, "p90": 0.5, "mean": 0.25},
-    "session_turns": {"p10": 2, "p50": 2, "p90": 3, "mean": 2.5},
-}
-
-
-class WorkloadMixGate(unittest.TestCase):
-    def test_mixes_within_five_percent_agree_and_beyond_it_are_named(self):
-        near = {**MIX, "input_tokens": {**MIX["input_tokens"], "p50": 157.5}}  # 5% of 157.5 is 7.9: within
-        self.assertEqual(compare.mix_diff(MIX, near), [])
-        far = {**MIX, "input_tokens": {**MIX["input_tokens"], "p50": 165}, "tool_wait_s": None}
-        self.assertEqual(compare.mix_diff(MIX, far), ["input_tokens p50: 150 vs 165", "tool_wait_s: in one run only"])
-        self.assertEqual(compare.mix_diff(None, None), [])
-
-    def test_a_wait_difference_under_its_floor_is_not_a_mix_difference(self):
-        # Recorded waits off: realized waits are the client's turnaround, 1.6 against 2.0 ms, 21% apart but noise.
-        a = {**MIX, "tool_wait_s": {"p10": 0.001, "p50": 0.0016, "p90": 0.003, "mean": 0.0018}}
-        b = {**MIX, "tool_wait_s": {"p10": 0.001, "p50": 0.0020, "p90": 0.003, "mean": 0.0022}}
-        self.assertEqual(compare.mix_diff(a, b), [])
-        # Recorded waits on: 1.0 against 1.2 s is past both the 5% and the 50 ms floor.
-        c = {**MIX, "tool_wait_s": {"p10": 0.5, "p50": 1.0, "p90": 2.0, "mean": 1.1}}
-        d = {**MIX, "tool_wait_s": {"p10": 0.5, "p50": 1.2, "p90": 2.0, "mean": 1.1}}
-        self.assertEqual(compare.mix_diff(c, d), ["tool_wait_s p50: 1 vs 1.2"])
-
-    def test_a_mix_difference_withholds_every_ratio_and_names_the_field(self):
-        ours = compare.read_bench_log(FIXTURES / "bench_loop.log")
-        theirs = compare.read_baseline(BASELINE)
-        ours.header["workload_mix"] = MIX
-        theirs.header["workload_mix"] = {**MIX, "output_tokens": {**MIX["output_tokens"], "mean": 12.0}}
-        report = compare.pair(ours, theirs, now=NOW)
-        self.assertTrue(report.rows and all("mix" in r["withheld"] and r["ratio"] is None for r in report.rows))
-        self.assertIn("MIX DIFF output_tokens mean: 10 vs 12; ratios withheld", compare.render(report))
-
-
-class ServerParity(unittest.TestCase):
-    def test_two_runs_on_one_server_config_pass_whatever_their_port_and_shell(self):
-        a = observed_run(port=8000, env={"VLLM_X": "1", "PWD": "/a", "SSH_TTY": "/dev/pts/1"})
-        b = observed_run(port=8001, env={"VLLM_X": "1", "PWD": "/b"})
-        self.assertEqual(compare.server_parity(a, b), [])
-
-    def test_every_difference_is_named(self):
-        a = observed_run()
-        b = observed_run(version="0.31.1", env={"VLLM_X": "2"}, kv=1000, spec="SpeculativeConfig(method='dspark')")
-        b["provenance"]["server_observed"]["log"]["tensor_parallel_size"] = None
-        self.assertEqual(
-            compare.server_parity(a, b),
-            [
-                "env VLLM_X: '1' vs '2'",
-                "kv_cache_tokens: [1234567] vs [1000]",
-                "speculative_config: 'None' vs \"SpeculativeConfig(method='dspark')\"",
-                "tensor_parallel_size: not observed in one run",
-                "version: '0.31.0' vs '0.31.1'",
-            ],
-        )
-        self.assertEqual(
-            compare.server_parity(a, {"provenance": {}}),
-            ["server not observed in theirs (a run made before server_observed)"],
-        )
-
-    def test_the_servers_flag_exits_1_on_a_difference(self):
-        with tempfile.TemporaryDirectory() as td:
-            dirs = []
-            for name, doc in (("a", observed_run()), ("b", observed_run(port=9)), ("c", observed_run(weights="x"))):
-                (Path(td) / name).mkdir()
-                (Path(td) / name / "run.json").write_text(json.dumps(doc))
-                dirs.append(str(Path(td) / name))
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as same:
-                compare.main([dirs[0], dirs[1], "--servers"])
-            self.assertEqual((same.exception.code, out.getvalue()), (0, "SERVER PARITY same server\n"))
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as differ:
-                compare.main([dirs[0], dirs[2], "--servers"])
-            self.assertEqual(
-                (differ.exception.code, out.getvalue()), (1, "SERVER DIFF weights_revision: 'dba1be0' vs 'x'\n")
-            )
-
-
-BASELINE = FIXTURES / "baseline_llama.json"
-
-
-def run(argv, env=None):
-    out = io.StringIO()
-    with mock.patch.dict(os.environ, env or {}, clear=True), contextlib.redirect_stdout(out):
-        compare.main([str(a) for a in argv])
-    return out.getvalue()
 
 
 class Subcommand(unittest.TestCase):
@@ -1152,40 +1766,6 @@ class Subcommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(compare, "COMPARE_DIR", Path(td)):
             run([FIXTURES / "bench_loop.log", BASELINE])
             self.assertTrue((Path(td) / "bench_loop_vs_baseline_llama.json").is_file())
-
-    def test_method_mismatch_forced_by_flag_or_env(self):
-        with tempfile.TemporaryDirectory() as td:
-            argv = [FIXTURES / "bench_criterion.log", BASELINE, "--json", Path(td) / "r.json"]
-            self.assertIn("ratios are withheld", run(argv))
-            for forced in (run(argv + ["--allow-method-mismatch"]), run(argv, {"QBENCH_ALLOW_METHOD_MISMATCH": "1"})):
-                self.assertNotIn("ratios are withheld", forced)
-                self.assertIn("1.04x", forced)
-
-    def test_engine_facts_from_env(self):
-        with tempfile.TemporaryDirectory() as td:
-            text = run(
-                [FIXTURES / "bench_loop.log", BASELINE, "--json", Path(td) / "r.json"],
-                {"NCCL_ALGO": "Ring", "QBENCH_QUANT": "nvfp4"},
-            )
-        self.assertIn("NCCL MISMATCH engine=Ring/None vllm=auto/auto", text)
-        self.assertIn("QUANT MISMATCH engine=nvfp4 vllm=float16; ratios withheld", text)
-
-    def test_fidelity_or_band_fail_exits_1_after_the_json(self):
-        for kind in ("logit_summary", "band"):
-            with (
-                self.subTest(kind),
-                tempfile.TemporaryDirectory() as td,
-                mock.patch.object(compare, "read_side"),
-                mock.patch.object(compare, "read_rows"),
-                mock.patch.object(compare, "render", return_value=""),
-                mock.patch.object(compare, "pair", return_value=mock.Mock(rows=[], agreement=[])),
-                mock.patch.object(compare, "report_json", return_value={}),
-                mock.patch.object(compare, "compare_runs", return_value=[{"kind": kind, "verdict": "FAIL"}]),
-            ):
-                with self.assertRaises(SystemExit) as e:
-                    run([td, td, "--json", Path(td) / "r.json"])
-                self.assertEqual(e.exception.code, 1)
-                self.assertTrue((Path(td) / "r.json").is_file())
 
     def test_missing_input(self):
         with self.assertRaises(SystemExit) as e:
@@ -1220,10 +1800,6 @@ class BenchLog(unittest.TestCase):
         self.assertEqual(cells[(1024, 1, 2)]["group"], "decode_tp2")
         self.assertIsNone(cells[(1024, 1, 1)]["kv"])
 
-    def test_engine_facts_fill_the_header(self):
-        side = compare.read_bench_log(FIXTURES / "bench_loop.log", {"quant": "nvfp4", "nccl_algo": "Ring"})
-        self.assertEqual((side.header["quant"], side.header["nccl_algo"]), ("nvfp4", "Ring"))
-
 
 class Baseline(unittest.TestCase):
     def test_golden_baseline(self):
@@ -1239,21 +1815,8 @@ class Baseline(unittest.TestCase):
         self.assertIsNone(raw["ms_at_eval"])
         self.assertFalse(raw["measured"])
 
-    def test_age(self):
-        side = compare.read_baseline(FIXTURES / "baseline_llama.json")
-        self.assertTrue(math.isclose(compare.age_days(side, 1790000000 + 86400), 1.0))
-
 
 class RunDir(unittest.TestCase):
-    def test_bench_run_reads_as_its_log(self):
-        for log in ("bench_loop.log", "bench_criterion.log"):
-            with self.subTest(log=log), tempfile.TemporaryDirectory() as td:
-                run = compare.read_run(bench_run_dir(Path(td) / "qs", FIXTURES / log))
-                side = compare.read_bench_log(FIXTURES / log)
-                self.assertEqual(run.rows, side.rows)
-                self.assertEqual(run.notes, side.notes)
-                self.assertEqual(run.header["method"], side.header["method"])
-
     def test_writer_rows_read_as_hand_written_rows(self):
         def hand_written(out, log):
             out.mkdir(parents=True)

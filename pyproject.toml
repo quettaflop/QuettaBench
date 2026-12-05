@@ -19,6 +19,8 @@ dependencies = [
 [project.optional-dependencies]
 # shellcheck: actionlint lints workflow run steps with it when on PATH.
 dev = ["pre-commit", "shellcheck-py"]
+# s3:// trace roots and qbench upload, which writes with PutObject's IfNoneMatch and IfMatch.
+s3 = ["boto3>=1.36"]
 # Pin torch and vllm to the serving stack's versions: probes time vLLM's own kernels.
 probe = ["torch>=2.1", "vllm>=0.6"]
 
@@ -57,6 +59,6 @@ check_untyped_defs = true
 [[tool.mypy.overrides]]
 module = [
     "torch.*", "vllm.*", "triton.*", "transformers.*", "datasets.*", "safetensors.*", "flashinfer.*", "nixl.*",
-    "engine.*", "simulator.*", "kernel_composed.*",
+    "engine.*", "simulator.*", "kernel_composed.*", "boto3.*", "botocore.*",
 ]
 ignore_missing_imports = true

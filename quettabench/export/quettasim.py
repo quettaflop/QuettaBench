@@ -21,8 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from quettabench.metrics.results import RUN_MARKERS, bench_sha, write_atomic
+from quettabench.metrics.results import RUN_MARKERS, bench_sha, require_ok_run, write_atomic
 from quettabench.metrics.summary import SUMMARY_FIELDS, summarize_cell
+from quettabench.probes.base import measured
 
 TP_DEGREES = (2, 4)
 # Older than any finish time.
@@ -41,16 +42,12 @@ def run_dirs(root: Path) -> dict[Path, str | None]:
     for run_dir in dirs:
         if run_dir.name == "server" and run_dir.parent in dirs:
             continue
-        path = run_dir / "run.json"
-        if not path.exists():
-            runs[run_dir] = "no run.json"
-            continue
         try:
-            status = json.loads(path.read_text())["run_status"]["status"]
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            runs[run_dir] = f"run.json unreadable ({type(e).__name__})"
-            continue
-        runs[run_dir] = None if status == "ok" else f"run_status {status}"
+            require_ok_run(run_dir)
+        except ValueError as e:
+            runs[run_dir] = str(e)
+        else:
+            runs[run_dir] = None
     return runs
 
 
@@ -149,6 +146,7 @@ REDUCE = {
     "flash_attn": "median",
     "chunked_prefill_attn": "median",
     "gdn": "median",
+    "softmax": "median",
 }
 # The key a collectives row replaces a dest row on.
 COLLECTIVE_KEY = ("op", "world", "bytes")
@@ -158,6 +156,18 @@ ROW_KEYS = {
     ("flash_attn", "flash_attn"): GEOMETRY,
     ("flash_attn", "fa3_prefill"): GEOMETRY,
     ("chunked_prefill_attn", "fa3_cross"): GEOMETRY,
+    ("softmax", "standalone"): ("op", "impl", "phase", "rows", "cols", "top_k", "in_dtype", "out_dtype"),
+    ("softmax", "attention"): (
+        "head_config",
+        "phase",
+        "batch",
+        "q_len",
+        "kv_len",
+        *GEOMETRY,
+        "causal",
+        "dtype",
+        "fa_version",
+    ),
     ("gemm", "gemm"): ("M", "N", "K"),
     ("gemm", "gemm_wide"): ("M", "N", "K"),
     ("moe", "moe"): ("tokens", "n_experts", "top_k", "intermediate", "hidden"),
@@ -308,6 +318,8 @@ def found(results_dirs: Iterable[Path]) -> dict[Path, dict[str, list[Source]]]:
             for row in _rows(run):
                 if Path(row["table"]).is_absolute() or ".." in Path(row["table"]).parts:
                     raise SystemExit(f"{path}: table {row['table']!r} leaves kernel_data")
+                if not measured(row["value"]):
+                    continue
                 rows = mine.setdefault(Path(DIRS[row["timing"]], row["table"]), Rows(row["probe"], set(), []))
                 rows.timings.add(row["timing"])
                 rows.cells.append({**row["key"], **row["value"]})
@@ -321,9 +333,15 @@ def found(results_dirs: Iterable[Path]) -> dict[Path, dict[str, list[Source]]]:
     return tables
 
 
+def _table_kind(probe: str, rel: Path) -> str:
+    if probe == "softmax" and rel.parent.name == "softmax":
+        return "standalone" if rel.stem.endswith("_standalone") else "attention"
+    return rel.parent.name
+
+
 def _runs_used(probe: str, rel: Path, sources: list[Source]) -> list[Source]:
     """A keyed table uses every run (from the last without --append for gemm and moe), else the last."""
-    kind = rel.parts[-2]
+    kind = _table_kind(probe, rel)
     if (probe, kind) in JSON_UNION and rel.suffix == ".json":
         return sources
     if (probe, kind) not in ROW_KEYS or rel.suffix != ".csv":
@@ -340,7 +358,8 @@ def _key(row: dict, key: tuple[str, ...]) -> tuple:
         (row.get("op") or "all_reduce")
         if c == "op"
         else row[c]
-        if c in ("gpu", "layout")
+        if c in ("gpu", "layout", "impl", "phase", "in_dtype", "out_dtype", "head_config", "causal", "dtype")
+        or (c == "top_k" and row.get("impl") == "torch.softmax" and row[c] == "")
         else float(row[c])
         if c == "total_weight_gb"
         else int(row[c])
@@ -378,10 +397,13 @@ def _read_csv(
         raise SystemExit(f"{rel.as_posix()}: {run} has no header (empty CSV)")
     for n, row in enumerate(rows, 1):
         try:
-            if None in row or None in row.values() or not all(row.get(c) for c in key if c != "op"):
+            optional = {"op"} if key == COLLECTIVE_KEY else set()
+            if key == ROW_KEYS["softmax", "standalone"] and row.get("impl") == "torch.softmax":
+                optional.add("top_k")
+            if None in row or None in row.values() or not all(row.get(c) for c in key if c not in optional):
                 raise ValueError
             _key(row, key)
-        except ValueError:
+        except (ValueError, KeyError):
             raise SystemExit(f"{rel.as_posix()}: {run} row {n} malformed") from None
     return fields, rows
 
@@ -535,7 +557,7 @@ def _write(rel: Path, by_probe: dict[str, list[Source]], out: Path, old: Source 
         return _union_json(rel, olds + used["elementwise"] + used["gemm"], out)
     (probe,) = probes
     sources = used[probe]
-    key = ROW_KEYS.get((probe, rel.parts[-2]), ())
+    key = ROW_KEYS.get((probe, _table_kind(probe, rel)), ())
     if old and rel.suffix == ".json":
         return _union_json(rel, olds + sources, out)
     if old and rel.suffix == ".csv":
@@ -546,7 +568,9 @@ def _write(rel: Path, by_probe: dict[str, list[Source]], out: Path, old: Source 
         newer = {_key(r, key) for s in sources if key for r in _read_csv(rel, s[1], s[2], key)[1]}
         _lost(rel, old, out, key, newer)
         return runs
-    if len(sources) == 1 and rel.suffix == ".csv":
+    # A sorted table's probe records rows as it measures them, so even one run's rows go through the union, which
+    # sorts them and keeps the last row on a key.
+    if len(sources) == 1 and rel.suffix == ".csv" and (probe, rel.parts[-2]) not in SORTED:
         _, table, run, _ = sources[0]
         _write_csv(out, *_read_csv(rel, table, run, key), table)
         return [run]
@@ -653,7 +677,7 @@ def build_tpn(n: int, tpn_csv: Path, out_json: Path, tp1_csv: Path, gpu: str) ->
             f"TOTAL tp{n} comm per new token (NOT per-extra-rank). Pinned in the "
             f"deployment JSON key prefill_tp_comm_ms_per_token of the {gpu}x{n} config; "
             "every config without the pin keeps PREFILL_TP_COMM_MS_PER_TOKEN*(tp-1). "
-            "Regenerate: just export. Sources: "
+            "Regenerate: qbench export. Sources: "
             f"serving_stage_split.py --tensor-parallel-size {{1,{n}}} on {gpu}."
         ),
     }
@@ -693,7 +717,7 @@ def build_tp2(tp1_csv: Path, tp2_csv: Path, out_json: Path, gpu: str) -> None:
         "constants": {"PREFILL_TP_COMM_MS_PER_TOKEN": comm},
         "nccl_physics_band_ms_per_1k": list(NCCL_PHYSICS_BAND_MS_PER_1K),
         "within_physics_band_plus_1": in_band,
-        "_notes": "comm = tp2 prefill span minus half of tp1; regenerate with just export",
+        "_notes": "comm = tp2 prefill span minus half of tp1; regenerate with qbench export",
     }
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(payload, indent=2) + "\n")

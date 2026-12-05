@@ -5,21 +5,15 @@ import importlib
 import json
 import os
 import shutil
-import struct
 import sys
+from pathlib import Path
+
+from quettabench.engines.checkpoint import LINEAGE, local_checkpoint, shard_headers
 
 N_LAYERS = 13  # Layers 0-12 sit in the 16 downloaded shards.
 # The checkpoint dir name is not a Python identifier, so its modeling code is copied into this package.
 PKG = "kimi_k3_truncated_mod"
 PKG_FILES = ("configuration_kimi_k3.py", "modeling_kimi_linear.py")
-
-
-def shard_headers(path: str) -> dict:
-    with open(path, "rb") as fh:
-        n = struct.unpack("<Q", fh.read(8))[0]
-        hdr = json.loads(fh.read(n))
-    hdr.pop("__metadata__", None)
-    return hdr
 
 
 def layer_of(name: str) -> int | None:
@@ -36,7 +30,7 @@ def build(src: str, dst: str) -> None:
         link = os.path.join(dst, f)
         if os.path.islink(link):
             os.unlink(link)
-        os.symlink(os.path.join("..", "model", f), link)
+        os.symlink(os.path.relpath(os.path.join(src, f), dst), link)
 
     with open(os.path.join(src, "config.json")) as f:
         cfg = json.load(f)
@@ -93,7 +87,8 @@ def build(src: str, dst: str) -> None:
     skip = set(present) | {"config.json", "model.safetensors.index.json"}
     copied = []
     for f in sorted(os.listdir(src)):
-        if f in skip or f.startswith("."):
+        # A subdirectory (Llama's original/ weights) is no file of the cut checkpoint.
+        if f in skip or f == LINEAGE or f.startswith(".") or os.path.isdir(os.path.join(src, f)):
             continue
         with open(os.path.join(src, f), "rb") as r, open(os.path.join(dst, f), "wb") as w:
             w.write(r.read())
@@ -208,10 +203,16 @@ def gate_c_name_diff(dst: str, wm: dict) -> None:
 
 def main() -> None:
     src, dst = sys.argv[1], sys.argv[2]
+    lineage = Path(dst) / LINEAGE
+    lineage.unlink(missing_ok=True)
     build(src, dst)
     gate_a_autoconfig(dst)
     wm = gate_b_shards_exist(dst)
     gate_c_name_diff(dst, wm)
+    # Lets compare hold a run on dst to a reference run on src cut at N_LAYERS.
+    parent, child = local_checkpoint(src, N_LAYERS), local_checkpoint(dst)
+    if parent and child:
+        lineage.write_text(json.dumps({"parent": parent, "child": child, "layers": N_LAYERS}) + "\n")
     print("truncated model dir OK:", dst)
 
 

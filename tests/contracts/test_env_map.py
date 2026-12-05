@@ -38,7 +38,7 @@ class ReadEnv(unittest.TestCase):
                 "engine.ep": True,
                 "provenance.engine_sha": "1234567",
                 "hardware.visible_devices": "0",
-                "compare.allow_method_mismatch": True,
+                "compare.allow_method_mismatch": False,
                 "detect.tpu_name": "v5",
             },
         )
@@ -48,6 +48,18 @@ class ReadEnv(unittest.TestCase):
 
     def test_enable_ep_falsy_values_turn_ep_off(self):
         self.assertEqual(read_env({"ENABLE_EP": "0"}), {"engine.ep": False})
+
+    def test_switch_values(self):
+        for var, path in (
+            ("QBENCH_ALLOW_METHOD_MISMATCH", "compare.allow_method_mismatch"),
+            ("ENABLE_EP", "engine.ep"),
+        ):
+            for raw, on in (("0", False), ("false", False), (" No ", False), ("OFF", False), ("1", True), ("on", True)):
+                with self.subTest(var=var, raw=raw):
+                    self.assertEqual(read_env({var: raw}), {path: on})
+            self.assertEqual(read_env({var: ""}), {})
+            with self.assertRaisesRegex(ConfigError, f"env {var}='enabled': not a valid flag"):
+                read_env({var: "enabled"})
 
     def test_qs_sha_wins_over_ds_engine_sha(self):
         got = read_env({"QS_SHA": "aaa", "DS_ENGINE_SHA": "bbb"})
@@ -89,6 +101,7 @@ ALLOWLIST = {
     "quettabench/probes/gdn.py",
     "quettabench/probes/gemm.py",
     "quettabench/probes/reparallel.py",
+    "quettabench/probes/softmax.py",
     "quettabench/probes/vllm_allreduce.py",
     "quettabench/profiling/kv_transfer.py",
 }
@@ -154,6 +167,12 @@ class NoEnviron(unittest.TestCase):
             os.environ, {"VLLM_USE_V1": "1", "NCCL_IB_DISABLE": "1", "HF_TOKEN": "x", "HOME": "/h"}, clear=True
         ):
             self.assertEqual(env_map.server_env(), {"HF_TOKEN": "x", "NCCL_IB_DISABLE": "1", "VLLM_USE_V1": "1"})
+
+    def test_sglang_server_env(self):
+        settings = {"SGLANG_ENABLE_TORCH_COMPILE": "1", "SGL_KERNEL_ENABLE_FP8": "1"}
+        with mock.patch.dict(os.environ, {**settings, "SGLTEST": "outside the prefix"}, clear=True):
+            self.assertEqual(env_map.server_env(), settings)
+            self.assertEqual(env_map.controlled_server_env(), settings)
 
     def test_allowlist_has_no_stale_entries(self):
         stale = sorted(ALLOWLIST - env_readers())

@@ -6,15 +6,23 @@ import re
 import statistics
 from array import array
 from dataclasses import dataclass, field, fields
+from itertools import groupby
+from operator import itemgetter
 
 # Every latency mean and percentile of a BenchmarkSummary or TurnSummary.
 LATENCY_FIELD = re.compile(r"^(steady_)?(mean|median|p\d+)_(ttft|tpot|itl|e2el)_ms$")
+# Every rate of a BenchmarkSummary, over its window or its busy time.
+RATE_FIELD = re.compile(r"^(busy_)?(request|session|input_token|output_token|total_token)_throughput$")
 # Under this a gap is two tokens stamped by one event-loop wakeup, not a decode step.
 ITL_COALESCED_MS = 0.05
 # Above this share of gaps the client, not the server, shaped the ITL tail.
 ITL_COALESCED_WARN_FRAC = 0.01
 # A chunk_tokens entry for a chunk the server sent no count on; the series is an array, which holds no None.
 NO_COUNT = -1
+# Request and latency percentiles interpolate linearly between the two nearest ranks, numpy's default, as vllm bench
+# serve computes them (np.percentile, benchmarks/serve.py:786-806 in v0.34.0), and each of their sections states it.
+# The client loop-lag gates keep the statistic their limits were set on.
+PERCENTILE_METHOD = "linear"
 
 
 @dataclass
@@ -33,7 +41,7 @@ class RequestResult:
     error: str | None = None
     # A timeout means the client cut the stream: the slowest requests are missing from the tail.
     error_kind: str | None = None  # "timeout" | "http_error" | "connection_error" | "client_error" | ...
-    # Without a usage block token counts are 0 and throughputs are meaningless.
+    # True when the usage block had both prompt_tokens and completion_tokens; a missing count is 0, not measured.
     usage_reported: bool = False
     # usage.prompt_tokens_details.cached_tokens: billed cached prompt tokens; None unless the server reports
     # them (vLLM: --enable-prompt-tokens-details). Not the cache estimate below.
@@ -55,12 +63,13 @@ class RequestResult:
     # Seconds of the request's send to last chunk the client spent in a loop stall or gc pause over 5 ms.
     client_stall_s: float | None = None
     client_stall_ttft_s: float | None = None
-    # Held out of the summary by --discard-first; still kept in per_request.
+    # Held out of the summary by mode.discard_first; still written to requests.jsonl.
     excluded_from_summary: bool = False
 
     # Captured only on request, to splice the reply into later turns; not written to run.json.
     generated_text: str | None = None
-    # "first_payload_chunk" (chat) or "first_nonempty_text" (completions).
+    # Which chunk is the first token: "first_output_chunk" on chat, the first whose delta carries output (vLLM
+    # v0.34.0's rule); "first_choices_chunk" on completions, the first chunk with choices.
     ttft_rule: str | None = None
     # "slot" (closed loop, concurrency slot grant) or "arrival" (open loop, scheduled arrival).
     ttft_basis: str | None = None
@@ -117,6 +126,16 @@ class RequestResult:
         return (self.e2el - self.ttft) / (self.output_tokens - 1)
 
 
+# Stated in run.json's serve section beside percentile_method; compare pairs only runs that state the same.
+TPOT_RULE = "(e2el - ttft) / (n - 1)"
+
+
+def tpot_ms(result) -> float | None:
+    """The one TPOT every summary, bound and window reads, in ms; None under 2 output tokens. vllm bench serve's
+    rule (benchmarks/serve.py:654-658 in v0.34.0): (latency - ttft) / (output tokens - 1)."""
+    return None if result.tpot is None else result.tpot * 1000
+
+
 def annotate_request_observability(
     result: RequestResult,
     *,
@@ -134,9 +153,7 @@ def annotate_request_observability(
     if run_start is not None and result.sent_perf_s is not None:
         result.sent_at_s = result.sent_perf_s - run_start
     result.max_tokens_requested = int(getattr(request, "max_tokens", 0) or 0)
-    # A trajectory turn keeps its recorded count in metadata; a token-id request has it as prompt_len.
-    recorded = (getattr(request, "metadata", None) or {}).get("planned_total_context_tokens")
-    result.recorded_input_tokens = int(recorded or getattr(request, "prompt_len", 0) or 0) or None
+    result.recorded_input_tokens = getattr(request, "recorded_prompt_tokens", 0) or None
     messages = getattr(request, "messages", None) or ()
     result.message_count = len(messages)
     result.prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
@@ -231,7 +248,7 @@ class BenchmarkSummary:
     timeout_requests: int = 0
     error_kinds: dict = field(default_factory=dict)
     failed_with_partial_ttft: int = 0
-    # 0 means token counts and throughputs are zero-filled, not measured.
+    # Successful requests that reported both token counts; the others' missing counts are 0, not measured.
     usage_reported_requests: int = 0
 
     # Over total wall clock; below saturation this is the offered rate.
@@ -261,6 +278,7 @@ class BenchmarkSummary:
     server_cached_tokens: int | None = None
     server_cache_hit_rate: float | None = None
 
+    percentile_method: str = PERCENTILE_METHOD
     mean_ttft_ms: float = 0.0
     median_ttft_ms: float = 0.0
     p90_ttft_ms: float = 0.0
@@ -353,19 +371,10 @@ def _inflight_halves(results) -> tuple[float, float]:
     return mean_over(t0, tm), mean_over(tm, t1)
 
 
-PERCENTILE_METHODS = ("nearest", "linear")
-
-
-def percentile(values, p: float, method: str) -> float:
-    """Percentile by nearest rank (what the summary publishes) or by linear interpolation."""
-    if method not in PERCENTILE_METHODS:
-        raise ValueError(f"unknown percentile method {method!r}; expected one of {PERCENTILE_METHODS}")
+def percentile(values, p: float) -> float:
+    """0.0 for no values, as vllm bench serve reads them (`np.percentile(values or 0, p)`)."""
     sorted_data = sorted(values)
     n = len(sorted_data)
-    if method == "nearest":
-        if not n:
-            raise ValueError("nearest-rank percentile of no values")
-        return sorted_data[min(n - 1, max(0, math.ceil(p * n / 100) - 1))]
     if not n:
         return 0.0
     idx = (p / 100) * (n - 1)
@@ -377,8 +386,8 @@ def percentile(values, p: float, method: str) -> float:
     return sorted_data[lo] * (1 - frac) + sorted_data[hi] * frac
 
 
-def pcts(values, method: str) -> dict:
-    return {f"p{q}": percentile(values, q, method) for q in (50, 90, 95, 99)}
+def pcts(values) -> dict:
+    return {f"p{q}": percentile(values, q) for q in (50, 90, 95, 99)}
 
 
 # Idle longer than this inside the window means an agent waited for an arrival, not a handover between sessions.
@@ -455,6 +464,17 @@ def steady_window(
 def sent_at(r) -> float | None:
     """When the driver sent r, on the run clock; the slot grant for a driver that stamps no send."""
     return r.sent_at_s if r.sent_at_s is not None else r.semaphore_acquired_at_s
+
+
+def window_requests(results, start: float, end: float) -> tuple[list, list]:
+    """A window's successful requests: those completed inside it, the rates' count, and of them those also sent
+    inside it, the latency sample."""
+    done = [
+        r
+        for r in results
+        if r is not None and r.success and r.completed_at_s is not None and start < r.completed_at_s <= end
+    ]
+    return done, [r for r in done if (sent := sent_at(r)) is not None and sent >= start]
 
 
 def chunk_times(r) -> list[float]:
@@ -538,14 +558,53 @@ def ttft_ms_summary(results) -> dict | None:
     ttfts = [r.ttft * 1000 for r in results if r.success and r.ttft is not None]
     if not ttfts:
         return None
-    return {"n": len(ttfts), **{p: percentile(ttfts, p, "nearest") for p in (50, 90, 99)}}
+    return {"n": len(ttfts), **{p: percentile(ttfts, p) for p in (50, 90, 99)}}
+
+
+def ttft_activity(results, idle_s: float, withheld: bool = False) -> dict:
+    """Group observed sends across the measured pass using the latest completion of any request."""
+    rows = [r for r in results if r is not None]
+    phases: dict[str, list] = {"first_observed": [], "after_idle": [], "warm_only": []}
+    separated = []
+    spans: list[tuple[float, float, RequestResult]] = []
+    for r in rows:
+        start, end = sent_at(r), r.completed_at_s
+        if start is None or end is None or not -math.inf < start <= end < math.inf:
+            # An untimed request could span any apparent gap.
+            break
+        spans.append((start, end, r))
+    else:
+        latest_close: float | None = None
+        for start, simultaneous in groupby(sorted(spans, key=itemgetter(0)), key=itemgetter(0)):
+            gap: float | None = None if latest_close is None else max(0.0, start - latest_close)
+            phase = "first_observed" if gap is None else "after_idle" if gap >= idle_s else "warm_only"
+            for _, end, r in simultaneous:
+                if not r.excluded_from_summary:
+                    phases[phase].append(r)
+                if phase != "warm_only":
+                    separated.append(
+                        {
+                            "request_index": r.request_index,
+                            "phase": phase,
+                            "idle_s": gap,
+                            "ttft_ms": None if r.ttft is None else r.ttft * 1000,
+                        }
+                    )
+                latest_close = end if latest_close is None else max(latest_close, end)
+    return {
+        "idle_s": idle_s,
+        "percentile_method": PERCENTILE_METHOD,
+        "unknown_requests": len(rows) if len(spans) < len(rows) else 0,
+        "separated": separated,
+        **{f"{phase}_ttft_ms": None if withheld else ttft_ms_summary(group) for phase, group in phases.items()},
+    }
 
 
 def mix_stats(values) -> dict | None:
     """Summarize one workload-mix field."""
     if not values:
         return None
-    return {**{f"p{p}": percentile(values, p, "nearest") for p in (10, 50, 90)}, "mean": sum(values) / len(values)}
+    return {**{f"p{p}": percentile(values, p) for p in (10, 50, 90)}, "mean": sum(values) / len(values)}
 
 
 def workload_mix(results, inside, done_ids, stratum_of=None) -> dict:
@@ -685,8 +744,7 @@ def steady_section(
         )
     }
     ok = [r for r in results if r is not None and r.success and r.completed_at_s is not None]
-    done = [r for r in ok if start < r.completed_at_s <= end]
-    inside = [r for r in done if sent_at(r) is not None and sent_at(r) >= start]
+    done, inside = window_requests(ok, start, end)
     cache = w["cache"] = cache_steady(inside, start, end)
     if cache is not None and cache["steady"] is False:
         w["valid"] = False
@@ -716,22 +774,18 @@ def steady_section(
             "output_tok_s": width_weighted(rates, widths),
             "requests_in_flight": {k: v for k, v in width_weighted(inflight, widths).items() if k != "cv"},
         },
-        percentile_method="nearest",
+        percentile_method=PERCENTILE_METHOD,
     )
     series = {
         "ttft_ms": [r.ttft * 1000 for r in inside if r.ttft is not None],
-        # (E2E - TTFT) / (output tokens - 1) per request: AIPerf's and AgentX's inter-token latency.
-        "tpot_ms": [
-            (r.e2el - r.ttft) * 1000 / (r.output_tokens - 1)
-            for r in inside
-            if r.e2el is not None and r.ttft is not None and r.output_tokens > 1
-        ],
-        # Gaps between streamed chunks, pooled: AIPerf's inter-chunk latency, not its ITL.
+        # (E2E - TTFT) / (output tokens - 1) per request, vllm bench serve's TPOT.
+        "tpot_ms": [tpot for r in inside if (tpot := tpot_ms(r)) is not None],
+        # Chunk gaps, every request's pooled: AIPerf's inter-chunk latency.
         "chunk_gap_ms": [t * 1000 for r in inside for t in (r.itl or [])],
     }
     for name, values in series.items():
-        w[name] = {p: percentile(values, p, "nearest") for p in (50, 90, 99)} if values else None
-    # AgentX's interactivity: 1 / its p90 inter-token latency, which is per request.
+        w[name] = {p: percentile(values, p) for p in (50, 90, 99)} if values else None
+    # Interactivity: 1000 / TPOT p90, the tokens a second nine requests in ten decode at or faster.
     tpot = w["tpot_ms"]
     w["interactivity_p90_tok_s"] = 1000 / tpot[90] if tpot and tpot[90] > 0 else None
     w["workload_mix"] = workload_mix(results, inside, done_ids, stratum_of)
@@ -744,8 +798,9 @@ def steady_ttfts(indexed_ttfts, concurrency: int) -> list | None:
     return rest if len(rest) >= concurrency else None
 
 
-def summarize_serve(records, wall_s: float, method: str, closed_concurrency: int = 0) -> dict:
-    """closed_concurrency > 0 adds steady-state TTFT percentiles; records then carry their dispatch index."""
+def summarize_serve(records, wall_s: float, closed_concurrency: int = 0) -> dict:
+    """closed_concurrency > 0 adds steady-state TTFT percentiles; records then carry their dispatch index. ttft_rule
+    names the chunk each record's driver took as its first token (RequestResult.ttft_rule)."""
     if not records:
         raise ValueError("no completed requests")
     ttft = [r["ttft_ms"] for r in records]
@@ -753,15 +808,17 @@ def summarize_serve(records, wall_s: float, method: str, closed_concurrency: int
     toks = sum(r["out_tokens"] for r in records)
     out = {
         "n": len(records),
-        "percentile_method": method,
-        "ttft_ms": pcts(ttft, method),
-        "tpot_ms": pcts(tpot, method) if tpot else None,
+        "percentile_method": PERCENTILE_METHOD,
+        "ttft_ms": pcts(ttft),
+        "tpot_ms": pcts(tpot) if tpot else None,
+        "ttft_rule": "+".join(sorted({r["ttft_rule"] for r in records if r.get("ttft_rule")})) or None,
+        "tpot_rule": TPOT_RULE,
         "req_s": len(records) / wall_s if wall_s > 0 else 0.0,
         "tok_s": toks / wall_s if wall_s > 0 else 0.0,
     }
     if closed_concurrency:
         steady = steady_ttfts(((r["index"], r["ttft_ms"]) for r in records), closed_concurrency)
-        out["steady_ttft_ms"] = pcts(steady, method) if steady else None
+        out["steady_ttft_ms"] = pcts(steady) if steady else None
     return out
 
 
@@ -772,6 +829,13 @@ def withhold_latency(*summaries) -> None:
         for f in fields(summary):
             if LATENCY_FIELD.match(f.name):
                 setattr(summary, f.name, None)
+
+
+def withhold_throughput(summary: BenchmarkSummary) -> None:
+    """Sets every rate of the summary to None: the client could not keep up, so it set them, not the server."""
+    for f in fields(summary):
+        if RATE_FIELD.match(f.name):
+            setattr(summary, f.name, None)
 
 
 def sla_verdict(summary: dict, sla_ttft_ms, sla_tpot_ms, failed: int = 0) -> list[str]:
@@ -805,7 +869,7 @@ def burst_recovery(records, sla_ttft_ms, window_s: float = 5.0):
     buckets: dict[int, list[float]] = {}
     for r in rs:
         buckets.setdefault(int((r["arrival_s"] - t0) // window_s), []).append(r["ttft_ms"])
-    p99 = {w: percentile(v, 99, "nearest") for w, v in buckets.items()}
+    p99 = {w: percentile(v, 99) for w, v in buckets.items()}
     peak_w = max(p99, key=lambda w: p99[w])
     for w in sorted(p99):
         if w > peak_w and p99[w] <= sla_ttft_ms:
@@ -824,7 +888,7 @@ def aggregate(
     warmup_concurrency: int = 0,
     planned_turns: dict | None = None,
 ) -> BenchmarkSummary:
-    """Summarize a run's rows; requests held out by --discard-first are in no statistic, and planned_turns says
+    """Summarize a run's rows; requests held out by mode.discard_first are in no statistic, and planned_turns says
     which sessions ran every turn."""
     excluded = sum(1 for r in results if r.excluded_from_summary)
     results = [r for r in results if not r.excluded_from_summary]
@@ -866,8 +930,8 @@ def aggregate(
             if r.ttft is not None:
                 ttfts.append(r.ttft * 1000)
                 steady_pairs.append((r.request_index if r.request_index is not None else pos, r.ttft * 1000))
-            if r.tpot is not None:
-                tpots.append(r.tpot * 1000)
+            if (tpot := tpot_ms(r)) is not None:
+                tpots.append(tpot)
             if r.itl:
                 itls.extend(t * 1000 for t in r.itl)
             if r.e2el is not None:
@@ -929,33 +993,33 @@ def aggregate(
     if ttfts:
         summary.mean_ttft_ms = statistics.mean(ttfts)
         summary.median_ttft_ms = statistics.median(ttfts)
-        summary.p90_ttft_ms = percentile(ttfts, 90, "linear")
-        summary.p99_ttft_ms = percentile(ttfts, 99, "linear")
+        summary.p90_ttft_ms = percentile(ttfts, 90)
+        summary.p99_ttft_ms = percentile(ttfts, 99)
         # Single-turn runs only: a session run's request index is session-major, not dispatch order, and its
         # steady numbers come from steady_section.
         steady = steady_ttfts(steady_pairs, concurrency) if load_mode == "closed-loop" and not by_session else None
         if steady:
             summary.steady_median_ttft_ms = statistics.median(steady)
-            summary.steady_p99_ttft_ms = percentile(steady, 99, "linear")
+            summary.steady_p99_ttft_ms = percentile(steady, 99)
 
     if tpots:
         summary.mean_tpot_ms = statistics.mean(tpots)
         summary.median_tpot_ms = statistics.median(tpots)
-        summary.p90_tpot_ms = percentile(tpots, 90, "linear")
-        summary.p99_tpot_ms = percentile(tpots, 99, "linear")
+        summary.p90_tpot_ms = percentile(tpots, 90)
+        summary.p99_tpot_ms = percentile(tpots, 99)
 
     if itls:
         summary.mean_itl_ms = statistics.mean(itls)
         summary.median_itl_ms = statistics.median(itls)
-        summary.p90_itl_ms = percentile(itls, 90, "linear")
-        summary.p99_itl_ms = percentile(itls, 99, "linear")
+        summary.p90_itl_ms = percentile(itls, 90)
+        summary.p99_itl_ms = percentile(itls, 99)
         summary.itl_coalesced_frac = sum(t < ITL_COALESCED_MS for t in itls) / len(itls)
 
     if e2els:
         summary.mean_e2el_ms = statistics.mean(e2els)
         summary.median_e2el_ms = statistics.median(e2els)
-        summary.p90_e2el_ms = percentile(e2els, 90, "linear")
-        summary.p99_e2el_ms = percentile(e2els, 99, "linear")
+        summary.p90_e2el_ms = percentile(e2els, 90)
+        summary.p99_e2el_ms = percentile(e2els, 99)
 
     if reported_input > 0:
         summary.server_cached_tokens = reported_cached
@@ -969,6 +1033,7 @@ class TurnSummary:
     turn_index: int
     num_requests: int = 0
     successful: int = 0
+    percentile_method: str = PERCENTILE_METHOD
     mean_ttft_ms: float = 0.0
     median_ttft_ms: float = 0.0
     p90_ttft_ms: float = 0.0
@@ -1035,8 +1100,8 @@ def aggregate_per_turn(results_by_turn: dict[int, list]) -> list[TurnSummary]:
                 ts.successful += 1
                 if r.ttft is not None:
                     ttfts.append(r.ttft * 1000)
-                if r.tpot is not None:
-                    tpots.append(r.tpot * 1000)
+                if (tpot := tpot_ms(r)) is not None:
+                    tpots.append(tpot)
                 if r.e2el is not None:
                     e2els.append(r.e2el * 1000)
                 input_toks.append(r.input_tokens)
@@ -1061,8 +1126,8 @@ def aggregate_per_turn(results_by_turn: dict[int, list]) -> list[TurnSummary]:
         if ttfts:
             ts.mean_ttft_ms = statistics.mean(ttfts)
             ts.median_ttft_ms = statistics.median(ttfts)
-            ts.p90_ttft_ms = percentile(ttfts, 90, "linear")
-            ts.p99_ttft_ms = percentile(ttfts, 99, "linear")
+            ts.p90_ttft_ms = percentile(ttfts, 90)
+            ts.p99_ttft_ms = percentile(ttfts, 99)
         if tpots:
             ts.mean_tpot_ms = statistics.mean(tpots)
             ts.median_tpot_ms = statistics.median(tpots)
@@ -1124,24 +1189,24 @@ def success_rate_gate(summary, min_rate: float, not_sent: int = 0) -> tuple[str,
 
 
 def usage_gate(summary, allow_missing: bool) -> tuple[str, str | None]:
-    """Every successful response must carry a usage block with prompt_tokens and completion_tokens: a token count
-    not from the server is a guess, and throughputs built on a zero are understated."""
+    """Every successful response must report prompt_tokens and completion_tokens in a usage block: a token count
+    not from the server is a guess, and a throughput built on a zero is understated."""
     missing = summary.successful_requests - summary.usage_reported_requests
     if summary.successful_requests == 0 or missing == 0:
         return "pass", None
     what = (
-        f"{missing} of {summary.successful_requests} successful responses carried no usage block "
-        "with both prompt_tokens and completion_tokens"
+        f"{missing} of {summary.successful_requests} successful responses did not report both prompt_tokens "
+        "and completion_tokens in a usage block"
     )
     if allow_missing:
         return "warn", (
-            f"WARNING: {what}; their token counts are zero-filled and every throughput "
-            "is understated. Continuing because --allow-missing-usage was passed."
+            f"WARNING: {what}; mode.allow_missing_usage=true records a missing count as 0, so a token throughput "
+            "built on it can be understated (request throughput and the counts reported are not)."
         )
     return "abort", (
-        f"ABORT: {what}, so their token counts and every throughput built on them "
-        "would be 0 rather than measured. The server must honour stream_options.include_usage. "
-        "Pass --allow-missing-usage to record the run anyway."
+        f"ABORT: {what}. Both are required: the server must honour stream_options.include_usage. "
+        "--set mode.allow_missing_usage=true records the run anyway, a missing count as 0 and a token throughput "
+        "built on it understated."
     )
 
 
@@ -1157,8 +1222,8 @@ def transient_gate(num_requests: int, concurrency: int) -> tuple[str, str | None
             f"WARNING: only {per_slot:.1f} requests per concurrency slot "
             f"({num_requests} requests at concurrency {concurrency}).",
             "         The run is dominated by the startup wave and the drain tail, with no",
-            "         steady-state middle. --discard-first cannot recover it; raise --num-requests",
-            f"         to at least {concurrency * 8} for a settled measurement.",
+            "         steady-state middle, and holding rows out (mode.discard_first) cannot add one.",
+            f"         Run at least {concurrency * 8} requests at this concurrency, or lower mode.concurrency.",
         ]
     )
 
@@ -1174,8 +1239,10 @@ def _ms_cell(value) -> str:
     return f"{'withheld':>10}" if value is None else f"{value:>8.1f}ms"
 
 
-def print_multi_turn_summary(turn_summaries: list, overall: BenchmarkSummary) -> None:
-    print_summary(overall)
+def print_multi_turn_summary(
+    turn_summaries: list, overall: BenchmarkSummary, latency_withheld: str | None = None
+) -> None:
+    print_summary(overall, latency_withheld)
     print(f"{'=' * 98}")
     print(" Per-Turn Breakdown (Max hit: the prompt share an ideal cache could reuse; Server hit: what it did)")
     print(f"{'=' * 98}")
@@ -1199,7 +1266,8 @@ def print_multi_turn_summary(turn_summaries: list, overall: BenchmarkSummary) ->
     print(f"{'=' * 98}\n")
 
 
-def print_summary(s: BenchmarkSummary) -> None:
+def print_summary(s: BenchmarkSummary, latency_withheld: str | None = None) -> None:
+    """latency_withheld: why the latency figures were withheld, as run.json's summary.withheld records it."""
     print(f"\n{'=' * 52}")
     print(f" Benchmark Results: {s.profile} | concurrency={s.concurrency}")
     print(f"{'=' * 52}")
@@ -1208,7 +1276,7 @@ def print_summary(s: BenchmarkSummary) -> None:
     print(f" Rates over:               {s.measured_window_s:.2f}s, {s.measured_window}")
     print(f" Requests:                 {s.successful_requests} ok / {s.failed_requests} failed")
     if s.excluded_requests:
-        print(f" Held out (--discard-first): {s.excluded_requests} request(s); window {s.measured_window_s:.2f}s")
+        print(f" Held out (mode.discard_first): {s.excluded_requests} request(s); window {s.measured_window_s:.2f}s")
     busy_pct = f" ({100.0 * s.busy_time_s / s.measured_window_s:.1f}% of window)" if s.measured_window_s > 0 else ""
     print(f" Busy time:                {s.busy_time_s:.2f}s{busy_pct}")
     print(
@@ -1217,17 +1285,23 @@ def print_summary(s: BenchmarkSummary) -> None:
         f"1st half {s.mean_inflight_first_half:.1f} -> "
         f"2nd half {s.mean_inflight_second_half:.1f})"
     )
-    print(f" Request throughput:       {s.request_throughput:.2f} req/s (busy: {s.busy_request_throughput:.2f})")
-    print(
-        f" Input token throughput:   {s.input_token_throughput:.0f} tok/s (busy: {s.busy_input_token_throughput:.0f})"
-    )
-    print(
-        f" Output token throughput:  {s.output_token_throughput:.0f} tok/s (busy: {s.busy_output_token_throughput:.0f})"
-    )
-    print(
-        f" Total token throughput:   {s.total_token_throughput:.0f} tok/s (busy: {s.busy_total_token_throughput:.0f})"
-    )
-    if s.load_mode == "open-loop" and s.target_rate > 0:
+    if s.request_throughput is None:
+        print(" Throughput:               withheld (client stalls set the pace)")
+    else:
+        print(f" Request throughput:       {s.request_throughput:.2f} req/s (busy: {s.busy_request_throughput:.2f})")
+        print(
+            f" Input token throughput:   {s.input_token_throughput:.0f} tok/s "
+            f"(busy: {s.busy_input_token_throughput:.0f})"
+        )
+        print(
+            f" Output token throughput:  {s.output_token_throughput:.0f} tok/s "
+            f"(busy: {s.busy_output_token_throughput:.0f})"
+        )
+        print(
+            f" Total token throughput:   {s.total_token_throughput:.0f} tok/s "
+            f"(busy: {s.busy_total_token_throughput:.0f})"
+        )
+    if s.load_mode == "open-loop" and s.target_rate > 0 and s.request_throughput is not None:
         if s.sessions_completed:
             served, unit = s.session_throughput, "sess/s"
         else:
@@ -1251,9 +1325,9 @@ def print_summary(s: BenchmarkSummary) -> None:
             print("       This is a saturation point, not a steady-state latency figure.")
         else:
             print("       In-flight stayed bounded, so the run is arrival-limited: this")
-            print("       measures latency at that rate, NOT capacity. Raise")
-            print("       --target-rate to find saturation.")
-    elif s.concurrency and s.mean_inflight_requests < 0.7 * s.concurrency:
+            print("       measures latency at that rate, NOT capacity. Raise the rate in")
+            print("       workload.arrival (poisson:<rate>, ramp:<start>:<end>) to find saturation.")
+    elif s.request_throughput is not None and s.concurrency and s.mean_inflight_requests < 0.7 * s.concurrency:
         print(f" NOTE: mean in-flight ({s.mean_inflight_requests:.1f}) is well below concurrency ({s.concurrency}).")
         print("       The server was idle or draining for much of the run, so the")
         print("       throughput above reflects the schedule, not its capacity.")
@@ -1283,10 +1357,11 @@ def print_summary(s: BenchmarkSummary) -> None:
             f" WARNING: peak in-flight ({s.max_inflight_requests}) exceeded the warmup width ({s.warmup_concurrency})."
         )
         print("          Batch shapes past the warmup width may have compiled during")
-        print(f"          measurement. Re-run with --warmup-concurrency >= {s.max_inflight_requests}.")
+        print(f"          measurement. Re-run with --set mode.warmup_concurrency={s.max_inflight_requests} and")
+        print(f"          mode.warmup at least {s.max_inflight_requests}, so warmup sends that many at once.")
     print(f"{'─' * 52}")
     if s.mean_ttft_ms is None:
-        print(" Latency:                  withheld (failed requests; the survivors leave out the slowest)")
+        print(f" Latency:                  withheld ({latency_withheld or 'run.json summary.withheld says why'})")
     else:
         for label, name in (("TTFT ", "ttft"), ("TPOT ", "tpot"), ("ITL  ", "itl"), ("E2EL ", "e2el")):
             values = [getattr(s, f"{k}_{name}_ms") for k in ("mean", "median", "p90", "p99")]
@@ -1300,20 +1375,20 @@ def print_summary(s: BenchmarkSummary) -> None:
         print("          so ITL and TPOT are distorted. Lower the concurrency or add client processes.\n")
     if s.timeout_requests:
         pct = 100.0 * s.timeout_requests / s.num_requests if s.num_requests else 0.0
-        print(f" WARNING: {s.timeout_requests} request(s) ({pct:.1f}%) hit the client timeout and were cut off.")
-        print("          The percentiles above EXCLUDE them, so the latency tail is")
-        print("          censored and biased low. Raise --timeout or lower the load")
-        print("          before treating this cell as ground truth.\n")
+        print(f" WARNING: {s.timeout_requests} request(s) ({pct:.1f}%) hit a client timeout and were cut off:")
+        print("          mode.timeout seconds in all, or twice mode.stall_abort_s with no data.")
+        print("          The client also allows half mode.stall_abort_s waiting for HTTP EOF after [DONE].")
+        print("          Raise the relevant timeout or lower the load before treating this cell as ground truth.\n")
     if s.successful_requests and not s.usage_reported_requests:
-        print(" WARNING: no successful request carried a usage block. Token counts")
-        print("          and all throughput figures above are zero-filled, not measured.\n")
+        print(" WARNING: no successful request reported both prompt_tokens and completion_tokens.")
+        print("          A missing count is 0 here, so a token throughput above built on it reads low.\n")
     if s.error_kinds:
         kinds = ", ".join(f"{k}={v}" for k, v in sorted(s.error_kinds.items()))
         print(f" Failure kinds: {kinds}")
         if s.failed_with_partial_ttft:
             print(
                 f" ({s.failed_with_partial_ttft} failed request(s) recorded a partial "
-                f"TTFT; see per_request in the result JSON)"
+                f"TTFT; see requests.jsonl in the run dir)"
             )
     if s.errors:
         print(f" Errors ({len(s.errors)} total, first {min(3, len(s.errors))}):")
@@ -1322,12 +1397,17 @@ def print_summary(s: BenchmarkSummary) -> None:
         print()
 
 
-# Only on a server with spec decoding.
+# Only on a server with spec decoding. SGLang keeps acceptance in windowed gauges and counts only verify steps
+# (its metrics_collector.py), which tell that spec decoding ran but not how well.
 SPEC_COUNTERS = {
-    "accepted_tokens": "vllm:spec_decode_num_accepted_tokens",
-    "draft_tokens": "vllm:spec_decode_num_draft_tokens",
-    "drafts": "vllm:spec_decode_num_drafts",
+    "vllm": {
+        "accepted_tokens": "vllm:spec_decode_num_accepted_tokens",
+        "draft_tokens": "vllm:spec_decode_num_draft_tokens",
+        "drafts": "vllm:spec_decode_num_drafts",
+    },
+    "sglang": {"verify_calls": "sglang:spec_verify_calls"},
 }
+SPEC_NOT_TOTALLED = "sglang reports windowed gauges, not run totals"
 
 # name{labels} value [timestamp]; label values may hold escaped quotes.
 SAMPLE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+(\S+)(?:\s+\S+)?$")
@@ -1361,9 +1441,11 @@ def counter_total(metrics, name):
     return sum(vals) if vals else None
 
 
-def spec_decode_counts(metrics):
-    counts = {key: counter_total(metrics, name) for key, name in SPEC_COUNTERS.items()}
-    return None if None in counts.values() else counts
+def spec_decode_counts(metrics, engine="vllm"):
+    """None for an engine with no spec counters or a server that exposes none of them."""
+    names = SPEC_COUNTERS.get(engine, {})
+    counts = {key: counter_total(metrics, name) for key, name in names.items()}
+    return None if not counts or None in counts.values() else counts
 
 
 # Event k>0 arrives at t_first_wall + sum(deltas_ms[:k])/1e3.

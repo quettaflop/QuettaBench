@@ -19,6 +19,7 @@ from pathlib import Path
 
 import aiohttp
 
+from quettabench.engines.drivers import drain_response, sse_lines
 from quettabench.metrics.summary import SUMMARY_FIELDS, summarize_cell
 from quettabench.probes.base import launch_vllm, run_recorded
 
@@ -104,25 +105,32 @@ def prompt_token_ids(cell_b: int, nominal_t: int, req_idx: int, n_tokens: int) -
     return [rng.randrange(TOKEN_ID_LO, TOKEN_ID_HI) for _ in range(n_tokens)]
 
 
-def _p99(vals: list[float]) -> float:
-    if not vals:
+def upper_rank_p99(lags: list[float]) -> float:
+    """The lag gate's p99, the upper of the two samples a linear p99 falls between: summarize_cell's 2 ms limit was set
+    on it. The 0.999999 rounds up past a float's error at a whole index."""
+    if not lags:
         return 0.0
-    s = sorted(vals)
+    s = sorted(lags)
     return s[min(len(s) - 1, int(0.99 * (len(s) - 1) + 0.999999))]
 
 
 async def _stream_once(session, url: str, headers: dict, payload: dict) -> list[float]:
-    """Every completions chunk is a text delta, so none is parsed."""
+    """When each chunk with choices arrived, its text empty or not, as the completions driver counts token events; a
+    usage-only chunk is not one."""
     ts: list[float] = []
     async with session.post(url, json=payload, headers=headers) as resp:
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}: {(await resp.text())[:300]}")
-        async for raw in resp.content:
+        async for raw in sse_lines(resp.content):
             if not raw.startswith(b"data:"):
                 continue
-            if raw[5:12].strip().startswith(b"[DONE]"):
+            data = raw[5:].strip()
+            if data == b"[DONE]":
+                await drain_response(resp, session.timeout.sock_read or session.timeout.total)
                 break
-            ts.append(time.perf_counter())
+            now = time.perf_counter()
+            if json.loads(data).get("choices"):
+                ts.append(now)
     return ts
 
 
@@ -191,7 +199,7 @@ async def _run_shard(
         await sampler
         gc.enable()
         gc.collect()
-    lag_p99 = round(_p99(lag), 3)
+    lag_p99 = round(upper_rank_p99(lag), 3)
     for r in results:
         r["lag_p99_ms"] = lag_p99
         out.append(r)
@@ -273,11 +281,11 @@ def launch_server(model, port, gpu_mem, max_model_len, api_key, run_dir, tp, max
         gpu_util=gpu_mem,
         max_model_len=max_model_len,
         prefix_caching=False,
+        max_running=max_num_seqs,
+        prefill_chunk_tokens=max_num_batched_tokens,
         vllm_flags={
             "served_model_name": "llama",
             "host": "127.0.0.1",
-            "max_num_seqs": max_num_seqs,
-            "max_num_batched_tokens": max_num_batched_tokens,
             "api_key": api_key,
             "no_enable_log_requests": True,
         },
@@ -359,6 +367,8 @@ def main(argv=None) -> None:
     if a.cells:
         wanted = {tuple(int(x) for x in c.split(":")) for c in a.cells.split(",")}
         cells = [c for c in cells if (c["batch_size"], c["nominal_T"]) in wanted]
+        if not cells:
+            raise SystemExit(f"--cells {a.cells}: no B:T cell of the lattice, so the run would measure nothing")
     over = [c for c in cells if c["exceeds_cap"] and not (c["batch_size"] == 160 and c["nominal_T"] == 12288)]
     if over:
         raise SystemExit(f"cells exceed the 0.95 pool cap: {over}")
@@ -443,7 +453,7 @@ def main(argv=None) -> None:
                 w.writerow({k: row.get(k, "") for k in SUMMARY_FIELDS})
         print(f"\nwrote {out_raw} + {out_sum}", flush=True)
         print(
-            "authoritative grid CSV: just export --only serving_decode_grid "
+            "authoritative grid CSV: qbench export --only serving_decode_grid "
             f"--results <dir holding {out_raw.name}> --dest <dir>",
             flush=True,
         )
