@@ -912,14 +912,24 @@ class LocalCheckpoint(unittest.TestCase):
                         (root / name).write_bytes(name.encode())
 
     def test_a_cached_digest_expires_on_rewrite(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, XDG_CACHE_HOME=tmp):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, XDG_CACHE_HOME=tmp),
+            mock.patch.object(checkpoint, "RACY_NS", 50_000_000),
+            mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened,
+        ):
             weights = Path(tmp, "shard")
             weights.write_bytes(b"a" * checkpoint.CACHE_MIN_BYTES)
             stat = weights.stat()
+            opened.reset_mock()
             digest = checkpoint.file_digests(weights)
-            with mock.patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
-                self.assertEqual(checkpoint.file_digests(weights), digest)
-                self.assertFalse(any(args[0] == weights for args, kwargs in opened.call_args_list))
+            checkpoint.file_digests(weights)
+            self.assertEqual(sum(args[0] == weights for args, kwargs in opened.call_args_list), 2)
+            time.sleep(0.06)
+            checkpoint.file_digests(weights)
+            opened.reset_mock()
+            self.assertEqual(checkpoint.file_digests(weights), digest)
+            self.assertFalse(any(args[0] == weights for args, kwargs in opened.call_args_list))
             weights.write_bytes(b"b" * stat.st_size)
             os.utime(weights, ns=(stat.st_atime_ns, stat.st_mtime_ns))
             self.assertNotEqual(checkpoint.file_digests(weights), digest)
@@ -1499,3 +1509,27 @@ class QuettaServeThroughCli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_observed_prompt_count():
+    known = 986
+    for endpoint, chunk in (("chat", _delta("x")), ("completions", _text("x"))):
+        for value in (None, -1, False, "x", ...):
+            later = {} if value is ... else {"prompt_tokens": value}
+            valid = value is ... or value is None
+            response = _Session(
+                _lines(chunk, {"usage": {"prompt_tokens": 949}}, {"usage": {"prompt_tokens": known}}, {"usage": later})
+            )
+            row = send(endpoint, response)
+            assert row.success == valid
+            assert row.observed_prompt_tokens == (known if valid else None)
+        for response, count in (
+            (_Session(_lines(chunk, {"usage": {"prompt_tokens": 0}})), 0),
+            (_Session(_lines(chunk)), None),
+            (_Session([], status=413), None),
+            (_Session([], error=ConnectionRefusedError()), None),
+        ):
+            assert send(endpoint, response).observed_prompt_tokens == count
+        redirect = _Resp(_lines(chunk, {"usage": {"prompt_tokens": known}}))
+        redirect.history = ("earlier",)
+        assert send(endpoint, mock.Mock(post=lambda *a, **k: redirect)).observed_prompt_tokens is None

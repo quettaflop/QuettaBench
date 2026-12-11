@@ -1201,12 +1201,16 @@ class Xval(unittest.TestCase):
                 run_dir = edit_run(self.archive_named_run(td, "vllm").parent, wrong)
                 with self.assertRaisesRegex(ConfigError, "disagrees with its recorded sidecar"):
                     xval.stored_traces(td)("", "terminalbench89", run_dir.name)
-        # An archive from before run.json recorded the sidecar cannot be held to the pin it asks for.
-        with tempfile.TemporaryDirectory() as td:
-            edit_run(self.archive_named_run(td, "vllm").parent, {"config.trace": None})
-            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stop:
-                xval.main(self.argv("--report-only", "--results-dir", td))
-        self.assertIn("has no trace sidecar to verify terminalbench89", str(stop.exception.code))
+        # A run.json with no sidecar, or a config that is not a mapping, is withheld by name, not a crash.
+        for broken in ({"config.trace": None}, {"config": [1]}):
+            with self.subTest(broken), tempfile.TemporaryDirectory() as td:
+                runs = {(e, c): self.archive_named_run(td, e, c).parent for e in ENGINES for c in (8, 16)}
+                edit_run(runs[ENGINES[1], 8], broken)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(xval.main(self.argv("--report-only", "--results-dir", td)), 1)
+                self.assertIn("has no trace sidecar to verify terminalbench89", out.getvalue())
+                report = json.loads((Path(td) / "compare" / f"xval-{POINT}.json").read_text())
+                self.assertIn("has no trace sidecar", report["withheld"])
 
     def test_report_only_engine_slot(self):
         for prov, config, accepted in (
@@ -1846,3 +1850,24 @@ class RunDir(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_tokenizer_fit_is_diagnostic(tmp_path):
+    from quettabench.config.schema import ModeCfg
+    from tests.contracts import test_serve as se
+
+    case = FidelityCoverage()
+    case.root = tmp_path
+    mode = ModeCfg(warmup=0, allow_missing_usage=True, reset_prefix_cache=False)
+    rows_dir = tmp_path / "live"
+    se.run(se.single_trace(1), se.ratio_driver(iter([3])), mode, results_dir=rows_dir)
+    rows, doc = se.read_run(rows_dir)
+    ours = case.run_dir("ours", layers=doc["config"]["engine"].get("layers"))
+    args = [ours, case.anchor(), "--floor", case.run_dir("floor", engine="reference")]
+    assert case.verdicts(args, 0) == ["PASS", "PASS"]
+    path = Path(ours) / "run.json"
+    scored = json.loads(path.read_text())
+    scored["provenance"]["tokenizer_fit"] = doc["provenance"]["tokenizer_fit"]
+    path.write_text(json.dumps(scored))
+    assert case.verdicts(args, 0) == ["PASS", "PASS"]
+    assert "observed_prompt_tokens" not in rows[0] and "tokenizer_fit" not in repr(doc["config"])

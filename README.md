@@ -51,7 +51,7 @@ Agent workloads (`mode: multi-turn` in `configs/workloads.yaml`) replay recorded
 A serve run ends failed when its requests in flight get nothing from the server for `mode.stall_abort_s` (900 s), and aborted at the first `client_error` or, in a recycled replay, at the deadline when an agent has not finished its first play.
 It ends failed when the launched server's log shows a failure line, before the measured pass or in it.
 A closed session run is judged inside its steady window: its status and `summary.validity` follow the window's client checks, so a client stall in the ramp or the drain withholds only whole-run figures. A window p99 loop lag over 5 ms withholds the window's TTFT alone. A run with no valid window ends `partial` with both validity flags false, as a closed `workload.pacing: interleaved` run on multi-turn sessions does: every session is admitted at once and none turns over, so use open load or per-session pacing for an `ok` run.
-Before the server starts, a request longer than `engine.max_model_len` (recorded prompt plus output tokens), one with no output length under `mode.ignore_eos` or `mode.exact_output_length`, or a session turn longer than `mode.timeout` covers at 200 ms a token, is refused.
+Before launch, qbench warns when recorded chat length plus requested output exceeds `engine.max_model_len`, since the serving tokenizer can differ. It refuses when supplied prompt IDs plus requested output exceed that limit, when output alone exceeds it, when output is unbounded under `mode.ignore_eos` or `mode.exact_output_length`, or when `mode.timeout` cannot cover a session turn at 200 ms a token.
 The contract (every field, every withhold rule, the timing definitions) is in [docs/session-replay.md](docs/session-replay.md).
 
 ## Provisioning
@@ -269,3 +269,7 @@ A normal run upload first creates its manifest claim under `.qbench-uploads/` wi
 ## Known open items
 
 - `InProcessDriver` stays as the only path that returns token ids, text or logits.
+
+### Isolated TP1 GEMM timing
+
+Run `qbench quick-profile --model llama31_8b --gpu-label H200` with the native GEMM probe dependencies installed. The model key or YAML supplies the name and configured dtype. The shape does not depend on the model. The probe measures one synthetic BF16 eager matmul at M=1, N=4096, K=4096. A fresh directory under `quick-profile-results/` holds `report.json`, `report.md`, the native output and the probe log. The GPU label is operator input. The reports preserve the native timing method and leave unreported placement, clock and operation dtype unknown. An unsupported TP or an unsuccessful native probe exits nonzero and keeps the reason.

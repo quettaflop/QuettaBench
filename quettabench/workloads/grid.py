@@ -82,6 +82,8 @@ class GridTrace(Trace):
 
     @property
     def cells_over_maxlen(self):
+        if self.maxlen is None:
+            return []
         top = max(self.step_points)
         return [(ctx, bs) for ctx, bs in self.cells if ctx + top + 2 > self.maxlen]
 

@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from huggingface_hub import snapshot_download, try_to_load_from_cache
@@ -23,7 +24,7 @@ from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 
 from ..config.schema import ConfigError, WorkloadCfg
 from ..engines.checkpoint import WEIGHT_SUFFIXES, hub_cache_dir
-from ..engines.drivers import PrefixCacheResetError
+from ..engines.drivers import HttpDriver, PrefixCacheResetError
 from ..metrics.results import goodput_probe_line, grid_event_line, print_grid_tag_lines, print_summary_tag_lines
 from ..metrics.step_fit import GIB, fit, fit_run
 from ..metrics.summary import (
@@ -282,12 +283,13 @@ def completed_at(result, run_start):
     return time.perf_counter() - run_start
 
 
-async def replay(trace, driver, mode, emit, offsets, request_id, executed, plan=None, stall=None):
+async def replay(trace, driver, mode, emit, offsets, request_id, executed, replay_rows, plan=None, stall=None):
     """Replay a single-turn trace; fills executed with each sent digest for the identity check."""
     open_loop = mode.load == "open"
     slots = asyncio.Semaphore(mode.concurrency)
     reqs = trace.requests()
     rows: list = [None] * len(reqs)
+    replay_rows["served"] = rows
     start = time.perf_counter()
 
     async def dispatch(i, request, at):
@@ -712,7 +714,7 @@ class Measurement:
     stall_s: Callable[[float, float], float] | None = None
 
 
-async def measure(trace, driver, mode, emit, workload, request_id, plan=None) -> Measurement:
+async def measure(trace, driver, mode, emit, workload, request_id, plan=None, *, writer=None) -> Measurement:
     """Run one measured pass and collect what the gates and summary read."""
     multi = isinstance(trace, SessionTrace)
     executed: dict = {}
@@ -736,7 +738,9 @@ async def measure(trace, driver, mode, emit, workload, request_id, plan=None) ->
         if mode.reset_prefix_cache:
             print(f"Prefix cache: {await driver.reset()}")
         before = server_counters(driver)
+        replay_rows: dict = {}
         health = ClientHealth()
+        duration = None
         try:
             health.start()
             if sessions is not None:
@@ -744,15 +748,22 @@ async def measure(trace, driver, mode, emit, workload, request_id, plan=None) ->
                 results, by_turn, pairs, start = await unless_server_stalls(sessions.run(executed), driver, limit_s)
             else:
                 pairs, start = await unless_server_stalls(
-                    replay(trace, driver, mode, emit, offsets, request_id, executed, plan, health.stall_s),
+                    replay(trace, driver, mode, emit, offsets, request_id, executed, replay_rows, plan, health.stall_s),
                     driver,
                     limit_s,
                 )
                 results, by_turn = [r for _, r in pairs], None
             duration = time.perf_counter() - start
         finally:
-            await health.stop()
-        spec = server_spec_decode_section(before, server_counters(driver) if before else None)
+            try:
+                await health.stop()
+                if duration is not None:
+                    spec = server_spec_decode_section(before, server_counters(driver) if before else None)
+            finally:
+                if writer is not None and isinstance(driver, HttpDriver):
+                    completed = sessions.served if sessions is not None else replay_rows.get("served", ())
+                    counts = ((r.observed_prompt_tokens, r.recorded_input_tokens) for _, r in filter(None, completed))
+                    record_tokenizer_fit(writer, counts)
     if sessions is None:
         return Measurement(results, by_turn, pairs, duration, spec, client=health.section(), executed=executed)
     return Measurement(
@@ -955,10 +966,11 @@ def sweep(trace, driver, mode, writer, workload, request_id, plan):
     fail_bound: list = []
     speed = next(gen)
     multi = isinstance(trace, SessionTrace)
+    measure_pass = partial(measure, writer=writer) if isinstance(driver, HttpDriver) else measure
     while True:
         probe_mode = mode if not probes else dataclasses.replace(mode, warmup=0)
         out = asyncio.run(
-            measure(
+            measure_pass(
                 trace,
                 driver,
                 probe_mode,
@@ -1080,7 +1092,37 @@ def planned_keys(plan, measured, multi):
     return planned, not_sent
 
 
+def record_tokenizer_fit(writer, counts):
+    """Fold completed HTTP exchanges after the timer. Extrema use only representable ratios."""
+    fit = writer.provenance.setdefault(
+        "tokenizer_fit",
+        dict(below_one=0, at_least_one=0, no_recorded_count=0, no_served_count=0, minimum=None, maximum=None),
+    )
+    previously_short = fit["below_one"]
+    for served, recorded in counts:
+        if not recorded or recorded <= 0:
+            fit["no_recorded_count"] += 1
+        elif served is None:
+            fit["no_served_count"] += 1
+        else:
+            short = served < recorded
+            fit["below_one" if short else "at_least_one"] += 1
+            try:
+                ratio = served / recorded
+            except OverflowError:
+                ratio = math.inf
+            if math.isinf(ratio) or (served and ratio == 0):
+                fit["omitted_extrema"] = fit.get("omitted_extrema", 0) + 1
+            else:
+                fit["minimum"] = ratio if fit["minimum"] is None else min(fit["minimum"], ratio)
+                fit["maximum"] = ratio if fit["maximum"] is None else max(fit["maximum"], ratio)
+    if not previously_short and fit["below_one"]:
+        print("WARNING: tokenizer fit: served prompt count below the recording")
+
+
 def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
+    if isinstance(driver, HttpDriver):
+        record_tokenizer_fit(writer, ())
     if mode.grid:
         record, steps, rows = run_grid(trace, driver, writer.cfg, writer)
         if "score_plan" in record:
@@ -1117,7 +1159,9 @@ def run(trace, driver, mode, writer, workload=DEFAULT_WORKLOAD) -> Summary:
         if mode.goodput_sweep:
             measured, goodput = sweep(trace, driver, mode, writer, workload, request_id, plan)
         else:
-            measured = asyncio.run(measure(trace, driver, mode, emitter(mode, writer), workload, request_id, plan=plan))
+            measured = asyncio.run(
+                measure(trace, driver, mode, emitter(mode, writer), workload, request_id, plan, writer=writer)
+            )
     except PrefixCacheResetError as e:
         # Going on would measure the warm cache the reset exists to prevent.
         print(f"ABORT: prefix cache reset failed: {e}")
@@ -1465,7 +1509,10 @@ def measure_cell(driver, writer, mode, steps, prompts, cell):
 
     def batch(step, phase, attempt=None, **extra):
         requests = [Request(ids, len(ids), output_length=step) for ids in prompts]
-        rows = list(driver.run(requests, cell={**cell, "step_point": step, "phase": phase, "attempt": attempt}))
+        options = {}
+        if phase == "fit" and isinstance(driver, HttpDriver):
+            options["on_usage"] = partial(record_tokenizer_fit, writer)
+        rows = list(driver.run(requests, cell=dict(cell, step_point=step, phase=phase, attempt=attempt), **options))
         for r in rows:
             r.excluded_from_summary = phase != "fit"
             writer.append(r, **{k: f(r) for k, f in extra.items()})

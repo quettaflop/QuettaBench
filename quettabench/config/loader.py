@@ -171,7 +171,7 @@ def _matched(values, where):
 def _parse_yaml(text, where):
     try:
         return yaml.safe_load(text)
-    except yaml.YAMLError as e:
+    except Exception as e:  # PyYAML's constructors raise ordinary exceptions on malformed scalars
         mark = getattr(e, "problem_mark", None)
         at = f" (line {mark.line + 1}, column {mark.column + 1})" if mark else ""
         raise ConfigError(f"{where}: not valid yaml: {getattr(e, 'problem', None) or e}{at}") from None
@@ -179,7 +179,7 @@ def _parse_yaml(text, where):
 
 def read_yaml(path):
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise ConfigError(f"{path}: no such file") from None
     except (OSError, UnicodeError) as e:
@@ -229,7 +229,10 @@ def _flatten(raw, prefix, where):
 def _model_layer(path):
     raw = read_yaml(path)
     _check_keys(raw, MODEL_KEYS, path)
-    _check_keys(raw.get("quettaserve") or {}, QUETTASERVE_KEYS, f"{path} quettaserve")
+    block = raw.get("quettaserve", {})
+    if not isinstance(block, dict) or not all(isinstance(value, str) for value in block.values()):
+        raise ConfigError(f"{path}: quettaserve must map its fields to strings")
+    _check_keys(block, QUETTASERVE_KEYS, f"{path} quettaserve")
     out = {}
     for key, value in raw.items():
         target = MODEL_KEYS[key]
@@ -238,6 +241,24 @@ def _model_layer(path):
         else:
             out[target] = value
     return out
+
+
+def model_metadata(value):
+    """Read model context without resolving a workload, a device or any weights."""
+    path = Path(value)
+    if path.suffix not in (".yaml", ".yml"):
+        if path.name != value:
+            raise ConfigError("provide a model key or a model YAML path")
+        relative = Path("configs", "models", value + ".yaml")
+        path = relative if relative.is_file() else Path(__file__).resolve().parents[2] / relative
+    fields = _model_layer(path)
+    values = default_values()
+    _apply(values, {}, fields, str(path))
+    _validate_fields(values, str(path), model_fields=fields)
+    name, dtype = fields.get("engine.model_name"), fields.get("engine.dtype")
+    if not name or not name.strip():
+        raise ConfigError(f"{path}: expected a model name")
+    return name, dtype
 
 
 def _hardware_layer(configs, profile):
@@ -433,22 +454,7 @@ def _one_of(allowed):
     return ", ".join(words[:-1]) + " or " + words[-1]
 
 
-def _validate(values, origins, allow_unverified, sidecar, where):
-    # yaml reads `visible_devices: 0` as int 0, which would read as unset.
-    if values["hardware.visible_devices"] is not None:
-        values["hardware.visible_devices"] = str(values["hardware.visible_devices"])
-    # A collective pin is an environment value, which yaml reads as an int for `NCCL_IB_DISABLE: 1`.
-    values["hardware.collective"] = {
-        k: str(v) if type(v) is int else v for k, v in values["hardware.collective"].items()
-    }
-    for df in ("hardware.collective", "hardware.provision", "provenance"):
-        for key, value in values[df].items():
-            if type(value) is not str:
-                raise ConfigError(f"{where}: {df}.{key} must be a string, got {value!r}")
-    # A server env value is text: the adapters would pass a null on as "None".
-    for key, value in values["engine.env"].items():
-        if value is None:
-            raise ConfigError(f"{where}: engine.env.{key} cannot be null")
+def _validate_fields(values, where, *, model_fields=()):
     for path, allowed in CHOICES.items():
         if values[path] not in allowed:
             raise ConfigError(f"{where}: unknown {path.rsplit('.', 1)[-1]} {values[path]!r}; use {_one_of(allowed)}")
@@ -460,6 +466,8 @@ def _validate(values, origins, allow_unverified, sidecar, where):
             if type(None) not in typing.get_args(hint):
                 raise ConfigError(f"{where}: {path} cannot be null")
             continue
+        if path in model_fields and (hint is str or str in typing.get_args(hint)) and not isinstance(value, str):
+            raise ConfigError(f"{where}: {path} must be a string")
         # A mapping's annotation names its key type, not its kind; _apply holds it to a mapping.
         if not kinds or path in DICT_KEYS:
             continue
@@ -483,6 +491,25 @@ def _validate(values, origins, allow_unverified, sidecar, where):
             raise ConfigError(
                 f"{where}: {path} must be in {'(' if open_low else '['}{low}, {high or 'inf'}], got {value!r}"
             )
+
+
+def _validate(values, origins, allow_unverified, sidecar, where):
+    # yaml reads `visible_devices: 0` as int 0, which would read as unset.
+    if values["hardware.visible_devices"] is not None:
+        values["hardware.visible_devices"] = str(values["hardware.visible_devices"])
+    # A collective pin is an environment value, which yaml reads as an int for `NCCL_IB_DISABLE: 1`.
+    values["hardware.collective"] = {
+        k: str(v) if type(v) is int else v for k, v in values["hardware.collective"].items()
+    }
+    for df in ("hardware.collective", "hardware.provision", "provenance"):
+        for key, value in values[df].items():
+            if type(value) is not str:
+                raise ConfigError(f"{where}: {df}.{key} must be a string, got {value!r}")
+    # A server env value is text: the adapters would pass a null on as "None".
+    for key, value in values["engine.env"].items():
+        if value is None:
+            raise ConfigError(f"{where}: engine.env.{key} cannot be null")
+    _validate_fields(values, where)
     # Schema rules raise ValueError; ConfigError makes the CLI print one line.
     try:
         parse_serving_style(values["engine.serving_style"])

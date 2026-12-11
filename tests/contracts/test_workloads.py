@@ -177,8 +177,9 @@ class GridTraces(TempDirCase):
             GridTrace(self.CELLS, [10], m, 1000, trace=trace).cell_prompts(64, 2) for m in modes
         )
         # A cell no recorded prompt reaches, and not over maxlen, is refused when the grid is built.
-        with self.assertRaisesRegex(ValueError, r"cells \[\(1000, 1\)\] are longer than every recorded prompt"):
-            GridTrace(self.CELLS, [10], "trace", 4096, trace=trace)
+        for maxlen in (4096, None):  # an unset engine.max_model_len caps no cell
+            with self.assertRaisesRegex(ValueError, r"cells \[\(1000, 1\)\] are longer than every recorded prompt"):
+                GridTrace(self.CELLS, [10], "trace", maxlen, trace=trace)
         self.assertEqual((distinct[0][1][:3], clone[0]), ([11, 12, 13], [clone_ids(64)] * 2))
         self.assertEqual(recorded, ([[7] * 64] * 2, True))
         rows = [{"prompt_len": 8, "prompt_token_ids": [1, 2]}]

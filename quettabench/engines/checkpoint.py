@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -92,6 +93,10 @@ def checkpoint_files(root: Path, layers) -> tuple[set[Path], dict[str, set[str]]
 CACHE_MIN_BYTES = 1 << 20
 
 
+# A file changed this recently may change again within one timestamp tick, which the cache key cannot see.
+RACY_NS = 2_000_000_000
+
+
 def file_digests(path):
     stat = path.stat()
     key = [str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
@@ -120,6 +125,8 @@ def file_digests(path):
     ) or not os.path.samestat(final, path.stat()):
         raise ValueError(f"{path} changed while hashing")
     result = sha.hexdigest(), git.hexdigest()
+    if time.time_ns() - max(final.st_mtime_ns, final.st_ctime_ns) < RACY_NS:
+        cache = None
     if cache is not None:
         tmp = None
         try:
