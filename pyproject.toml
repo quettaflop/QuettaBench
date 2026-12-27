@@ -31,6 +31,9 @@ qbench = "quettabench.cli:main"
 [tool.setuptools.packages.find]
 include = ["quettabench*"]
 
+[tool.setuptools.package-data]
+"quettabench.probes._avatar" = ["*.txt"]
+
 [tool.ruff]
 line-length = 120
 target-version = "py310"

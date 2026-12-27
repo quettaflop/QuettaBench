@@ -125,6 +125,8 @@ Grid runs write no `results/baselines/*.json`; `qbench compare` reads the run di
 
 Softmax is timed only where it is its own kernel. `just probe softmax --gpu-label <gpu>` (`probes/softmax.py`) times the sampler's and MoE routing's softmax (torch and vLLM's `topk_softmax`), and an unfused attention stand-in: QK^T, softmax and PV as three ops beside the fused kernel at flash_attn's shapes, which shows what softmax costs as a separate pass, not inside the fused kernel. Softmax inside fused attention has no kernel boundary and no tool times it; `--ncu` adds the fused kernel's instruction share per pipe, whose XU share bounds its exp work as a share of instructions, not a time. `qbench profile --source kernels` reports the `softmax (MoE routing)` and `softmax (standalone)` families with per-call p50 and p99 (`docs/runbooks/probes.md` "Softmax").
 
+[Offline avatar evaluation](docs/avatar.md) scores saved talking-head clips with `just probe avatar`.
+
 ## Compare
 
 ### Measurement contract

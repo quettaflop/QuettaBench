@@ -24,7 +24,19 @@ MODULES = sorted(
     m.name for m in pkgutil.walk_packages(quettabench.__path__, "quettabench.") if not m.name.endswith(".__main__")
 )
 # GPU-only or external packages the CPU suite lacks, and boto3, the s3 extra; any other missing module is a bug.
-OPTIONAL_PACKAGES = {"torch", "vllm", "triton", "fla", "safetensors", "engine", "boto3", "botocore"}
+OPTIONAL_PACKAGES = {
+    "torch",
+    "vllm",
+    "triton",
+    "fla",
+    "safetensors",
+    "engine",
+    "boto3",
+    "botocore",
+    "cv2",
+    "mediapipe",
+    "streameval",
+}
 
 
 def fresh_import(code):
