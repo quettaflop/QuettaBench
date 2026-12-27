@@ -8,7 +8,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from quettabench.probes._avatar import syncnet, theval, theval_report
+from quettabench.probes._avatar import stream_eval, syncnet, theval, theval_report
 from quettabench.probes._avatar.kit import Kit, checked
 from quettabench.probes.base import run_recorded
 
@@ -43,6 +43,7 @@ SUITES: dict[str, tuple[str, str, Callable[[Kit, Path], Iterable[dict]]]] = {
     "syncnet": ("syncnet", syncnet.REVISION, partial(per_clip, syncnet.measure)),
     "theval": ("theval", theval.REVISION, partial(per_clip, theval.measure)),
     "theval-score": ("theval", theval.REVISION, theval_report.evaluate),
+    "streameval": ("streameval", stream_eval.REVISION, stream_eval.evaluate),
 }
 
 

@@ -69,3 +69,23 @@ just probe avatar theval-score --kit "$HOME/avatar-kits/theval" --manifest sets.
 The manifest lists one report directory per line. Each video basename without its extension identifies one case. Confirm that equal IDs represent the same task and that every required case is present. The probe checks the same unique IDs across all files, rejects missing values and verifies the native summaries against the individual rows within rounding error. It uses the original collector and default eight-metric scorer. Under `normalized`, 1 means an exact match to the GT means. Values can be negative. The output excludes the reference and the rank that counts it as a contender.
 
 A complete score on custom cases is specific to those cases. The shipped example GT row does not match arbitrary videos. Only the original evaluation set and protocol support comparisons to published THEval results.
+
+## StreamEval avatar performance
+
+This profile replays local decisions with the [StreamEval evaluator](https://github.com/StreamEval/StreamEval/blob/e3babc20b83457dfc02914e2b64172401cdc833c/docs/evaluation.md). Its code is Apache-2.0. Its [benchmark timelines, oracles and generated media](https://github.com/StreamEval/StreamEval/tree/e3babc20b83457dfc02914e2b64172401cdc833c/benchmark/v1) are CC BY 4.0. The kit uses the bundled full roster. It never downloads the media.
+
+```sh
+kit="$HOME/avatar-kits/streameval"
+git clone --no-checkout https://github.com/StreamEval/StreamEval.git "$kit/src"
+uv venv --python 3.10.20 --no-project "$kit/env"
+uv pip sync --python "$kit/env/bin/python" quettabench/probes/_avatar/streameval.txt
+printf '{"observations":[]}\n' > roster.json
+just probe avatar streameval --kit "$kit" --manifest roster.json \
+  --out results/probes/cpu/avatar/roster-01/scores.jsonl
+```
+
+An empty list inventories 60 `avatar_performance` cases, 12 at each of 15, 30, 60, 120 and 300 seconds. Three repeats give 180 job IDs. To validate local copies of the 180 source assets, add `"media":"path/to/data"` pointing at StreamEval's data root. A missing or mismatched asset fails that check.
+
+For offline scoring, list the relative files for one frozen system in `observations`. Each file uses the original [prepared run format](https://github.com/StreamEval/StreamEval/blob/e3babc20b83457dfc02914e2b64172401cdc833c/streameval/scoring/report.py) with `job_id`, `system_id`, `system_config_sha256` and `metric_decisions`. Each decision needs its unit ID, status, any applicable value and an `evidence` object with `artifact_ref` and `sha256`. The manifest directory is the evidence root. Use the same command with the new manifest and a fresh output directory.
+
+StreamEval checks evidence hashes and case membership. The probe rejects duplicate repeats and mixed configurations. Each of visual quality, AV sync, stability, following and identity has a separate coverage count. Only complete metrics get scores. Replayed decisions are provisional. They cannot establish judge provenance, latency, client presentation timing or leaderboard eligibility. Arbitrary MP4 files lack the input events and decisions required here.

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from quettabench.probes import avatar
-from quettabench.probes._avatar import syncnet, theval, theval_report
+from quettabench.probes._avatar import stream_eval, syncnet, theval, theval_report
 from quettabench.probes._avatar.kit import Kit
 from quettabench.probes.base import run_recorded
 
@@ -178,3 +178,54 @@ def test_theval_validates_native_summaries_before_releasing_scores(reports, monk
         (row,) = theval_report.evaluate(kit, reports)
         assert row["system"] == "NA" and row["cases"] == 2
         assert row["normalized"]["Final score"] == 1 and "Rank" not in row["normalized"]
+
+
+def test_stream_observations_stay_inside_evidence_root(tmp_path):
+    root = tmp_path / "run"
+    root.mkdir()
+    manifest = root / "index.json"
+    entry = root / "job.json"
+    entry.write_text("{}")
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    (root / "link.json").symlink_to(outside)
+    for paths in [[entry.name, entry.name], ["../outside.json"], ["link.json"], [str(entry)]]:
+        manifest.write_text(json.dumps({"observations": paths}))
+        with pytest.raises(ValueError):
+            stream_eval.inputs(manifest)
+    manifest.write_text(json.dumps({"observations": [entry.name]}))
+    assert stream_eval.inputs(manifest) == (root, [entry], None)
+
+
+def test_stream_repeats_must_be_unique_and_use_the_same_system():
+    a = dict(system_id="a", system_config_sha256="b" * 64, job_id="one.r01")
+    b = a | {"job_id": "one.r02"}
+    assert stream_eval.frozen_system([a, b]) == ("a", "b" * 64)
+    for other in (a, b | {"system_id": "b"}, b | {"system_config_sha256": "c" * 64}):
+        with pytest.raises(ValueError):
+            stream_eval.frozen_system([a, other])
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_stream_missing_jobs_withhold_scores(complete):
+    metrics = stream_eval.METRICS
+    case = dict(case_id="one", duration_ms=15000, input_profile="p", group="avatar_performance", source_family_id="f")
+    plans = [dict(**case, metrics={k: {"denominator": 1} for k in metrics})]
+    reports = [dict(case_id="one", repeat=1, metrics={k: {"score": 50} for k in metrics})]
+
+    def aggregate(cases, rows, **kwargs):
+        assert cases == [dict(**case, split="public_dev", applicable=True)]
+        assert rows == [dict(case_id="one", repeat=1, score=50)]
+        assert kwargs == dict(duration_strata_ms=(15000, 30000, 60000, 120000, 300000), repetitions=3)
+        return dict(
+            status="complete" if complete else "incomplete",
+            score=50,
+            expected_ranking_runs=3,
+            observed_ranking_runs=3 if complete else 1,
+        )
+
+    data = stream_eval.aggregate(plans, reports, aggregate)
+    assert set(data) == {"av_sync", "visual_quality", "stability", "following", "identity"}
+    for result in data.values():
+        assert ("score" in result) == complete
+        assert result["expected_ranking_runs"] == 3
