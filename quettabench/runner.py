@@ -64,7 +64,7 @@ from quettabench.workloads.sessions import (
 
 # Refuse probes that need torchrun or whose output flag names a file.
 TORCHRUN_PROBES = ("collective", "reparallel", "vllm_allreduce")
-FILE_OUT_PROBES = ("serving_decode_grid", "serving_stage_split")
+FILE_OUT_PROBES = ("avatar", "serving_decode_grid", "serving_stage_split")
 
 # Room left in the profile's isl_tokens window after a turn's prompt and output.
 CONTEXT_SAFETY_MARGIN = 256
