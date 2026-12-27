@@ -3,14 +3,14 @@
 import argparse
 import json
 import re
+from collections.abc import Callable, Iterable
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from quettabench.probes._avatar import syncnet, theval
+from quettabench.probes._avatar import syncnet, theval, theval_report
 from quettabench.probes._avatar.kit import Kit, checked
 from quettabench.probes.base import run_recorded
-
-SUITES = {"syncnet": syncnet, "theval": theval}
 
 
 def clips(path: Path):
@@ -31,6 +31,21 @@ def clips(path: Path):
         yield row, checked(video, row["sha256"])
 
 
+def per_clip(measure, kit, manifest):
+    # Validate the entire manifest before invoking any slow scorers.
+    for row, path in list(clips(manifest)):
+        with TemporaryDirectory(dir=kit.work) as tmp:
+            (Path(tmp) / "clip.mp4").symlink_to(path)
+            yield {**row, **measure(kit, Path(tmp))}
+
+
+SUITES: dict[str, tuple[str, str, Callable[[Kit, Path], Iterable[dict]]]] = {
+    "syncnet": ("syncnet", syncnet.REVISION, partial(per_clip, syncnet.measure)),
+    "theval": ("theval", theval.REVISION, partial(per_clip, theval.measure)),
+    "theval-score": ("theval", theval.REVISION, theval_report.evaluate),
+}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("suite", choices=SUITES)
@@ -40,22 +55,15 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.out.name != "scores.jsonl":
         ap.error("--out must end in scores.jsonl")
-    items = list(clips(args.manifest))
-    if not items:
-        ap.error("empty manifest")
-
-    suite = SUITES[args.suite]
+    profile, revision, evaluate = SUITES[args.suite]
     with TemporaryDirectory() as work, args.out.open("x", encoding="utf-8") as stream:
         kit = Kit(args.kit.resolve(), Path(work))
-        lock = kit.prepare(args.suite, suite.REVISION)
+        lock = kit.prepare(profile, revision)
         observed = 0
-        for row, path in items:
-            with TemporaryDirectory(dir=work) as tmp:
-                (Path(tmp) / "clip.mp4").symlink_to(path)
-                result = suite.measure(kit, Path(tmp))
-            status = "withheld" if "withheld" in result else "observed"
+        for row in evaluate(kit, args.manifest):
+            status = "withheld" if "withheld" in row else "observed"
             observed += int(status == "observed")
-            record = dict(row, suite=args.suite, revision=suite.REVISION, lock_sha256=lock, status=status, **result)
+            record = dict(row, suite=args.suite, revision=revision, lock_sha256=lock, status=status)
             print(json.dumps(record, allow_nan=False), file=stream, flush=True)
         if not observed:
             raise SystemExit("all measurements withheld")

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from quettabench.probes import avatar
-from quettabench.probes._avatar import syncnet, theval
+from quettabench.probes._avatar import syncnet, theval, theval_report
 from quettabench.probes._avatar.kit import Kit
 from quettabench.probes.base import run_recorded
 
@@ -109,3 +109,72 @@ def test_theval_supplies_the_same_waveform_and_withholds_missing_metrics(tmp_pat
     assert row["raw"] == {"Lip sync": 0, "Eyebrow dynamics": 0, "Lip dynamics": 0}
     assert set(row["missing"]) == set(theval.UNAVAILABLE) | {"Silent lip stability"}
     assert "Final score" not in row
+
+
+@pytest.fixture
+def reports(tmp_path):
+    manifest = tmp_path / "sets.txt"
+    manifest.write_text("GT\nNA\n")
+    for folder in ("GT", "NA"):
+        (tmp_path / folder).mkdir()
+        for name, column in theval_report.COLUMNS.items():
+            report = tmp_path / folder / (name.lower().replace(" ", "_") + ".csv")
+            report.write_text(f"Video Path,{column}\n{folder}/one.mp4,1\n{folder}/two.mp4,2\n\n")
+    return manifest
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "wrong case", "duplicate", "missing", "no baseline"])
+def test_theval_refuses_incomplete_eight_metric_reports(reports, value):
+    path = reports.parent / "NA/lip_sync.csv"
+    if value == "no baseline":
+        reports.write_text("NA\n")
+    elif value == "missing":
+        path.unlink()
+    elif value == "duplicate":
+        path.write_text(path.read_text().replace("two", "one"))
+    elif value == "wrong case":
+        path.write_text(path.read_text().replace("two", "three"))
+    else:
+        path.write_text(path.read_text().replace(",1", "," + value))
+    with pytest.raises((ValueError, FileNotFoundError)):
+        theval_report.collect(reports)
+
+
+@pytest.mark.parametrize("summary", [0.0, 1.5, 2.0])
+def test_theval_validates_native_summaries_before_releasing_scores(reports, monkeypatch, summary):
+    names = list(theval_report.COLUMNS)
+    kit = Kit(reports.parent, reports.parent)
+
+    def fake(self, cwd, *args):
+        target = args[args.index("--output") + 1]
+        if args[0] == "-m":
+            assert args[1] == "theval.cli.collect_metrics"
+            with target.open("a") as out:
+                if not out.tell():
+                    print("Model", *names, sep=",", file=out)
+                print(args[args.index("--model") + 1], *([summary] * 8), sep=",", file=out)
+        else:
+            assert args[0] == "final_score.py"
+            with target.open("w") as out:
+                print(
+                    "Model",
+                    *names,
+                    "Video quality",
+                    "Naturalness",
+                    "Synchronization",
+                    "Final score",
+                    "Rank",
+                    sep=",",
+                    file=out,
+                )
+                for k in ("GT", "system1"):
+                    print(k, *([1] * 13), sep=",", file=out)
+
+    monkeypatch.setattr(Kit, "run", fake)
+    if summary != 1.5:
+        with pytest.raises(ValueError, match="summary"):
+            list(theval_report.evaluate(kit, reports))
+    else:
+        (row,) = theval_report.evaluate(kit, reports)
+        assert row["system"] == "NA" and row["cases"] == 2
+        assert row["normalized"]["Final score"] == 1 and "Rank" not in row["normalized"]

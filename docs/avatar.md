@@ -55,3 +55,17 @@ On Debian the OpenCV wheels need the OpenGL and GLib runtime libraries. Decord 0
 The `raw` object holds native values in the scripts' own units. `missing` identifies the unmeasured metrics and any upstream NaN, including clips without a qualifying silent interval. A zero is a measurement. These values have no common direction or scale and cannot be averaged into a THEval score.
 
 The quality metrics require TOPIQ and MUSIQ. The [weight repository](https://huggingface.co/chaofengc/IQA-PyTorch-Weights) lists CC BY-NC-SA 4.0 and points to the individual model terms. Head motion requires [FaceXFormer](https://github.com/Kartik-3004/facexformer) and [RetinaFace](https://github.com/serengil/retinaface) with additional model assets. The CPU profile neither obtains those checkpoints nor scores substitutes.
+
+## Complete THEval reports
+
+Use `theval-score` only when you already have all eight original reports for the same cases, including real matched ground truth. Generate them with the [pinned metric scripts](https://github.com/Newbyl/THEval/tree/cfe23fe1804c29bbc1b84fe6eeb2cd94c24098f5#run-the-metrics) where licensed. Put the files for each system in a directory named for that system, using `GT` for the matched reference set. The filenames are `global_aesthetic.csv`, `mouth_quality.csv`, `face_quality.csv`, `lip_dynamics.csv`, `head_motion_dynamics.csv`, `eyebrow_dynamics.csv`, `silent_lip_stability.csv` and `lip_sync.csv`.
+
+```sh
+printf '%s\n' reports/GT reports/candidate > sets.txt
+just probe avatar theval-score --kit "$HOME/avatar-kits/theval" --manifest sets.txt \
+  --out results/probes/cpu/avatar/theval-score-01/scores.jsonl
+```
+
+The manifest lists one report directory per line. Each video basename without its extension identifies one case. Confirm that equal IDs represent the same task and that every required case is present. The probe checks the same unique IDs across all files, rejects missing values and verifies the native summaries against the individual rows within rounding error. It uses the original collector and default eight-metric scorer. Under `normalized`, 1 means an exact match to the GT means. Values can be negative. The output excludes the reference and the rank that counts it as a contender.
+
+A complete score on custom cases is specific to those cases. The shipped example GT row does not match arbitrary videos. Only the original evaluation set and protocol support comparisons to published THEval results.
