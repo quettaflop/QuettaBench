@@ -6,11 +6,11 @@ import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from quettabench.probes._avatar import syncnet
+from quettabench.probes._avatar import syncnet, theval
 from quettabench.probes._avatar.kit import Kit, checked
 from quettabench.probes.base import run_recorded
 
-SUITES = {"syncnet": syncnet}
+SUITES = {"syncnet": syncnet, "theval": theval}
 
 
 def clips(path: Path):

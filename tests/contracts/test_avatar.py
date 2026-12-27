@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from quettabench.probes import avatar
-from quettabench.probes._avatar import syncnet
+from quettabench.probes._avatar import syncnet, theval
 from quettabench.probes._avatar.kit import Kit
 from quettabench.probes.base import run_recorded
 
@@ -73,3 +73,39 @@ def test_avatar_records_partial_run_without_uploads(tmp_path, monkeypatch):
     assert b["status"] == "observed" and b["tracks"][0]["offset_frames"] == 0
     assert b["revision"] == syncnet.REVISION and "video" not in b
     assert json.loads((out.parent / "run.json").read_text())["run_status"]["status"] == "failed"
+
+
+def test_theval_reads_the_clip_not_the_rounded_summary(tmp_path):
+    path = tmp_path / "report.csv"
+    header = "Video Path,Mean_Difference\n"
+    path.write_text(header + "clip.mp4,0.12345678\n\nAverage Mean Difference: 0.1235\n")
+    assert theval.read_clip(path, "Mean_Difference") == 0.12345678
+    path.write_text(header + "clip.mp4,NaN\n")
+    assert theval.read_clip(path, "Mean_Difference") is None
+    for data in ["", "wrong.mp4,0", "clip.mp4,inf", "clip.mp4,1\nclip.mp4,2"]:
+        path.write_text(header + data)
+        with pytest.raises(ValueError):
+            theval.read_clip(path, "Mean_Difference")
+    with pytest.raises(ValueError, match="header"):
+        theval.read_clip(path, "Silent MAD")
+
+
+def test_theval_supplies_the_same_waveform_and_withholds_missing_metrics(tmp_path, monkeypatch):
+    def fake(self, cwd, script, *args):
+        if script.name == "extract_audio.py":
+            audio = args[-1]
+            audio.mkdir()
+            (audio / "clip.wav").touch()
+            return
+        if script.parent.name == "Synchronization":
+            assert args[-2:] == ("--audio_folder", str(cwd / "audio"))
+        report = args[args.index("--output_txt") + 1]
+        column = next(c for s, c in theval.SCRIPTS.values() if s.endswith(script.name))
+        value = "NaN" if column == "Silent MAD" else "0"
+        report.write_text(f"Video Path,{column}\nclip.mp4,{value}\n")
+
+    monkeypatch.setattr(Kit, "run", fake)
+    row = theval.measure(Kit(tmp_path, tmp_path), tmp_path)
+    assert row["raw"] == {"Lip sync": 0, "Eyebrow dynamics": 0, "Lip dynamics": 0}
+    assert set(row["missing"]) == set(theval.UNAVAILABLE) | {"Silent lip stability"}
+    assert "Final score" not in row
