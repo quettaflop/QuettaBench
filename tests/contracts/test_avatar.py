@@ -4,11 +4,12 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from quettabench.probes import avatar
-from quettabench.probes._avatar import stream_eval, syncnet, theval, theval_report
+from quettabench.probes._avatar import stream_av, stream_eval, syncnet, theval, theval_report
 from quettabench.probes._avatar.kit import Kit
 from quettabench.probes.base import run_recorded
 
@@ -229,3 +230,45 @@ def test_stream_missing_jobs_withhold_scores(complete):
     for result in data.values():
         assert ("score" in result) == complete
         assert result["expected_ranking_runs"] == 3
+
+
+def test_opening_uses_pixel_aspect_and_one_visible_mouth():
+    landmarks = [SimpleNamespace(x=0.0, y=0.0) for _ in range(468)]
+    face = SimpleNamespace(landmark=landmarks)
+    assert stream_av.opening([], 720, 1280) == "n"
+    assert stream_av.opening([face, face], 720, 1280) == "n"
+    assert stream_av.opening([face], 720, 1280) == "n"
+    landmarks[291].x = 0.1
+    for gap, expected in [(0, 0), (0.004, 1), (0.01, 2), (0.02, 3), (float("nan"), "n")]:
+        landmarks[14].y = gap
+        assert stream_av.opening([face], 720, 1280) == expected
+
+
+def test_av_bootstrap_never_uses_frames_as_sessions():
+    offset = dict(sessions=9, min_sessions=10, tolerance_ms=200, condition="undetermined", reason="few", tau_ms=60)
+    assert "tau_ms" not in stream_av.summarize(offset)
+    offset.update(sessions=10, ci95_ms=[-50, 210], correlation=0.6, at_zero=0.51, bootstrap={"unit": "session"})
+    assert stream_av.summarize(offset) == offset
+
+
+def test_av_batches_by_system_and_rejects_repeated_media(tmp_path, monkeypatch):
+    manifest = tmp_path / "input.jsonl"
+    a, b = render(tmp_path, "one"), render(tmp_path, "two")
+    kit = Kit(tmp_path, tmp_path)
+    batches = []
+
+    def fake(self, cwd, script, source, target):
+        cases = json.loads(source.read_text())
+        batches.append(list(cases))
+        target.write_text(json.dumps([{"case": key, "adapted": True} for key in cases]))
+
+    monkeypatch.setattr(Kit, "run", fake)
+    manifest.write_text("\n".join(map(json.dumps, [a, a | {"case": "new"}])))
+    with pytest.raises(ValueError, match="reuse"):
+        list(stream_av.evaluate(avatar.clips, kit, manifest))
+    assert not batches
+    manifest.write_text("\n".join(map(json.dumps, [a, b | {"system": "other"}, b])))
+    rows = list(stream_av.evaluate(avatar.clips, kit, manifest))
+    assert batches == [["one", "two"], ["two"]]
+    assert [r["system"] for r in rows] == ["lab", "lab", "other"]
+    assert all(r["adapted"] and "video" not in r for r in rows)

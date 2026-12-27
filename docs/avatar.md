@@ -89,3 +89,18 @@ An empty list inventories 60 `avatar_performance` cases, 12 at each of 15, 30, 6
 For offline scoring, list the relative files for one frozen system in `observations`. Each file uses the original [prepared run format](https://github.com/StreamEval/StreamEval/blob/e3babc20b83457dfc02914e2b64172401cdc833c/streameval/scoring/report.py) with `job_id`, `system_id`, `system_config_sha256` and `metric_decisions`. Each decision needs its unit ID, status, any applicable value and an `evidence` object with `artifact_ref` and `sha256`. The manifest directory is the evidence root. Use the same command with the new manifest and a fresh output directory.
 
 StreamEval checks evidence hashes and case membership. The probe rejects duplicate repeats and mixed configurations. Each of visual quality, AV sync, stability, following and identity has a separate coverage count. Only complete metrics get scores. Replayed decisions are provisional. They cannot establish judge provenance, latency, client presentation timing or leaderboard eligibility. Arbitrary MP4 files lack the input events and decisions required here.
+
+## Adapted AV check on existing clips
+
+Use the StreamEval kit above and an ordinary clip manifest. The public [input media](https://huggingface.co/datasets/StreamEval/StreamEval/tree/9cde56a10e3a5b081bff07b5d634564c8c974cd3/data) are only for verifying the roster or a separate benchmark run. Keep saved clip results separate from the benchmark.
+
+```sh
+just probe avatar streameval-av --kit "$kit" --manifest clips.jsonl \
+  --out results/probes/cpu/avatar/av-01/scores.jsonl
+```
+
+Each system needs independent single-speaker sessions with an audio track of at least one second. Use one short MP4 per session and one system ID per fixed configuration. Keep different prompts in different sessions. The probe rejects identical files or repeated decoded audio within a system. It cannot detect a repeat that has been re-encoded.
+
+Two substitutions make the result a diagnostic. FFmpeg samples the MP4 timeline every 250 ms with one event per clip in place of client presentation times and event windows. The local [MediaPipe Face Mesh](https://github.com/google-ai-edge/mediapipe/tree/v0.10.21) supplies opening labels in place of a vision judge. Divide the pixel gap between landmarks 13 and 14 by the distance between mouth corners 61 and 291. The three fixed boundaries 0.03, 0.10 and 0.25 map this ratio to 0 through 3. Missing, ambiguous and degenerate faces count as invisible. These heuristic labels can miss occlusions and pose changes.
+
+The original [AV rule](https://github.com/StreamEval/StreamEval/blob/e3babc20b83457dfc02914e2b64172401cdc833c/evaluation/protocol/av_sync_rule_v2.json) then selects frames, measures the output speech envelope at 48 kHz and pools correlations across sessions. Positive `tau_ms` means the lips lag the audio. The offset and bootstrap interval are shared by every row for a system. Fewer than ten usable sessions with changing mouths yield no offset. The rule tests a 200 ms tolerance at system level. It cannot certify 100 ms local alignment, correct words or identity. Treat `undetermined` as insufficient evidence. No leaderboard score is produced.
