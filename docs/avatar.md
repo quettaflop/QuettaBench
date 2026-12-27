@@ -31,9 +31,11 @@ base=https://www.robots.ox.ac.uk/~vgg/software/lipsync/data
 for file in sfd_face.pth syncnet_v2.model; do
   curl -fLSs "$base/$file" -o "$kit/weights/$file" || exit 1
 done
-just probe avatar syncnet --kit "$kit" --manifest clips.jsonl \
+taskset -c 0-2 just probe avatar syncnet --kit "$kit" --manifest clips.jsonl \
   --out results/probes/cpu/avatar/syncnet-01/scores.jsonl
 ```
+
+Keep the number of visible CPUs constant across runs. Replace `0-2` with three CPUs allowed on your host. SyncNet lets FFmpeg choose its thread count when it converts the video. On two test clips, changing the visible CPU count from three to 16 changed the decoded frames and shifted the minimum distances by 0.045 and 0.016. Audio and offsets were unchanged. Each row records `visible_cpus`.
 
 Both checkpoint digests are pinned. The original `run_pipeline.py` detects, tracks and crops faces at 25 fps, with the default 100-frame minimum track setting. `run_syncnet.py` reports a signed offset (one frame is 40 ms), minimum distance and confidence per crop. A missing track has no offset. A track near the end of the search range (±15 frames) may be clipped. An offset of zero does not establish local lip timing, speaker identity or preservation of the original words. Listen to the input and the soundtrack separately.
 

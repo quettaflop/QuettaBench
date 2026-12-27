@@ -53,6 +53,7 @@ def test_avatar_records_partial_run_without_uploads(tmp_path, monkeypatch):
     argv = ["avatar", "syncnet", "--kit", str(tmp_path), "--manifest", str(manifest), "--out", str(out)]
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(Kit, "prepare", lambda *args: "test")
+    monkeypatch.setattr(syncnet.os, "sched_getaffinity", lambda pid: {4, 6, 8}, raising=False)
     monkeypatch.setattr(syncnet, "checked", lambda path, sha: path)
 
     def fake(self, cwd, script, *args):
@@ -70,6 +71,7 @@ def test_avatar_records_partial_run_without_uploads(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="stopped"):
         run_recorded(avatar.main, "avatar", file_flag="--out")
     a, b = map(json.loads, out.read_text().splitlines())
+    assert a["visible_cpus"] == b["visible_cpus"] == 3
     assert a["status"] == "withheld" and "tracks" not in a
     assert b["status"] == "observed" and b["tracks"][0]["offset_frames"] == 0
     assert b["revision"] == syncnet.REVISION and "video" not in b

@@ -1,6 +1,7 @@
 """Original SyncNet tracking and lip-sync inference, one measurement per detected track."""
 
 import math
+import os
 import re
 from pathlib import Path
 
@@ -28,6 +29,8 @@ def tracks(log: str, files: list[Path]) -> list[dict]:
 
 
 def measure(kit: Kit, cwd: Path) -> dict:
+    # The upstream FFmpeg conversion chooses its thread count from the process affinity.
+    cpus = len(os.sched_getaffinity(0))
     src = kit.work / "src"
     weights = kit.root / "weights"
     detector = cwd / "detectors/s3fd/weights/sfd_face.pth"
@@ -38,6 +41,6 @@ def measure(kit: Kit, cwd: Path) -> dict:
     kit.run(cwd, src / "run_pipeline.py", *flags)
     crops = sorted((cwd / "run/pycrop/clip").glob("0*.avi"))
     if not crops:
-        return {"withheld": "no qualifying face track"}
+        return {"visible_cpus": cpus, "withheld": "no qualifying face track"}
     log = kit.run(cwd, src / "run_syncnet.py", *flags, "--initial_model", model)
-    return {"tracks": tracks(log, crops)}
+    return {"visible_cpus": cpus, "tracks": tracks(log, crops)}
